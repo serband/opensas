@@ -294,6 +294,37 @@ pub fn build(b: *std.Build) void {
     // Coverage lives in a parallel CI job (`zig build wasm`) and release's
     // wasm job; locally use `zig build wasm` / `make wasm` when needed.
 
+    // Out-of-core engine PoC (additive; does not touch existing interpreter paths).
+    const engine_mod = b.addModule("engine", .{
+        .root_source_file = b.path("src/engine/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "sas", .module = mod },
+        },
+    });
+    const engine_tests = b.addTest(.{ .root_module = engine_mod });
+    const run_engine_tests = b.addRunArtifact(engine_tests);
+    const test_ooc_step = b.step("test-ooc", "Run out-of-core engine PoC unit tests");
+    test_ooc_step.dependOn(&run_engine_tests.step);
+
+    const demo_ooc_exe = b.addExecutable(.{
+        .name = "demo-ooc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "sas", .module = mod },
+                .{ .name = "engine", .module = engine_mod },
+            },
+        }),
+    });
+    const run_demo_ooc = b.addRunArtifact(demo_ooc_exe);
+    if (b.args) |args| run_demo_ooc.addArgs(args);
+    const demo_ooc_step = b.step("demo-ooc", "Run the out-of-core engine PoC benchmark demo");
+    demo_ooc_step.dependOn(&run_demo_ooc.step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

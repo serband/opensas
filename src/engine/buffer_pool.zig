@@ -6,6 +6,10 @@
 //! unpinned block is written to a temporary spill file (if dirty or never
 //! written before) and its RAM buffer is immediately freed.
 //!
+//! `spill_dir` is a parent directory chosen by the caller. The pool creates a
+//! uniquely named temporary file inside it and deletes only that file on
+//! `deinit`; pre-existing directory contents are never modified or removed.
+//!
 //! When `io` or `spill_dir` is null (e.g. `wasm32-wasi` browser builds without
 //! a real filesystem), evicted blocks fall back to an in-memory backing store
 //! so the same table, sort, and aggregation code compiles and runs everywhere.
@@ -59,10 +63,9 @@ const BlockMeta = struct {
 pub const BufferPool = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io,
-    spill_dir_path: ?[]const u8 = null,
+    spill_parent: ?std.Io.Dir = null,
     spill_file: ?std.Io.File = null,
-    spill_file_name: []const u8 = "spill.bin",
-    owns_dir: bool = false,
+    spill_file_name: ?[]u8 = null,
 
     block_size: usize,
     memory_limit: usize,
@@ -109,14 +112,34 @@ pub const BufferPool = struct {
 
         if (io_opt) |io| {
             if (spill_dir) |dir_path| {
-                const owned = try allocator.dupe(u8, dir_path);
-                errdefer allocator.free(owned);
-                var dir = std.Io.Dir.cwd().createDirPathOpen(io, owned, .{}) catch return error.SpillIoError;
-                defer dir.close(io);
-                const file = dir.createFile(io, bp.spill_file_name, .{ .read = true, .truncate = true }) catch return error.SpillIoError;
-                bp.spill_dir_path = owned;
-                bp.spill_file = file;
-                bp.owns_dir = true;
+                const owned_path = try allocator.dupe(u8, dir_path);
+                defer allocator.free(owned_path);
+                var dir = std.Io.Dir.cwd().createDirPathOpen(io, owned_path, .{}) catch return error.SpillIoError;
+                errdefer dir.close(io);
+
+                var attempt: usize = 0;
+                while (attempt < 16) : (attempt += 1) {
+                    var nonce: [8]u8 = undefined;
+                    io.random(&nonce);
+                    const nonce_value = std.mem.readInt(u64, &nonce, .little);
+                    var name_buf: [64]u8 = undefined;
+                    const file_name = std.fmt.bufPrint(&name_buf, "opensas-ooc-spill-{x}.bin", .{nonce_value}) catch unreachable;
+                    const file = dir.createFile(io, file_name, .{ .read = true, .exclusive = true }) catch |err| switch (err) {
+                        error.PathAlreadyExists => continue,
+                        else => return error.SpillIoError,
+                    };
+                    const name_copy = allocator.dupe(u8, file_name) catch |err| {
+                        file.close(io);
+                        dir.deleteFile(io, file_name) catch {};
+                        return err;
+                    };
+                    bp.spill_parent = dir;
+                    bp.spill_file = file;
+                    bp.spill_file_name = name_copy;
+                    break;
+                } else {
+                    return error.SpillIoError;
+                }
             }
         }
         return bp;
@@ -140,14 +163,16 @@ pub const BufferPool = struct {
             if (self.io) |io| f.close(io);
             self.spill_file = null;
         }
-        if (self.spill_dir_path) |dir_path| {
-            if (self.owns_dir) {
-                if (self.io) |io| {
-                    std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
-                }
+        if (self.spill_parent) |dir| {
+            if (self.io) |io| {
+                if (self.spill_file_name) |name| dir.deleteFile(io, name) catch {};
+                dir.close(io);
             }
-            self.allocator.free(dir_path);
-            self.spill_dir_path = null;
+            self.spill_parent = null;
+        }
+        if (self.spill_file_name) |name| {
+            self.allocator.free(name);
+            self.spill_file_name = null;
         }
     }
 

@@ -410,10 +410,12 @@ pub fn main(init: std.process.Init) !void {
 
     // Stage 4: Out-of-Core Radix-Partitioned Hash Aggregation (PROC MEANS / SQL GROUP BY)
     const t4 = std.Io.Clock.Timestamp.now(io, .awake);
+    const group_budget_bytes = @max(@as(usize, 64 * 1024), budget_bytes / 8);
     const agg_res = try engine.hash_agg.hashAggregate(ca, &pool, &sorted_tbl, .{
         .group_cols = &.{0},
         .measure_cols = &.{3},
         .num_partitions = 16,
+        .group_memory_budget = group_budget_bytes,
     });
     var agg_tbl = agg_res.table;
     defer agg_tbl.deinit();
@@ -434,10 +436,11 @@ pub fn main(init: std.process.Init) !void {
     const sum_rel_err = @abs(check_sum - truth_map_sum) / @max(@as(f64, 1.0), @abs(truth_map_sum));
     const agg_ok = (check_count == truth_count) and (sum_rel_err < 1e-9);
     const d4 = elapsedSec(t4, io);
-    try out.print("  [4/4] Hash Agg (MEANS/GROUP BY) : {d:>6.2}s | {d} groups, {d} parts | exact={s} | peak heap {d:.1} MB\n\n", .{
+    try out.print("  [4/4] Hash Agg (MEANS/GROUP BY) : {d:>6.2}s | {d} groups, {d} parts, {d} reparts | exact={s} | peak heap {d:.1} MB\n\n", .{
         d4,
         agg_res.stats.groups_out,
         agg_res.stats.partitions_used,
+        agg_res.stats.repartitions,
         if (agg_ok) "PASS" else "FAIL",
         mb(counter.peak_bytes),
     });
@@ -445,8 +448,11 @@ pub fn main(init: std.process.Init) !void {
     const stats = pool.getStats();
     try out.print("Summary Telemetry:\n", .{});
     try out.print("  Total wall time             : {d:.2}s\n", .{d1 + d2 + d3 + d4});
-    try out.print("  Configured memory budget    : {d:.1} MB\n", .{mb(budget_bytes)});
+    try out.print("  Buffer-pool budget          : {d:.1} MB\n", .{mb(budget_bytes)});
+    try out.print("  Group hash budget           : {d:.1} MB (per partition)\n", .{mb(group_budget_bytes)});
+    try out.print("  Combined budgeted memory    : {d:.1} MB\n", .{mb(budget_bytes + group_budget_bytes)});
     try out.print("  Peak BufferPool RAM         : {d:.1} MB\n", .{mb(stats.peak_resident_bytes)});
+    try out.print("  Peak group hash memory      : {d:.1} MB (budget {d:.1} MB)\n", .{ mb(agg_res.stats.peak_group_bytes), mb(group_budget_bytes) });
     try out.print("  Peak TOTAL live heap RAM    : {d:.1} MB (measured by CountingAllocator)\n", .{mb(counter.peak_bytes)});
     try out.print("  Spilled to disk             : {d:.1} MB ({d} block writes)\n", .{ mb(stats.bytes_written_disk), stats.spills_to_disk });
     try out.print("  Reloaded from disk          : {d:.1} MB ({d} block reads)\n", .{ mb(stats.bytes_read_disk), stats.reloads_from_disk });

@@ -307,6 +307,9 @@ pub fn build(b: *std.Build) void {
     const run_engine_tests = b.addRunArtifact(engine_tests);
     const test_ooc_step = b.step("test-ooc", "Run out-of-core engine PoC unit tests");
     test_ooc_step.dependOn(&run_engine_tests.step);
+    // The out-of-core engine is part of the tree now, so its tests ride the
+    // normal unit-test gate (and therefore `zig build gate` / CI) too.
+    test_step.dependOn(&run_engine_tests.step);
 
     const demo_ooc_exe = b.addExecutable(.{
         .name = "demo-ooc",

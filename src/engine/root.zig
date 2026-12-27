@@ -61,6 +61,52 @@ test "buffer_pool enforces strict memory limit and preserves spilled blocks" {
     try std.testing.expectEqual(@as(usize, 0), pool.stats.active_blocks);
 }
 
+test "buffer_pool removes only its own spill file and preserves the directory" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const test_dir = ".zig-cache/test-ooc-safe-spill";
+    const keep_name = "keep.txt";
+    const legacy_spill_name = "spill.bin";
+    const cwd = std.Io.Dir.cwd();
+
+    cwd.deleteTree(io, test_dir) catch {};
+    defer cwd.deleteTree(io, test_dir) catch {};
+    {
+        var dir = try cwd.createDirPathOpen(io, test_dir, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = keep_name, .data = "do not delete" });
+        try dir.writeFile(io, .{ .sub_path = legacy_spill_name, .data = "also keep this" });
+    }
+
+    var spill_path: []u8 = undefined;
+    {
+        var pool = try BufferPool.init(alloc, io, test_dir, 32 * 1024, 4096);
+        defer pool.deinit();
+        const spill_name = pool.spill_file_name orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!std.mem.eql(u8, spill_name, keep_name));
+        try std.testing.expect(!std.mem.eql(u8, spill_name, "spill.bin"));
+        spill_path = try std.fs.path.join(alloc, &.{ test_dir, spill_name });
+
+        // Force at least one eviction so the unique spill file is actually used.
+        for (0..9) |i| {
+            const id = try pool.allocBlock();
+            @memset(pool.blocks.items[id].data.?, @intCast(i));
+            pool.unpin(id, true);
+        }
+        try std.testing.expect(pool.stats.spills_to_disk > 0);
+    }
+    defer alloc.free(spill_path);
+
+    // The pool's own file is gone; unrelated contents of the directory survive.
+    try std.testing.expectError(error.FileNotFound, cwd.openFile(io, spill_path, .{}));
+    var dir = try cwd.openDir(io, test_dir, .{});
+    defer dir.close(io);
+    for ([_][]const u8{ keep_name, legacy_spill_name }) |name| {
+        const kept = try dir.openFile(io, name, .{});
+        kept.close(io);
+    }
+}
+
 test "buffer_pool works without filesystem (WASM fallback mode)" {
     const alloc = std.testing.allocator;
     const block_size = 4096;
@@ -298,6 +344,89 @@ test "hash_agg computes exact SAS group stats across spilled partitions" {
         }
     }
     try std.testing.expect(found_a and found_b and found_c);
+}
+
+test "hash_agg recursively re-partitions when a bucket exceeds its group budget" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const block_size = 4096;
+    const pool_budget = 512 * 1024;
+    var pool = try BufferPool.init(alloc, io, ".zig-cache/test-ooc-agg-repartition", pool_budget, block_size);
+    defer pool.deinit();
+
+    const schema = [_]ColSpec{
+        ColSpec.char("key", 8),
+        ColSpec.num("val"),
+    };
+    var input = try ColumnTable.init(alloc, &pool, &schema);
+    defer input.deinit();
+
+    const n_rows: usize = 4000;
+    var w = try input.writer();
+    var key_buf: [16]u8 = undefined;
+    for (0..n_rows) |i| {
+        const key = try std.fmt.bufPrint(&key_buf, "K{d:0>5}", .{i});
+        try w.appendRow(&.{ .{ .str = key }, .{ .num = @floatFromInt(i) } });
+    }
+    w.finish();
+
+    // 16 KiB is far too small to hold ~1000 distinct groups at once, so the
+    // initial buckets must split recursively while still producing every group.
+    const res = try hash_agg.hashAggregate(alloc, &pool, &input, .{
+        .group_cols = &.{0},
+        .measure_cols = &.{1},
+        .num_partitions = 4,
+        .group_memory_budget = 16 * 1024,
+    });
+    var out = res.table;
+    defer out.deinit();
+
+    try std.testing.expectEqual(n_rows, res.stats.groups_out);
+    try std.testing.expect(res.stats.repartitions > 0);
+    try std.testing.expect(res.stats.max_repartition_depth > 0);
+    try std.testing.expect(res.stats.peak_groups_in_memory < n_rows);
+    try std.testing.expect(res.stats.peak_group_bytes > 0);
+    try std.testing.expect(res.stats.peak_group_bytes <= 16 * 1024);
+    try std.testing.expectEqual(n_rows, out.row_count);
+
+    var scan = try out.scanner(alloc, &.{ 1, 2 });
+    defer scan.deinit();
+    var row: [2]Value = undefined;
+    var count_total: usize = 0;
+    var sum_total: f64 = 0;
+    while (try scan.nextRow(&row)) {
+        try std.testing.expectEqual(@as(f64, 1), row[0].num);
+        count_total += @intFromFloat(row[0].num);
+        sum_total += row[1].num;
+    }
+    try std.testing.expectEqual(n_rows, count_total);
+    const expected_sum = @as(f64, @floatFromInt(n_rows * (n_rows - 1) / 2));
+    try std.testing.expect(@abs(sum_total - expected_sum) < 1e-6);
+}
+
+test "hash_agg fails loudly when the group budget cannot hold even one group" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pool = try BufferPool.init(alloc, io, ".zig-cache/test-ooc-agg-tiny-budget", 64 * 1024, 4096);
+    defer pool.deinit();
+
+    const schema = [_]ColSpec{
+        ColSpec.char("key", 8),
+        ColSpec.num("val"),
+    };
+    var input = try ColumnTable.init(alloc, &pool, &schema);
+    defer input.deinit();
+    var w = try input.writer();
+    try w.appendRow(&.{ .{ .str = "A" }, .{ .num = 1 } });
+    try w.appendRow(&.{ .{ .str = "A" }, .{ .num = 2 } });
+    w.finish();
+
+    try std.testing.expectError(error.AggMemoryBudgetExceeded, hash_agg.hashAggregate(alloc, &pool, &input, .{
+        .group_cols = &.{0},
+        .measure_cols = &.{1},
+        .num_partitions = 4,
+        .group_memory_budget = 1,
+    }));
 }
 
 test "end-to-end cell-for-cell parity vs OpenSAS PROC SORT, PROC SQL, PROC MEANS" {

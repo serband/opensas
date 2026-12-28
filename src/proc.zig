@@ -619,7 +619,7 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
         target.stamp();
     }
     {
-        const sk = try arena.alloc(@import("dataset.zig").SortedKey, keys.items.len);
+        const sk = try target.arena.alloc(@import("dataset.zig").SortedKey, keys.items.len);
         for (keys.items, sk) |k, *d| d.* = .{ .name = target.columns.items[k.idx].name, .desc = k.desc };
         target.sorted_by = sk;
         target.sorted_nodupkey = nodupkey;
@@ -628,15 +628,16 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
 
     // OUT=X(keep=/drop=/rename=) applied AFTER the sort, so a BY variable that
     // keep= excludes is still present while sorting (BUG-procoutkeep).
-    if (out_name != null) try applyOutOptions(arena, target, toks, diags, "out");
+    if (out_name != null) try applyOutOptions(target.arena, target, toks, diags, "out");
     if (diags.hasStepErrors()) return;
     if (!in_place) {
         if (!out_null) try lib.put(out_name.?, target);
     } else if (target != raw) {
-        try lib.put(raw.name, target);
+        const raw_name = try arena.dupe(u8, raw.name);
+        try lib.put(raw_name, target);
         if (protected) |member| {
-            try lib.setOutputIntent(raw.name, intent);
-            try lib.setEncryptedMember(raw.name, member);
+            try lib.setOutputIntent(raw_name, intent);
+            try lib.setEncryptedMember(raw_name, member);
         }
     }
     if (duplicates) |d| try lib.put(d.name, d);
@@ -8431,8 +8432,7 @@ fn dsKill(arena: std.mem.Allocator, lib: *Library, libname: ?[]const u8) void {
         else
             dot != null and eqi(nm[0..dot.?], libname.?);
         if (hit) {
-            _ = lib.names.orderedRemove(i);
-            _ = lib.sets.orderedRemove(i);
+            lib.removeAt(i);
         } else i += 1;
     }
     // KILL sweeps the on-disk members of a directory libname too
@@ -8449,8 +8449,7 @@ fn dsDelete(arena: std.mem.Allocator, lib: *Library, name: []const u8) bool {
     const q = stripWorkPrefix(name);
     var found = false;
     for (lib.names.items, 0..) |n, i| if (eqi(stripWorkPrefix(n), q)) {
-        _ = lib.names.orderedRemove(i);
-        _ = lib.sets.orderedRemove(i);
+        lib.removeAt(i);
         found = true;
         break;
     };
@@ -8481,8 +8480,7 @@ fn dsDeletePrefix(arena: std.mem.Allocator, lib: *Library, pfx: []const u8) usiz
     var i: usize = 0;
     while (i < lib.names.items.len) {
         if (std.ascii.startsWithIgnoreCase(stripWorkPrefix(lib.names.items[i]), q)) {
-            _ = lib.names.orderedRemove(i);
-            _ = lib.sets.orderedRemove(i);
+            lib.removeAt(i);
             removed += 1;
         } else i += 1;
     }
@@ -8600,7 +8598,7 @@ pub fn runDelete(cx: ProcCtx, toks: []const Token) diag.Error!void {
 
 /// Rename a column in place (MODIFY ds; RENAME oldvar=newvar;).
 fn colRename(ds: *Dataset, old: []const u8, new: []const u8) void {
-    if (ds.indexOf(old)) |idx| ds.columns.items[idx].name = new;
+    if (ds.indexOf(old)) |idx| ds.columns.items[idx].name = ds.arena.dupe(u8, new) catch new;
 }
 
 /// APPEND's BASE=: the existing member, or — when it doesn't exist — a fresh
@@ -8699,7 +8697,7 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, vie
     // read-only libref BEFORE touching rows (GH#15 pattern, main.zig runSort).
     if (lib.readonlyOut(bn)) return lib.failReadonly(bn);
     for (data.rows.items) |dr| {
-        const row = try arena.alloc(Value, base.columns.items.len);
+        const row = try base.arena.alloc(Value, base.columns.items.len);
         for (base.columns.items, 0..) |bc, k| {
             var v: Value = if (map[k] != null and compat[k]) dr[map[k].?] else if (bc.type == .char) .{ .str = "" } else Value.missing;
             // The BASE= declared length prevails AT THE STORE (doc p.595):
@@ -8719,20 +8717,28 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, vie
                     },
                 }
             }
-            row[k] = v;
+            row[k] = switch (v) {
+                .num => v,
+                .str => |s| .{ .str = try base.arena.dupe(u8, s) },
+            };
         }
         try base.rows.append(base.arena, row);
     }
-    // Re-install BASE as a FRESH object: the end-of-run writer skips a
-    // disk-loaded input by pointer identity, so re-saving under the same
-    // pointer would silently drop the appended rows on reload.
-    const saved = try arena.create(Dataset);
-    saved.* = base.*;
-    saved.sorted_by = null; // SAS 9.4 run: an appended-to member is no longer marked sorted
-    saved.sorted_nodupkey = false;
-    saved.sorted_noduprec = false;
-    saved.touch(); // CRDATE stays (also when no row is appended)
-    try lib.put(bn, saved);
+    base.sorted_by = null; // SAS 9.4 run: an appended-to member is no longer marked sorted
+    base.sorted_nodupkey = false;
+    base.sorted_noduprec = false;
+    base.read_only_loaded = false; // modified: persist on exit
+    base.touch(); // CRDATE stays (also when no row is appended)
+    if (base.owned_arena != null) {
+        try lib.put(bn, base);
+    } else {
+        // Re-install BASE as a FRESH object: the end-of-run writer skips a
+        // disk-loaded input by pointer identity, so re-saving under the same
+        // pointer would silently drop the appended rows on reload.
+        const saved = try arena.create(Dataset);
+        saved.* = base.*;
+        try lib.put(bn, saved);
+    }
 }
 
 /// Documented SAS 9.4 PROC APPEND options opensas does NOT implement — the
@@ -9052,7 +9058,7 @@ fn applyAppendAttrs(diags: *diag.Diagnostics, base: *Dataset, attrs: AppendAttrs
                 return diags.fail(error.ExecError, ln, "The character format {s} cannot be used with numeric variable {s}.", .{ sp, nm });
             }
         }
-        base.columns.items[ix].format = spec;
+        base.columns.items[ix].format = if (spec) |s| (base.arena.dupe(u8, s) catch s) else null;
     }
     for (attrs.lbl_names, attrs.lbl_texts) |nm, txt| {
         if (base.indexOf(nm) == null)
@@ -9273,7 +9279,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                 // `modify d (label='…')` — set the dataset label (BUG-datasetsstrip)
                 for (stmt[2..], 2..) |tk, k| {
                     if (tkKw(tk, "label") and k + 2 < stmt.len and stmt[k + 1].tag == .eq and stmt[k + 2].tag == .string) {
-                        cur.?.label = try arena.dupe(u8, stmt[k + 2].text);
+                        cur.?.label = try cur.?.arena.dupe(u8, stmt[k + 2].text);
                         break;
                     }
                 }
@@ -9413,7 +9419,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                 while (k < fs) : (k += 1) {
                     if (stmt[k].tag != .name) continue;
                     if (eqi(stmt[k].text, "_all_")) {
-                        for (ds.columns.items) |*c| c.format = spec;
+                        for (ds.columns.items) |*c| c.format = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
                     } else if (ds.indexOf(stmt[k].text)) |ix| {
                         // NOTE-fmtnumoncharcoerce: the descriptor edit gets the
                         // same type check as the FORMAT statement — else the
@@ -9426,7 +9432,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                                 return diags.fail(error.ExecError, stmt[k].line, "The character format {s} cannot be used with numeric variable {s}.", .{ sp, stmt[k].text });
                             }
                         }
-                        ds.columns.items[ix].format = spec;
+                        ds.columns.items[ix].format = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
                     } else {
                         // F2: unknown variable → fail loud, no silent no-op.
                         return diags.fail(error.ExecError, stmt[k].line, "PROC DATASETS: MODIFY {s}: variable {s} not found", .{ ds.name, stmt[k].text });
@@ -9461,9 +9467,9 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                 while (k < fs) : (k += 1) {
                     if (stmt[k].tag != .name) continue;
                     if (eqi(stmt[k].text, "_all_")) {
-                        for (ds.columns.items) |*c| c.informat = spec;
+                        for (ds.columns.items) |*c| c.informat = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
                     } else if (ds.indexOf(stmt[k].text)) |ix| {
-                        ds.columns.items[ix].informat = spec;
+                        ds.columns.items[ix].informat = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
                     } else {
                         // Same verdict as FORMAT/RENAME/LABEL: unknown variable
                         // in valid-SAS terms is the user's error → rc 1
@@ -9591,7 +9597,7 @@ fn applyAttrib(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token, diag
             // (namedWd: SAS 9.4 stores ATTRIB FORMAT=6.1 / INFORMAT=8.2 as F6.1 / F8.2 here too)
             const spec: ?[]const u8 = if (val.len == 0) null else try namedWd(arena, try joinFmt(arena, val));
             if (all) {
-                for (ds.columns.items) |*c| c.format = spec;
+                for (ds.columns.items) |*c| c.format = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
             } else for (targets) |tk| if (tk.tag == .name) {
                 if (ds.indexOf(tk.text)) |i| {
                     // NOTE-fmtnumoncharcoerce: same descriptor-poison guard as
@@ -9604,7 +9610,7 @@ fn applyAttrib(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token, diag
                             return diags.fail(error.ExecError, tk.line, "The character format {s} cannot be used with numeric variable {s}.", .{ sp, tk.text });
                         }
                     }
-                    ds.columns.items[i].format = spec;
+                    ds.columns.items[i].format = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
                 }
             };
         } else if (eqi(opt, "informat")) {
@@ -9623,13 +9629,13 @@ fn applyAttrib(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token, diag
             // cannot silently coerce a later print to '.'.
             const spec: ?[]const u8 = if (val.len == 0) null else try namedWd(arena, try joinFmt(arena, val));
             if (all) {
-                for (ds.columns.items) |*c| c.informat = spec;
+                for (ds.columns.items) |*c| c.informat = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
             } else for (targets) |tk| if (tk.tag == .name) {
-                if (ds.indexOf(tk.text)) |i| ds.columns.items[i].informat = spec;
+                if (ds.indexOf(tk.text)) |i| ds.columns.items[i].informat = if (spec) |s| (ds.arena.dupe(u8, s) catch s) else null;
             };
         } else if (eqi(opt, "label") and val.len >= 1 and val[0].tag == .string) {
             if (all) {
-                for (ds.columns.items) |*c| c.label = val[0].text;
+                for (ds.columns.items) |*c| c.label = ds.arena.dupe(u8, val[0].text) catch val[0].text;
             } else for (targets) |tk| if (tk.tag == .name) ds.setLabel(tk.text, val[0].text);
         } else if (eqi(opt, "length")) {
             // D-002: LENGTH= is NOT one of the three options ATTRIB accepts inside

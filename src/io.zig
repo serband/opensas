@@ -1649,14 +1649,18 @@ pub fn seedColumns(ds: *Dataset, pdv: *const Pdv) std.mem.Allocator.Error!void {
 
 /// Append the current PDV as one observation of `ds`, pulling each column's
 /// value from the PDV by name (missing-of-type if the variable is absent).
-/// `appendRow` dupes any char bytes, so the row outlives this PDV state.
+/// Allocates the row slice once and dupes char bytes into `ds.arena` so the
+/// row outlives the PDV without double-allocating the slice (GH#123).
 pub fn snapshot(ds: *Dataset, pdv: *const Pdv) std.mem.Allocator.Error!void {
     const cells = try ds.arena.alloc(Value, ds.columns.items.len);
     for (ds.columns.items, 0..) |col, i| {
-        const v = pdv.get(col.name) orelse missingOf(col.type);
-        cells[i] = if (col.type == .num) Pdv.storedValue(v, col.len) else v;
+        const raw = pdv.get(col.name) orelse missingOf(col.type);
+        cells[i] = switch (raw) {
+            .num => if (col.type == .num) Pdv.storedValue(raw, col.len) else raw,
+            .str => |s| .{ .str = try ds.arena.dupe(u8, s) },
+        };
     }
-    try ds.appendRow(cells);
+    try ds.rows.append(ds.arena, cells);
 }
 
 /// Resolve each column of `ds` to its PDV slot, ONCE per source
@@ -2786,7 +2790,7 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
                 try diags.report(.err, 0, "Invalid value for the TYPE= data set option; a data set type name is required.", .{});
                 return;
             }
-            ds.ds_type = try std.ascii.allocUpperString(a, opt_toks[i].text);
+            ds.ds_type = try std.ascii.allocUpperString(ds.arena, opt_toks[i].text);
             i += 1;
         } else if (eqiTok(key, "label")) {
             // GAP-sysinfometa: LABEL='text' on an OUTPUT data set is the data
@@ -2802,7 +2806,7 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
             }
             if (!input) {
                 const txt = std.mem.trimEnd(u8, opt_toks[i].text, " ");
-                ds.label = if (txt.len == 0) null else try a.dupe(u8, txt);
+                ds.label = if (txt.len == 0) null else try ds.arena.dupe(u8, txt);
             }
             i += 1;
         } else if (eqiTok(key, "encrypt") or eqiTok(key, "encryptkey")) {
@@ -2948,7 +2952,7 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
         // for `Oxygen=OXYGEN` (SAS 9.4 runs) — while an INPUT `rename=` (and
         // PROC DATASETS RENAME, proc.zig) stores the new spelling.
         if (!input and std.ascii.eqlIgnoreCase(o, n)) continue;
-        ds.columns.items[ci].name = try a.dupe(u8, n);
+        ds.columns.items[ci].name = try ds.arena.dupe(u8, n);
     }
 }
 
@@ -3033,7 +3037,7 @@ fn applyWhere(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, r
         // WHERE-context truthiness (Language Reference: Concepts p.216): a bare char var means
         // non-blank — whereTruthy, NOT the IF rule (BUG-wherebarechar).
         if ((try ev.eval(cond)).whereTruthy()) {
-            try kept.append(a, row);
+            try kept.append(ds.arena, row);
             if (obs_out) |t| try kept_obs.append(a, if (t.*) |l| l[ri] else ri + 1);
         }
     }
@@ -3135,12 +3139,12 @@ fn filterColumns(a: std.mem.Allocator, ds: *Dataset, mask: []const bool) !void {
     for (mask, 0..) |m, ci| if (m) try kept.append(a, ci);
 
     for (ds.rows.items, 0..) |row, r| {
-        const nr = try a.alloc(Value, kept.items.len);
+        const nr = try ds.arena.alloc(Value, kept.items.len);
         for (kept.items, 0..) |ci, k| nr[k] = row[ci];
         ds.rows.items[r] = nr;
     }
     var cols: std.ArrayList(@TypeOf(ds.columns.items[0])) = .empty;
-    for (kept.items) |ci| try cols.append(a, ds.columns.items[ci]);
+    for (kept.items) |ci| try cols.append(ds.arena, ds.columns.items[ci]);
     ds.columns = cols;
 }
 
@@ -4648,4 +4652,63 @@ test "output-path ENCRYPT= blocks the dataset; input ENCRYPTKEY= is consumed" {
     try std.testing.expect(!inp.write_blocked);
     try std.testing.expect(!diag.gapHit());
     diag.resetGap();
+}
+
+test "snapshot allocates row slice once and owns char bytes (GH#123)" {
+    var base = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer base.deinit();
+    var pdv = Pdv.init(base.allocator());
+    var buf = [_]u8{ 'h', 'i' };
+    try pdv.set("s", .{ .str = &buf });
+    try pdv.set("x", .{ .num = 7 });
+
+    var count_state = struct {
+        parent: std.mem.Allocator,
+        bytes: usize = 0,
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.bytes += len;
+            return p;
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.bytes = self.bytes + new_len - memory.len;
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.bytes = self.bytes + new_len - memory.len;
+            return p;
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    }{ .parent = base.allocator() };
+    const counting = std.mem.Allocator{
+        .ptr = &count_state,
+        .vtable = &.{
+            .alloc = @TypeOf(count_state).allocFn,
+            .resize = @TypeOf(count_state).resizeFn,
+            .remap = @TypeOf(count_state).remapFn,
+            .free = @TypeOf(count_state).freeFn,
+        },
+    };
+    var ds = Dataset.init(counting, "work.t");
+    _ = try ds.addColumn("s", .char);
+    _ = try ds.addColumn("x", .num);
+    try ds.rows.ensureTotalCapacity(counting, 1);
+
+    const before = count_state.bytes;
+    try snapshot(&ds, &pdv);
+    const delta = count_state.bytes - before;
+    // Exactly one []Value (2 * @sizeOf(Value)) + 2 duped char bytes (no double-alloc).
+    try std.testing.expectEqual(@as(usize, 2 * @sizeOf(Value) + 2), delta);
+
+    buf = [_]u8{ 'n', 'o' };
+    try std.testing.expectEqualStrings("hi", ds.row(0)[0].str);
+    try std.testing.expectEqual(@as(f64, 7), ds.row(0)[1].num);
 }

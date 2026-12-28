@@ -202,9 +202,17 @@ pub fn interpretEmbedded(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *
     try interpret(a, out, diags, src, null);
 }
 
+fn backingAllocator() std.mem.Allocator {
+    return if (@import("builtin").target.cpu.arch.isWasm())
+        std.heap.wasm_allocator
+    else
+        std.heap.page_allocator;
+}
+
 /// Run a whole `.sas` source, appending all program output to `out`. `io` is
 /// null for the pure-in-memory path (unit tests, corpus programs); with an `Io`,
-/// CSV-backed LIBNAME datasets are read before and written after the run.
+/// LIBNAME datasets are loaded lazily on first step reference and written after
+/// the run.
 pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag.Diagnostics, src: []const u8, io: ?Io) !void {
     // Drop any user format catalog from a prior run — it points into that run's
     // (now-freed) arena, and `format.apply` reads the global catalog (PROC FORMAT
@@ -230,52 +238,58 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     defer cleanupTemporaryFilenames();
     fileref_count = 0; // new session: drop prior-run filerefs (their name/path slices point into the prior run's freed arena — wasm runs many programs per load)
     var lib = sas.exec.Library.init(a);
+    lib.backing = backingAllocator(); // GH#123: each stored dataset owns its own arena
     lib.diags = diags; // GH#15: so a read-only-libref output access reports LOUD
     sas.functions.bindLibrary(&lib); // BUG-sclbind: give SCL fns the live Library
+    defer lib.deinit();
     defer lib.wipeOutputIntents();
 
     // One up-front expand (throwaway diags, discarded output) purely to discover
-    // LIBNAME declarations and load input datasets — dataset references do not depend
-    // on runtime macro timing, so this side-effect-free pass is safe and avoids
-    // double-loading per chunk.
-    var junk = sas.diag.Diagnostics.init(a);
-    // GH#104: this speculative expansion precedes PROC FORMAT. Its format
-    // lookups must not print to stderr or set the run's format error flag.
-    // Restore error handling before any real step or macro is evaluated.
-    const setup_expanded = setup: {
-        const saved = sas.format.nofmterr();
-        sas.format.setNoFmtErr(true);
-        defer sas.format.setNoFmtErr(saved);
-        break :setup sas.macro.expand(a, src, &junk) catch "";
-    };
-    // GH#17 ISS-macrolinemap: if the macro processor transformed the source at all,
-    // every line the run reports is a POST-EXPANSION offset (macro bodies/%do add
-    // newlines the source never had), so diag marks those positions `(expanded Lnn)`
-    // instead of a bare `(Lnn)` that masquerades as — and gets line-mapped into — a
-    // source/macro file. A no-op macro pass (plain program) leaves expanded==src, so
-    // ordinary syntax errors keep their true, unmarked source line.
-    diags.expansion_space = !std.mem.eql(u8, src, setup_expanded);
-    var setup_toks = sas.lexer.tokenize(a, setup_expanded, &junk) catch &[_]Token{};
-    // Mutable at runtime: an EXECUTED libname statement re-binds its libref for
-    // every later step (GAP-proccopy); the setup pass holds FIRST declarations,
-    // which the preloading below uses.
-    var libref_list = try parseLibnames(a, diags, setup_toks); // GAP-libnameopt: the option-level fail-loud fires in THIS pre-pass
-    const librefs = libref_list.items;
-    try syncReadonlyRefs(a, &lib, librefs); // GH#15: which librefs reject output access
-    setup_toks = try coalesceLibrefs(a, setup_toks, librefs);
-    // BUG-existdisk: bind the libname map so EXIST() can disk-probe a member
-    // nothing preloaded (a name built only inside macro text never appears as a
-    // literal `lib.ds` token below). Empty for pure-in-memory runs (io == null).
-    try bindDiskRefs(a, librefs, io != null);
+    // LIBNAME declarations and FMTSEARCH catalogs. Its expanded text and tokens
+    // live in `setup_arena` and are freed immediately once discovery finishes;
+    // datasets themselves are loaded lazily per step (GH#123).
+    var libref_list: std.ArrayList(Libref) = undefined;
+    {
+        var setup_arena = std.heap.ArenaAllocator.init(backingAllocator());
+        defer setup_arena.deinit();
+        const sa = setup_arena.allocator();
+        var junk = sas.diag.Diagnostics.init(sa);
+        // GH#104: this speculative expansion precedes PROC FORMAT. Its format
+        // lookups must not print to stderr or set the run's format error flag.
+        // Restore error handling before any real step or macro is evaluated.
+        const setup_expanded = setup: {
+            const saved = sas.format.nofmterr();
+            sas.format.setNoFmtErr(true);
+            defer sas.format.setNoFmtErr(saved);
+            break :setup sas.macro.expand(sa, src, &junk) catch "";
+        };
+        // GH#17 ISS-macrolinemap: if the macro processor transformed the source at all,
+        // every line the run reports is a POST-EXPANSION offset (macro bodies/%do add
+        // newlines the source never had), so diag marks those positions `(expanded Lnn)`
+        // instead of a bare `(Lnn)` that masquerades as — and gets line-mapped into — a
+        // source/macro file. A no-op macro pass (plain program) leaves expanded==src, so
+        // ordinary syntax errors keep their true, unmarked source line.
+        diags.expansion_space = !std.mem.eql(u8, src, setup_expanded);
+        var setup_toks = sas.lexer.tokenize(sa, setup_expanded, &junk) catch &[_]Token{};
+        // Mutable at runtime: an EXECUTED libname statement re-binds its libref for
+        // every later step (GAP-proccopy); the setup pass holds FIRST declarations.
+        libref_list = try parseLibnames(a, diags, setup_toks); // GAP-libnameopt: the option-level fail-loud fires in THIS pre-pass
+        const librefs = libref_list.items;
+        try syncReadonlyRefs(a, &lib, librefs); // GH#15: which librefs reject output access
+        setup_toks = try coalesceLibrefs(sa, setup_toks, librefs);
+        // BUG-existdisk: bind the libname map so EXIST() can disk-probe a member
+        // nothing loaded yet (a name built only inside macro text never appears as a
+        // literal `lib.ds` token below). Empty for pure-in-memory runs (io == null).
+        try bindDiskRefs(a, librefs, io != null);
+        // GH#34 ISS-fmtcatalog: load user format DEFINITIONS from each OPTIONS
+        // FMTSEARCH= libref's `formats.sas7bcat` so PUT/vvalue/attached formats decode.
+        try loadFmtCatalogs(a, setup_toks, librefs);
+    }
     // Datasets read from a directory libname are loaded read-only: track their
     // object pointers so writeLibOutputs never writes an unmodified input back
     // (stray `.sas7bdat` churn that shadows an edited `.csv`) — E-sas7write-noreadback.
     var loaded_ro: std.ArrayList(*sas.dataset.Dataset) = .empty;
     var damaged: std.StringHashMap(void) = .init(a);
-    if (io) |iov| try loadLibInputs(a, iov, &lib, librefs, setup_toks, &loaded_ro, &damaged, diags, .preload);
-    // GH#34 ISS-fmtcatalog: load user format DEFINITIONS from each OPTIONS
-    // FMTSEARCH= libref's `formats.sas7bcat` so PUT/vvalue/attached formats decode.
-    try loadFmtCatalogs(a, setup_toks, librefs);
 
     // TITLE/FOOTNOTE accumulate across the whole run.
     var globals: Globals = .{};
@@ -577,10 +591,12 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
                 try ctx.diags.note(0, step_halt_note, .{});
                 continue;
             }
-            // Runtime macro expansion may introduce new members. Check credentials
-            // here, after the step mark, so only this step earns the key error.
+            // Lazy disk loading (GH#123): load only the two-level members this
+            // step actually references, after coalescing against current librefs
+            // (a runtime LIBNAME earlier in the chunk may have bound a new one).
             if (ctx.io) |iov| {
-                try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, step_toks, ctx.loaded_ro, ctx.damaged, ctx.diags, .step);
+                const load_toks = try coalesceLibrefs(a, step_toks, ctx.librefs.items);
+                try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, load_toks, ctx.loaded_ro, ctx.damaged, ctx.diags);
                 if (ctx.diags.hasStepErrors()) {
                     try ctx.diags.note(0, step_halt_note, .{});
                     continue;
@@ -878,7 +894,7 @@ fn parseLibnames(a: std.mem.Allocator, diags: ?*sas.diag.Diagnostics, toks: []co
                 while (j < toks.len and toks[j].tag != .semicolon) j += 1;
             }
         }
-        try list.append(a, .{ .name = toks[i + 1].text, .dir = try normalizeSeps(a, toks[pi].text), .readonly = readonly });
+        try list.append(a, .{ .name = try a.dupe(u8, toks[i + 1].text), .dir = try normalizeSeps(a, toks[pi].text), .readonly = readonly });
     }
     return list;
 }
@@ -952,7 +968,6 @@ fn parseFmtSearch(a: std.mem.Allocator, toks: []const Token) ![]const []const u8
 /// Windows-authored study programs bind librefs with `\` separators
 /// (`"&XPT.\ae.xpt"` — GAP-proccopy); normalize so unix file ops see a real path.
 fn normalizeSeps(a: std.mem.Allocator, p: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, p, '\\') == null) return p;
     const q = try a.dupe(u8, p);
     for (q) |*c| {
         if (c.* == '\\') c.* = '/';
@@ -1116,7 +1131,7 @@ fn runProcCopy(ctx: *StepCtx, toks: []const Token) sas.diag.Error!void {
         if (ctx.lib.find(full) == null or ctx.lib.encryptedMember(full) != null) {
             // Check cached encrypted members too. COPY supplies no key.
             const t = [_]Token{.{ .tag = .name, .text = full, .line = toks[0].line }};
-            try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, &t, ctx.loaded_ro, ctx.damaged, ctx.diags, .step);
+            try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, &t, ctx.loaded_ro, ctx.damaged, ctx.diags);
             if (ctx.diags.hasStepErrors()) return;
         }
         // in=work members are single-level names in the library
@@ -1217,10 +1232,10 @@ fn invalidEncryptionKey(diags: *sas.diag.Diagnostics, t: Token) !void {
 /// same key, so a correct first read cannot make a keyless/wrong-key later
 /// reference succeed. Plaintext `.labels` sidecars and `.csv`/`.xpt` fallbacks
 /// are never used for an encrypted request.
-fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics, phase: enum { preload, step }) !void {
+fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics) !void {
     const sort_target = if (toks.len >= 2 and eqi(toks[0].text, "proc") and eqi(toks[1].text, "sort")) sortInPlaceTarget(toks) else null;
     var data_header = false;
-    members: for (toks, 0..) |t, i| {
+    for (toks, 0..) |t, i| {
         if (t.tag == .semicolon) data_header = false;
         if (t.tag != .name) continue;
         if ((i == 0 or toks[i - 1].tag == .semicolon) and eqi(t.text, "data")) data_header = true;
@@ -1231,13 +1246,6 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
             if (i >= 2 and eqi(toks[i - 2].text, "out") and toks[i - 1].tag == .eq and eqi(t.text, name)) continue;
         }
         const opts = optionTokensAt(toks, i);
-        // Never parse credentials or open encrypted data speculatively. A
-        // later bad key must not put earlier steps into syntax-check mode.
-        if (phase == .preload) {
-            for (opts) |opt| {
-                if (opt.tag == .name and (eqi(opt.text, "encryptkey") or eqi(opt.text, "encrypt"))) continue :members;
-            }
-        }
         var enc = try sas.io.parseEncryptionOptions(opts, diags, null);
         defer enc.intent.deinit();
         if (enc.intent.blocked) continue;
@@ -1260,16 +1268,34 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                 try diags.report(.err, t.line, "ENCRYPT= / ENCRYPTKEY= is only supported for SAS7BDAT members; {s} is not a SAS7BDAT file", .{two.lr.dir});
                 continue;
             }
-            if (Io.Dir.cwd().readFileAlloc(io, two.lr.dir, a, max_file)) |bytes| {
+            const is_s7 = sas.io.endsWithIgnoreCase(two.lr.dir, ".sas7bdat");
+            const bk = backingAllocator();
+            const ds_oa: ?*std.heap.ArenaAllocator = if (is_s7) blk: {
+                const oa = try bk.create(std.heap.ArenaAllocator);
+                oa.* = std.heap.ArenaAllocator.init(bk);
+                break :blk oa;
+            } else null;
+            var adopted = false;
+            defer if (ds_oa) |oa| if (!adopted) {
+                oa.deinit();
+                bk.destroy(oa);
+            };
+            const file_alloc = if (ds_oa) |oa| oa.allocator() else bk;
+            const parse_alloc = if (ds_oa) |oa| oa.allocator() else a;
+            if (Io.Dir.cwd().readFileAlloc(io, two.lr.dir, file_alloc, max_file)) |bytes| {
+                defer if (!is_s7) file_alloc.free(bytes);
                 const held = sas.io.stampedMemberName(two.lr.dir, bytes);
                 const name_ok = eqi(two.ds, held) or
                     (two.ds.len > 8 and held.len == 8 and eqi(two.ds[0..8], held));
                 if (name_ok) {
                     const algorithm = sas.sas7bdat.detectEncryption(bytes) catch .none;
                     const encrypted_input = algorithm != .none;
-                    if (phase == .preload and encrypted_input) continue;
-                    if (sas.io.readByExtWithOptions(a, two.lr.dir, bytes, t.text, cred_ptr)) |maybe| {
+                    if (sas.io.readByExtWithOptions(parse_alloc, two.lr.dir, bytes, t.text, cred_ptr)) |maybe| {
                         if (maybe) |ds| {
+                            if (ds_oa) |oa| {
+                                ds.adoptOwnedArena(oa, bk);
+                                adopted = true;
+                            }
                             if (!encrypted_input) {
                                 const dot = std.mem.lastIndexOfScalar(u8, two.lr.dir, '.') orelse two.lr.dir.len;
                                 const lpath = try std.fmt.allocPrint(a, "{s}{s}", .{ two.lr.dir[0..dot], sas.io.label_ext });
@@ -1277,6 +1303,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                                     try sas.io.applyLabelSidecar(a, ds, lb);
                                 } else |_| {}
                             }
+                            ds.read_only_loaded = true;
                             try lib.putInput(t.text, ds);
                             if (encrypted_input) if (cred_ptr) |c| try lib.setEncryptedMember(t.text, .{ .tag = sas.exec.Library.keyTag(c), .algorithm = algorithm });
                             try loaded_ro.append(a, ds);
@@ -1317,10 +1344,31 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
         for (sas.io.member_exts) |ext| {
             if (no_plaintext and !sas.io.endsWithIgnoreCase(ext, ".sas7bdat")) continue;
             const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ two.lr.dir, two.ds, ext });
-            const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, max_file) catch continue;
-            if (phase == .preload and sas.io.isEncryptedSas7bdat(bytes)) break;
-            if (sas.io.readByExtWithOptions(a, path, bytes, t.text, cred_ptr)) |maybe| {
+            // Plaintext .sas7bdat slices char cells zero-copy out of `bytes`, so
+            // keep it in the session arena; .xpt/.csv copy all strings, so free
+            // their raw file buffers immediately after parsing (GH#123).
+            const is_s7 = sas.io.endsWithIgnoreCase(ext, ".sas7bdat");
+            const bk = backingAllocator();
+            const ds_oa: ?*std.heap.ArenaAllocator = if (is_s7) blk: {
+                const oa = try bk.create(std.heap.ArenaAllocator);
+                oa.* = std.heap.ArenaAllocator.init(bk);
+                break :blk oa;
+            } else null;
+            var adopted = false;
+            defer if (ds_oa) |oa| if (!adopted) {
+                oa.deinit();
+                bk.destroy(oa);
+            };
+            const file_alloc = if (ds_oa) |oa| oa.allocator() else bk;
+            const parse_alloc = if (ds_oa) |oa| oa.allocator() else a;
+            const bytes = Io.Dir.cwd().readFileAlloc(io, path, file_alloc, max_file) catch continue;
+            defer if (!is_s7) file_alloc.free(bytes);
+            if (sas.io.readByExtWithOptions(parse_alloc, path, bytes, t.text, cred_ptr)) |maybe| {
                 if (maybe) |ds| {
+                    if (ds_oa) |oa| {
+                        ds.adoptOwnedArena(oa, bk);
+                        adopted = true;
+                    }
                     const algorithm = sas.sas7bdat.detectEncryption(bytes) catch .none;
                     const encrypted_input = algorithm != .none;
                     if (!encrypted_input) {
@@ -1329,7 +1377,8 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                             try sas.io.applyLabelSidecar(a, ds, lb);
                         } else |_| {}
                     }
-                    try lib.putInput(t.text, ds); // GH#15: preloading a readonly INPUT is a legal read
+                    ds.read_only_loaded = true;
+                    try lib.putInput(t.text, ds); // GH#15: loading a readonly INPUT is a legal read
                     if (encrypted_input) if (cred_ptr) |c| try lib.setEncryptedMember(t.text, .{ .tag = sas.exec.Library.keyTag(c), .algorithm = algorithm });
                     try loaded_ro.append(a, ds); // read-only input — not re-written unless replaced
                     break;
@@ -1390,7 +1439,7 @@ fn writeLibOutputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs
         // A dataset only READ from a directory libname (same object as loaded, never
         // replaced by a `data lib.x;`) is not persisted — writing it back is stray
         // churn that shadows an edited source (E-sas7write-noreadback).
-        if (!shouldPersist(lib.sets.items[i], loaded_ro)) continue;
+        if (lib.sets.items[i].read_only_loaded or !shouldPersist(lib.sets.items[i], loaded_ro)) continue;
         var intent = try lib.takeOutputIntent(nm);
         defer {
             if (intent) |*in| in.deinit();
@@ -3160,36 +3209,48 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
             return diags.fail(error.ParseError, t.line, "The LIST statement is not supported (it echoes the current input record to the log)", .{});
         }
     }
-    const body = try resolveFilerefs(a, body_in); // GAP-filenameref
-    var p = sas.parser.Parser.init(a, try withEof(a, body), diags);
+    // Step-scoped scratch arena (GH#123): AST, PDV, Evaluator state, Executor
+    // internals (hash objects, line buffers, etc.) are freed as soon as this
+    // DATA step finishes. Persisted outputs (ds, xds, print_out, diags, macro
+    // vars, CALL EXECUTE fragments) stay in the session arena `a`.
+    var step_arena_state = std.heap.ArenaAllocator.init(backingAllocator());
+    defer step_arena_state.deinit();
+    const sa = step_arena_state.allocator();
+
+    const body = try resolveFilerefs(sa, body_in); // GAP-filenameref
+    var p = sas.parser.Parser.init(sa, try withEof(sa, body), diags);
     const program = try p.parseProgram();
 
-    var pdv = sas.pdv.Pdv.init(a);
-    var ev: sas.eval.Evaluator = .{ .arena = a, .pdv = &pdv, .diags = diags, .call_fn = &sas.functions.dispatch };
-    var ex = sas.exec.Executor.init(a, &pdv, diags, &ev, lib);
+    var pdv = sas.pdv.Pdv.init(sa);
+    var ev: sas.eval.Evaluator = .{ .arena = sa, .pdv = &pdv, .diags = diags, .call_fn = &sas.functions.dispatch };
+    var ex = sas.exec.Executor.init(sa, &pdv, diags, &ev, lib);
     ex.io = io;
     if (g) |gl| { // GAP-printlayout: FILE PRINT pages open with the titles
         var tb: std.ArrayList(u8) = .empty;
-        try gl.emitTitles(a, &tb);
+        try gl.emitTitles(sa, &tb);
         ex.print_titles = tb.items;
     }
     // The `length` statement fixes SAS variable order; parse it from the tokens
     // (its AST node is inert) so the executor can pre-seed the PDV in that order.
-    ex.declared = try lengthVars(a, body, diags);
+    ex.declared = try lengthVars(sa, body, diags);
 
-    const ds = try a.create(sas.dataset.Dataset);
-    ds.* = sas.dataset.Dataset.init(a, name);
+    const ds = try lib.createDataset(name);
+    var ds_committed = false;
+    defer if (!ds_committed) ds.deinit();
     // Build the extra outputs up front so `output m2;` writes into the SAME
     // dataset object the registration below (and runStep's option-application)
     // will see. They are REGISTERED after the step, with the primary, so a
     // stopped step cannot replace a live `data x lib.keeper;` member either
     // (GAP-errgatereplaces — patching only the primary leaves the sibling
     // output destroying data).
-    const xds = try a.alloc(*sas.dataset.Dataset, extras.len);
+    const xds = try sa.alloc(*sas.dataset.Dataset, extras.len);
+    const xds_committed = try sa.alloc(bool, extras.len);
+    @memset(xds_committed, false);
+    var xds_init: usize = 0;
+    defer for (xds[0..xds_init], xds_committed[0..xds_init]) |xd, committed| if (!committed) xd.deinit();
     for (extras, 0..) |x, i| {
-        const xd = try a.create(sas.dataset.Dataset);
-        xd.* = sas.dataset.Dataset.init(a, x.name);
-        xds[i] = xd;
+        xds[i] = try lib.createDataset(x.name);
+        xds_init = i + 1;
     }
     ex.extra_outs = xds;
     diags.beginPut(&ex.log);
@@ -3222,7 +3283,7 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     // `data b(drop=e); set a end=e;` false-warned: the finalized output
     // schema no longer carries the executor-dropped end= temp.
     var refs: std.ArrayList([]const u8) = .empty;
-    for (pdv.vars.items) |v| try refs.append(a, v.name);
+    for (pdv.vars.items) |v| try refs.append(sa, v.name);
     // Apply all DATA options to the staged results before publishing any of
     // them. An error on a secondary output must not replace the primary.
     const mark = diags.count();
@@ -3230,12 +3291,16 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     for (extras, xds) |*x, xd| try applyDataOutput(a, &ex, x, xd, refs.items, stopped);
     if (diags.errSince(mark)) return;
 
-    for (extras, xds) |*x, xd| {
-        if (try commitOut(a, lib, diags, x.name, xd, stopped))
+    for (extras, xds, 0..) |*x, xd, i| {
+        if (try commitOut(a, lib, diags, x.name, xd, stopped)) {
+            xds_committed[i] = true;
             try recordEncryptedOutput(lib, x.name, &x.intent);
+        }
     }
-    if (!eqi(name, "_null_") and try commitOut(a, lib, diags, name, ds, stopped))
+    if (!eqi(name, "_null_") and try commitOut(a, lib, diags, name, ds, stopped)) {
+        ds_committed = true;
         try recordEncryptedOutput(lib, name, &primary.intent);
+    }
 }
 
 fn applyDataOutput(a: std.mem.Allocator, ex: *sas.exec.Executor, output: *const DataOut, ds: *sas.dataset.Dataset, refs: []const []const u8, stopped: bool) sas.diag.Error!void {
@@ -3655,16 +3720,29 @@ fn sortInPlaceTarget(toks: []const Token) ?[]const u8 {
 
 /// Dispatch a `proc <name> …; … run;` step by name. Each proc hand-parses its
 /// own tokens (parser.zig is A2's) — SORT lives in proc.zig; PRINT is below.
-fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, raw_toks: []const Token, g: *Globals, reg_session: *?sas.reg.Session, glm_session: *?sas.glm.Session) sas.diag.Error!void {
+fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, raw_toks: []const Token, g: *Globals, reg_session: *?sas.reg.Session, glm_session: *?sas.glm.Session) sas.diag.Error!void {
     if (raw_toks.len < 2 or raw_toks[1].tag != .name) {
         failLoud("PROC name missing or unrecognized", .{});
         return;
     }
     const proc = raw_toks[1].text;
+    // Step-scoped scratch arena for non-session PROCs (GH#123): working hash
+    // tables, filtered copies, and intermediate buffers are freed immediately
+    // when the PROC finishes. Session-retaining PROCs keep `a`.
+    const retains_session = eqi(proc, "format") or eqi(proc, "reg") or eqi(proc, "glm") or
+        eqi(proc, "anova") or eqi(proc, "plan") or eqi(proc, "catmod");
+    var proc_arena_state: ?std.heap.ArenaAllocator = if (retains_session)
+        null
+    else
+        std.heap.ArenaAllocator.init(backingAllocator());
+    defer if (proc_arena_state) |*ps| ps.deinit();
+    const pa = if (proc_arena_state) |*ps| ps.allocator() else session_a;
+    const a = pa;
+
     // BUG-meansvarrange: numbered range lists (`var v1-v3`) expand to their
     // members once, here, for every Base procedure's list statements.
     defer ods_listing.endProc();
-    const toks = try sas.parser.expandProcNumberedRanges(a, diags, proc, raw_toks);
+    const toks = try sas.parser.expandProcNumberedRanges(pa, diags, proc, raw_toks);
     // STAT-NAMERANGE-001: `data=d(keep=a--b)` (every procedure) and the Base
     // procedures' VAR/BY/CLASS... lists (`proc print; var a--b;`) used to take
     // only the endpoints silently — loud gap until resolved. The STAT
@@ -3681,9 +3759,9 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
     // STAT-CONTENTS-001: DATASETS' CONTENTS statement produces the same ODS
     // tables but does not route them — a filtered listing would drop it silently.
     if (eqi(proc, "datasets") and ods_listing.open and ods_listing.filtered() and ods_listing.overall != .none and ods_listing.destination != .none and procHasStmt(toks, "contents"))
-        return sas.proc.failGap(diags, 0, "ODS SELECT/EXCLUDE routing of the PROC DATASETS CONTENTS statement is not implemented", .{});
+        return @as(sas.diag.Error!void, sas.proc.failGap(diags, 0, "ODS SELECT/EXCLUDE routing of the PROC DATASETS CONTENTS statement is not implemented", .{}));
     if (ods_listing.trace != null and !routed and !eqi(proc, "lifetest") and ods_listing.accepts(proc))
-        return sas.proc.failGap(diags, 0, "ODS TRACE: object metadata is not implemented for PROC {s}", .{proc});
+        return @as(sas.diag.Error!void, sas.proc.failGap(diags, 0, "ODS TRACE: object metadata is not implemented for PROC {s}", .{proc}));
     // STAT-ODSSEL-001: a procedure that does not route its listing objects
     // cannot honour an ODS SELECT/EXCLUDE list of object names: its listing
     // is held back and, when it printed anything, the step fails loudly
@@ -3707,9 +3785,19 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
         // drops them, EXCLUDE keeps them (graphs route in graphics_svg.zig).
         !ods_listing.onlyGraphs();
     const visible = if (routed) ods_listing.open else !unrouted_named and ods_listing.accepts(proc);
-    const out = if (visible) listing_out else &discard;
+    var proc_out: std.ArrayList(u8) = .empty;
+    var proc_out_seed: usize = 0;
+    if (visible and proc_arena_state != null) {
+        proc_out_seed = @min(listing_out.items.len, 2);
+        if (proc_out_seed > 0) try proc_out.appendSlice(pa, listing_out.items[listing_out.items.len - proc_out_seed ..]);
+    }
+    const out = if (visible) (if (proc_arena_state != null) &proc_out else listing_out) else &discard;
+    var proc_out_flushed = false;
+    errdefer |e| if (e != error.OutOfMemory and !proc_out_flushed and visible and proc_arena_state != null and proc_out.items.len > proc_out_seed) {
+        listing_out.appendSlice(session_a, proc_out.items[proc_out_seed..]) catch {};
+    };
     const graph_sink = if (native_graphics_session) |graphics| graphics.sink() else null;
-    const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = a, .lib = lib, .diags = diags, .capture = &ods_capture, .listing = &ods_listing, .listing_titles = if (eqi(proc, "freq") or eqi(proc, "contents")) g else null, .univariate_plot_sink = graph_sink, .graphics = if (graph_sink != null) native_graphics_session else null, .graph_title = g.titles[0], .page_titles = g };
+    const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = pa, .lib = lib, .diags = diags, .capture = &ods_capture, .listing = &ods_listing, .listing_titles = if (eqi(proc, "freq") or eqi(proc, "contents")) g else null, .univariate_plot_sink = graph_sink, .graphics = if (graph_sink != null) native_graphics_session else null, .graph_title = g.titles[0], .page_titles = g };
     if (native_graphics_session) |graphics| graphics.begin();
     // TITLE/FOOTNOTE print with the report procs (a listing), not with SORT or
     // TRANSPOSE (which produce a dataset, no page). Titles atop, footnotes below.
@@ -3730,7 +3818,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
     // MEANS/SUMMARY place their TITLE lines themselves, centred under
     // CENTER (GAP-meanslisting).
     const own_titles = eqi(proc, "means") or eqi(proc, "summary");
-    if (listing and !print_bysubst and !own_titles) try g.emitTitles(a, out);
+    if (listing and !print_bysubst and !own_titles) try g.emitTitles(pa, out);
     const titles_end = out.items.len;
 
     if (eqi(proc, "sort")) {
@@ -3738,7 +3826,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
         // IN PLACE — it mutates the dataset directly, never through Library.put,
         // so guard the read-only libref here. OUT= to a distinct member routes
         // through put and is caught there.
-        if (sortInPlaceTarget(toks)) |src| if (lib.readonlyOut(src)) return lib.failReadonly(src);
+        if (sortInPlaceTarget(toks)) |src| if (lib.readonlyOut(src)) return @as(sas.diag.Error!void, lib.failReadonly(src));
         try sas.proc.runSort(pcx, toks);
     } else if (eqi(proc, "print")) {
         try printProc(a, out, lib, diags, toks, if (print_bysubst) g else null, if (listing and !print_bysubst) g else null);
@@ -3987,7 +4075,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
                 try g.emitTitles(a, out);
                 try out.appendSlice(a, body.items);
             }
-            return err;
+            return @as(sas.diag.Error!void, err);
         };
         if (body.items.len > 0) {
             try g.emitTitles(a, out);
@@ -4004,7 +4092,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
         var causalgraph_keep = false;
         sas.causalgraph.runKeeping(causalgraph_context, &body, toks, &causalgraph_keep) catch |e| {
             if (causalgraph_keep) try out.appendSlice(a, body.items);
-            return e;
+            return @as(sas.diag.Error!void, e);
         };
         try out.appendSlice(a, body.items);
     } else if (eqi(proc, "psmatch")) {
@@ -4209,7 +4297,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
         // the error (SAS 9.4), so the body is kept on error too.
         sas.hpcandisc.run(hpcandisc_context, &body, toks) catch |e| {
             try out.appendSlice(a, body.items);
-            return e;
+            return @as(sas.diag.Error!void, e);
         };
         try out.appendSlice(a, body.items);
     } else if (eqi(proc, "gampl")) {
@@ -4440,7 +4528,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
                 try g.emitTitles(a, out);
                 try out.appendSlice(a, body.items);
             }
-            return err;
+            return @as(sas.diag.Error!void, err);
         };
         if (body.items.len > 0) {
             try g.emitTitles(a, out);
@@ -4478,7 +4566,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
         sas.glmselect.run(pcx, &body, toks) catch |e| {
             // STAT-COMMON-023: SAS prints Model Information before some EFFECT errors.
             if (body.items.len > 0) try out.appendSlice(a, body.items);
-            return e;
+            return @as(sas.diag.Error!void, e);
         };
         if (body.items.len > 0) {
             try g.emitTitles(a, out);
@@ -4536,7 +4624,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
                 try g.emitTitles(a, out);
                 try out.appendSlice(a, body.items);
             }
-            return err;
+            return @as(sas.diag.Error!void, err);
         };
         if (body.items.len > 0) {
             // FOOTNOTE lines are placed at each page bottom by sas.stdrate.
@@ -4588,7 +4676,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
                 try out.appendSlice(a, body.items);
                 try g.emitFootnotes(a, out);
             }
-            return e;
+            return @as(sas.diag.Error!void, e);
         };
         if (body.items.len > 0) {
             try g.emitTitles(a, out);
@@ -4650,7 +4738,7 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
     } else if (eqi(proc, "transpose")) {
         try sas.proc.runTranspose(pcx, toks);
     } else if (eqi(proc, "sql")) {
-        try sas.sql.run(a, out, lib, diags, g, toks);
+        try sas.sql.run(pa, out, lib, diags, g, toks);
     } else if (eqi(proc, "report")) {
         try sas.proc.runReport(pcx, out, toks);
     } else if (eqi(proc, "tabulate")) {
@@ -4695,12 +4783,18 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
     // missing result (GAP-graphodsoutput).
     const unproduced: ?[]const u8 = if (native_graphics_session) |graphics| ods_capture.unpublished(graphics.drawn.items) else null;
     try ods_capture.finish(lib, diags);
-    if (unproduced) |name| return sas.proc.failGap(diags, 0, "ODS OUTPUT {s}= for PROC {s} is not implemented; SAS creates this graph data set", .{ name, try std.ascii.allocUpperString(a, proc) });
+    if (unproduced) |name| return @as(sas.diag.Error!void, sas.proc.failGap(diags, 0, "ODS OUTPUT {s}= for PROC {s} is not implemented; SAS creates this graph data set", .{ name, try std.ascii.allocUpperString(a, proc) }));
     if (unrouted_named and discard.items.len > titles_end)
-        return sas.proc.failGap(diags, 0, "ODS SELECT/EXCLUDE of individual output objects is not implemented for PROC {s}; its listing was not printed", .{proc});
+        return @as(sas.diag.Error!void, sas.proc.failGap(diags, 0, "ODS SELECT/EXCLUDE of individual output objects is not implemented for PROC {s}; its listing was not printed", .{proc}));
     if (ods_listing.filtered() and out.items.len == titles_end) {
         out.shrinkRetainingCapacity(titles_start);
-    } else if (listing and !print_bysubst) try g.emitFootnotes(a, out);
+    } else if (listing and !print_bysubst) try g.emitFootnotes(pa, out);
+    if (visible and proc_arena_state != null) {
+        if (proc_out.items.len > proc_out_seed) {
+            try listing_out.appendSlice(session_a, proc_out.items[proc_out_seed..]);
+        }
+        proc_out_flushed = true;
+    }
 }
 
 const PrintOpts = struct {
@@ -11559,4 +11653,161 @@ test "SET keeps the first numeric width and warns once on narrowing, identifying
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "WARNING:"));
     try std.testing.expect(std.mem.indexOf(u8, log, "for the variable x by input data set(s)") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "for the BY variable k by input data sets") != null);
+}
+
+test "GH#123 lazy loading skips unreferenced damaged members" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_, .{ .sub_path = "used.csv", .data = "x\n42\n" });
+    try tmp.dir.writeFile(io_, .{ .sub_path = "unused.sas7bdat", .data = "not a valid sas7bdat" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io_, ".", a);
+
+    const src = try std.fmt.allocPrint(a,
+        "libname ld \"{s}\";\n" ++
+            "data out; set ld.used; run;\n" ++
+            "endsas;\n" ++
+            "data never; set ld.unused; run;\n",
+        .{dir_path},
+    );
+    var out: std.ArrayList(u8) = .empty;
+    var d = sas.diag.Diagnostics.init(a);
+    try interpret(a, &out, &d, src, io_);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expect(!diagHas(&d, "damaged or truncated"));
+}
+
+test "GH#123 step arena frees safely while FORMAT, LABEL, and CALL EXECUTE survive" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const src =
+        \\data a;
+        \\  x = 12.5;
+        \\  format x 8.2;
+        \\  label x = 'Measured Value';
+        \\  call execute('data b; set a; y = x * 2; run;');
+        \\run;
+        \\proc print data=b noobs label; run;
+    ;
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(arena.allocator(), &out, src, &log));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Measured Value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "12.50") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "25") != null);
+}
+
+test "GH#123 data _null_ mod() loop does not leak per-call argv in session arena" {
+    var count_state = struct {
+        parent: std.mem.Allocator,
+        bytes: usize = 0,
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.bytes += len;
+            return p;
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.bytes = self.bytes + new_len - memory.len;
+            return true;
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const p = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.bytes = self.bytes + new_len - memory.len;
+            return p;
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    }{ .parent = std.testing.allocator };
+    const counting = std.mem.Allocator{
+        .ptr = &count_state,
+        .vtable = &.{
+            .alloc = @TypeOf(count_state).allocFn,
+            .resize = @TypeOf(count_state).resizeFn,
+            .remap = @TypeOf(count_state).remapFn,
+            .free = @TypeOf(count_state).freeFn,
+        },
+    };
+    var arena = std.heap.ArenaAllocator.init(counting);
+    defer arena.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    var d = sas.diag.Diagnostics.init(arena.allocator());
+    try interpret(arena.allocator(), &out, &d, "data _null_; do i = 1 to 100000; x = mod(i, 7); end; run;", null);
+    try std.testing.expect(!d.hasErrors());
+    // Previously ~14 MB for 100k mod() calls; now bounded well under 256 KB.
+    try std.testing.expect(count_state.bytes < 256 * 1024);
+}
+
+test "GH#123 overwrite and PROC DELETE free old dataset memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const src =
+        \\data a; do i = 1 to 20000; x = i; y = mod(i, 7); output; end; run;
+        \\data a; set a; z = x + y; run;
+        \\data a; set a; z = z + 1; run;
+        \\proc delete data=a; run;
+    ;
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(arena.allocator(), &out, src, &log));
+}
+
+test "GH#123 PROC SORT OUT= stays intact after source is deleted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const src =
+        \\data a;
+        \\  input k $ v;
+        \\  datalines;
+        \\c 3
+        \\a 1
+        \\b 2
+        \\;
+        \\run;
+        \\proc sort data=a out=b; by k; run;
+        \\proc delete data=a; run;
+        \\proc print data=b noobs; run;
+    ;
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(arena.allocator(), &out, src, &log));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "c") != null);
+}
+
+test "GH#123 PROC SQL mutations, TITLE, constraints, and PROC MEANS survive step cleanup" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const src =
+        \\proc sql;
+        \\  title 'SQL Summary Title';
+        \\  create table t (id num not null, grp char(8), val num);
+        \\  insert into t values (1, 'A', 10) values (2, 'A', 20) values (3, 'B', 30);
+        \\  update t set grp = 'C', val = 50 where id = 3;
+        \\  create table agg as select grp, sum(val) as total from t group by grp order by grp;
+        \\  drop table t;
+        \\quit;
+        \\proc means data=agg noprint nway; class grp; var total; output out=m sum=s; run;
+        \\proc print data=m noobs; run;
+    ;
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(arena.allocator(), &out, src, &log));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "SQL Summary Title") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "30") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "50") != null);
 }

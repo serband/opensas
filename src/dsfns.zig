@@ -49,6 +49,13 @@ pub fn bind(lib: *Library) void {
     bound = lib;
 }
 
+/// True if any open SCL cursor (`OPEN(...)`) currently references `ds`.
+/// Used by `Library.releaseDataset` to defer freeing until session end.
+pub fn isOpen(ds: *const Dataset) bool {
+    for (opens.items) |o| if (o.open and o.ds == ds) return true;
+    return false;
+}
+
 /// A `libname NAME "dir"` declaration, as bound by the CLI (BUG-existdisk):
 /// EXIST must see members that live on disk in a libref dir even when nothing
 /// preloaded them into memory — a member named only inside macro text is

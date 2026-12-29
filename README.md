@@ -85,8 +85,11 @@ demographics dataset mapped to the SDTM DM domain, with the expected output.
 `OPTIONS MEMSIZE=256m;` opts `PROC SORT` into a bounded out-of-core merge sort
 that spills to a private temporary file when the working set exceeds the
 budget. There is no default limit: unset `MEMSIZE=` leaves today's in-memory
-sort unchanged. The spill location, privacy rules, and current scope are
-documented in
+sort unchanged. For an unloaded `.sas7bdat` or `.xpt` member in a directory
+libref, `MEMSIZE=` also enables a disk-to-disk streaming path that never builds
+a `Dataset`; output is written atomically as native `.sas7bdat`. The spill
+location, privacy rules, streaming fallbacks, and current scope are documented
+in
 [`docs/out-of-core-sort.md`](docs/out-of-core-sort.md).
 
 ### Graphics

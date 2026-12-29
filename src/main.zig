@@ -599,24 +599,31 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
                 try ctx.diags.note(0, step_halt_note, .{});
                 continue;
             }
-            // Lazy disk loading (GH#123): load only the two-level members this
-            // step actually references, after coalescing against current librefs
-            // (a runtime LIBNAME earlier in the chunk may have bound a new one).
+            // PR3: an unloaded disk SAS7BDAT can go straight file -> engine ->
+            // file under MEMSIZE, never materializing a Dataset. Everything
+            // outside that narrow contract still uses the lazy loader below.
+            var streamed = false;
             if (ctx.io) |iov| {
-                const load_toks = try coalesceLibrefs(a, step_toks, ctx.librefs.items);
-                try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, load_toks, ctx.loaded_ro, ctx.damaged, ctx.diags);
-                if (ctx.diags.hasStepErrors()) {
-                    try ctx.diags.note(0, step_halt_note, .{});
-                    continue;
+                if (sas.io.global_memsize_bytes != null)
+                    streamed = try tryStreamingSort(ctx, step_toks, iov);
+                if (!streamed) {
+                    const load_toks = try coalesceLibrefs(a, step_toks, ctx.librefs.items);
+                    try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, load_toks, ctx.loaded_ro, ctx.damaged, ctx.diags);
+                    if (ctx.diags.hasStepErrors()) {
+                        try ctx.diags.note(0, step_halt_note, .{});
+                        continue;
+                    }
                 }
             }
-            // PROC COPY runs here, not in runProc: it needs the CURRENT libref
-            // bindings and Io to write through them eagerly (GAP-proccopy).
-            ctx.lib.beginStep();
-            defer ctx.lib.endStep();
-            if (step_toks.len > 1 and eqi(step_toks[0].text, "proc") and eqi(step_toks[1].text, "copy")) {
-                try runProcCopy(ctx, step_toks);
-            } else try runStep(a, ctx.out, ctx.lib, ctx.diags, step_toks, ctx.globals, ctx.io, ctx.librefs.items, &ctx.reg_session, &ctx.glm_session);
+            if (!streamed) {
+                // PROC COPY runs here, not in runProc: it needs the CURRENT libref
+                // bindings and Io to write through them eagerly (GAP-proccopy).
+                ctx.lib.beginStep();
+                defer ctx.lib.endStep();
+                if (step_toks.len > 1 and eqi(step_toks[0].text, "proc") and eqi(step_toks[1].text, "copy")) {
+                    try runProcCopy(ctx, step_toks);
+                } else try runStep(a, ctx.out, ctx.lib, ctx.diags, step_toks, ctx.globals, ctx.io, ctx.librefs.items, &ctx.reg_session, &ctx.glm_session);
+            }
             // NOTE parity (GH#3 ISS-steperrhalt): real SAS ends the FAILING step
             // ITSELF with the same NOTE the later skipped steps get (Language
             // Reference: Concepts Ch.8 Examples 8.2/8.4/8.8) — opensas used to
@@ -1348,6 +1355,363 @@ fn collectProcDatasetsLibMembers(a: std.mem.Allocator, toks: []const Token) ![]T
         i = j;
     }
     return out.toOwnedSlice(a);
+}
+
+fn streamStripWork(name: []const u8) []const u8 {
+    return if (name.len >= 5 and eqi(name[0..5], "work.")) name[5..] else name;
+}
+
+fn streamOptionGroup(toks: []const Token, value_idx: usize, next: *usize) []const Token {
+    if (value_idx + 1 < toks.len and toks[value_idx + 1].tag == .lparen) {
+        var pos = value_idx + 1;
+        const inner = skipParens(toks, &pos);
+        next.* = pos;
+        return inner;
+    }
+    next.* = value_idx + 1;
+    return &.{};
+}
+
+fn streamSortBenignOption(name: []const u8) bool {
+    inline for (.{ "tagsort", "equals", "noequals", "threads", "nothreads", "overwrite", "datecopy" }) |o|
+        if (eqi(name, o)) return true;
+    return false;
+}
+
+/// The streaming SORT hook only accepts KEEP=/DROP=/RENAME= dataset options.
+/// WHERE=, OBS=, data-set labels and other changing options fall back to the
+/// already-tested Dataset path in proc.zig.
+fn streamSortOptionsSupported(opts: []const Token) bool {
+    var depth: usize = 0;
+    for (opts, 0..) |t, i| {
+        if (t.tag == .lparen) {
+            depth += 1;
+        } else if (t.tag == .rparen) {
+            if (depth > 0) depth -= 1;
+        } else if (depth == 0 and t.tag == .name and i + 1 < opts.len and opts[i + 1].tag == .eq) {
+            if (!(eqi(t.text, "keep") or eqi(t.text, "drop") or eqi(t.text, "rename"))) return false;
+        }
+    }
+    return true;
+}
+
+fn streamCollectRenames(
+    a: std.mem.Allocator,
+    opts: []const Token,
+    olds: *std.ArrayList([]const u8),
+    news: *std.ArrayList([]const u8),
+) !void {
+    var i: usize = 0;
+    while (i + 2 < opts.len) : (i += 1) {
+        if (!(opts[i].tag == .name and eqi(opts[i].text, "rename") and
+            opts[i + 1].tag == .eq and opts[i + 2].tag == .lparen)) continue;
+        var depth: usize = 1;
+        var j = i + 3;
+        while (j < opts.len and depth > 0) {
+            if (opts[j].tag == .lparen) {
+                depth += 1;
+                j += 1;
+            } else if (opts[j].tag == .rparen) {
+                depth -= 1;
+                j += 1;
+            } else if (depth == 1 and opts[j].tag == .name and j + 2 < opts.len and
+                opts[j + 1].tag == .eq and opts[j + 2].tag == .name)
+            {
+                try olds.append(a, opts[j].text);
+                try news.append(a, opts[j + 2].text);
+                j += 3;
+            } else j += 1;
+        }
+        i = j - 1;
+    }
+}
+
+fn streamMapProjection(
+    a: std.mem.Allocator,
+    source: *const sas.dataset.Dataset,
+    view: *const sas.dataset.Dataset,
+    olds: []const []const u8,
+    news: []const []const u8,
+) !?[]usize {
+    const out = try a.alloc(usize, view.columns.items.len);
+    for (view.columns.items, 0..) |c, i| {
+        var wanted = c.name;
+        var found: usize = 0;
+        for (olds, news) |old, new| if (eqi(c.name, new)) {
+            wanted = old;
+            found += 1;
+        };
+        if (found > 1) return null;
+        out[i] = source.indexOf(wanted) orelse return null;
+    }
+    return out;
+}
+
+fn streamCloneMetadata(a: std.mem.Allocator, src: *const sas.dataset.Dataset, name: []const u8) !*sas.dataset.Dataset {
+    const ds = try a.create(sas.dataset.Dataset);
+    ds.* = sas.dataset.Dataset.init(a, try a.dupe(u8, name));
+    ds.label = if (src.label) |l| try a.dupe(u8, l) else null;
+    ds.ds_type = if (src.ds_type) |t| try a.dupe(u8, t) else null;
+    ds.crdate = src.crdate;
+    ds.modate = src.modate;
+    for (src.columns.items) |c| {
+        const idx = try ds.addColumn(c.name, c.type);
+        ds.columns.items[idx].format = if (c.format) |f| try a.dupe(u8, f) else null;
+        ds.columns.items[idx].informat = if (c.informat) |f| try a.dupe(u8, f) else null;
+        ds.columns.items[idx].label = if (c.label) |l| try a.dupe(u8, l) else null;
+        ds.columns.items[idx].len = c.len;
+    }
+    return ds;
+}
+
+fn streamFindCachedSlot(lib: *sas.exec.Library, name: []const u8) ?usize {
+    for (lib.names.items, 0..) |nm, i|
+        if (eqi(streamStripWork(nm), streamStripWork(name))) return i;
+    return null;
+}
+
+fn streamQualifiedUpper(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '.') != null) return std.ascii.allocUpperString(a, name);
+    return std.fmt.allocPrint(a, "WORK.{s}", .{try std.ascii.allocUpperString(a, name)});
+}
+
+/// Narrow PR3 fast path. It returns false for every construct outside the
+/// streaming contract so the normal lazy-load + PR2 bridge handles it. It only
+/// touches a destination after all parsing, encryption and budget checks pass.
+fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
+    if (toks.len < 2 or !eqi(toks[0].text, "proc") or !eqi(toks[1].text, "sort")) return false;
+
+    var data_name: ?[]const u8 = null;
+    var out_name: ?[]const u8 = null;
+    var data_opts: []const Token = &.{};
+    var out_opts: []const Token = &.{};
+    var nodupkey = false;
+    var noduprec = false;
+    var linguistic = sas.io.global_sortseq_linguistic;
+    var i: usize = 2;
+    while (i < toks.len and toks[i].tag != .semicolon) {
+        const t = toks[i];
+        if (t.tag == .name and i + 2 < toks.len and toks[i + 1].tag == .eq) {
+            if (eqi(t.text, "data") and toks[i + 2].tag == .name) {
+                data_name = toks[i + 2].text;
+                data_opts = streamOptionGroup(toks, i + 2, &i);
+                continue;
+            }
+            if (eqi(t.text, "out") and toks[i + 2].tag == .name) {
+                out_name = toks[i + 2].text;
+                out_opts = streamOptionGroup(toks, i + 2, &i);
+                continue;
+            }
+            if (eqi(t.text, "sortseq") and toks[i + 2].tag == .name) {
+                if (i + 3 < toks.len and toks[i + 3].tag == .lparen) return false;
+                if (eqi(toks[i + 2].text, "linguistic")) {
+                    linguistic = true;
+                } else if (eqi(toks[i + 2].text, "ascii")) {
+                    linguistic = false;
+                } else return false;
+                i += 3;
+                continue;
+            }
+            if (eqi(t.text, "dupout")) return false;
+            return false;
+        }
+        if (t.tag == .name and eqi(t.text, "nodupkey")) {
+            nodupkey = true;
+            i += 1;
+        } else if (t.tag == .name and (eqi(t.text, "noduprec") or eqi(t.text, "nodup") or eqi(t.text, "noduprecs"))) {
+            noduprec = true;
+            i += 1;
+        } else if (t.tag == .name and streamSortBenignOption(t.text)) {
+            i += 1;
+        } else return false;
+    }
+    const header_end = i;
+    if (header_end >= toks.len or toks[header_end].tag != .semicolon) return false;
+    const input_name = data_name orelse return false;
+    const out_target = out_name orelse input_name;
+    if (eqi(out_target, "_null_")) return false;
+    if (!streamSortOptionsSupported(data_opts) or !streamSortOptionsSupported(out_opts)) return false;
+    const in_place = out_name == null or eqi(streamStripWork(out_name.?), streamStripWork(input_name));
+
+    const in_two = splitTwoLevel(ctx.librefs.items, input_name) orelse return false;
+    if (sas.io.endsWithIgnoreCase(in_two.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(in_two.lr.dir, ".xpt")) return false;
+    if (ctx.lib.find(input_name) != null or ctx.damaged.contains(input_name)) return false;
+    const out_two = splitTwoLevel(ctx.librefs.items, out_target) orelse return false;
+    if (sas.io.endsWithIgnoreCase(out_two.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(out_two.lr.dir, ".xpt")) return false;
+    if (ctx.lib.readonlyOut(out_target)) {
+        _ = ctx.lib.failReadonly(out_target) catch {};
+        return true;
+    }
+    if (ctx.lib.invalidOut(out_target)) {
+        _ = ctx.lib.failInvalid(out_target) catch {};
+        return true;
+    }
+    Io.Dir.cwd().access(io, out_two.lr.dir, .{}) catch return false;
+
+    const sas7_in_path = try std.fmt.allocPrint(ctx.a, "{s}/{s}.sas7bdat", .{ in_two.lr.dir, in_two.ds });
+    const xpt_in_path = try std.fmt.allocPrint(ctx.a, "{s}/{s}.xpt", .{ in_two.lr.dir, in_two.ds });
+    var in_path = sas7_in_path;
+    var input_format: sas.engine.stream_sort.InputFormat = .sas7bdat;
+    if (Io.Dir.cwd().access(io, sas7_in_path, .{})) |_| {} else |_| {
+        Io.Dir.cwd().access(io, xpt_in_path, .{}) catch return false;
+        in_path = xpt_in_path;
+        input_format = .xpt;
+    }
+    const out_path = try std.fmt.allocPrint(ctx.a, "{s}/{s}.sas7bdat", .{ out_two.lr.dir, out_two.ds });
+
+    const prod_a = sas.engine.dataset_sort.engineAllocator();
+    var scratch_arena = std.heap.ArenaAllocator.init(prod_a);
+    defer scratch_arena.deinit();
+    const scratch_a = scratch_arena.allocator();
+
+    const source_ds = blk: {
+        if (input_format == .sas7bdat) {
+            var reader = sas.sas7bdat.StreamReader.open(prod_a, io, in_path, input_name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.KeyRequired, error.WrongKey, error.UnsupportedEncryption, error.PasswordRequired => return ctx.diags.fail(
+                    error.ExecError,
+                    toks[1].line,
+                    "PROC SORT: MEMSIZE= cannot be used with an encrypted input member because out-of-core spill files would contain plaintext",
+                    .{},
+                ),
+                else => return false,
+            };
+            defer reader.deinit();
+            break :blk try streamCloneMetadata(scratch_a, reader.dataset(), input_name);
+        } else {
+            var reader = sas.xport.StreamReader.open(prod_a, io, in_path, input_name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            defer reader.deinit();
+            break :blk try streamCloneMetadata(scratch_a, reader.dataset, input_name);
+        }
+    };
+
+    const in_view = try streamCloneMetadata(scratch_a, source_ds, input_name);
+    var in_old: std.ArrayList([]const u8) = .empty;
+    var in_new: std.ArrayList([]const u8) = .empty;
+    try streamCollectRenames(scratch_a, data_opts, &in_old, &in_new);
+    if (data_opts.len > 0) {
+        sas.io.applyDatasetOptions(scratch_a, in_view, data_opts, ctx.diags, true) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return true;
+        };
+        if (ctx.diags.hasStepErrors()) return true;
+    }
+    const input_projection = try streamMapProjection(scratch_a, source_ds, in_view, in_old.items, in_new.items) orelse return false;
+
+    const out_view = try streamCloneMetadata(scratch_a, in_view, out_two.ds);
+    var out_old: std.ArrayList([]const u8) = .empty;
+    var out_new: std.ArrayList([]const u8) = .empty;
+    try streamCollectRenames(scratch_a, out_opts, &out_old, &out_new);
+    if (out_opts.len > 0) {
+        sas.io.applyDatasetOptions(scratch_a, out_view, out_opts, ctx.diags, false) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return true;
+        };
+        if (ctx.diags.hasStepErrors()) return true;
+    }
+    if (out_view.columns.items.len == 0) return false;
+    const output_projection = try streamMapProjection(scratch_a, in_view, out_view, out_old.items, out_new.items) orelse return false;
+    out_view.crdate = null;
+    out_view.modate = null;
+    out_view.stamp();
+
+    var j = header_end;
+    while (j < toks.len and toks[j].tag == .semicolon) j += 1;
+    if (j >= toks.len or toks[j].tag != .name or !eqi(toks[j].text, "by")) return false;
+    j += 1;
+    var keys: std.ArrayList(sas.engine.stream_sort.Key) = .empty;
+    var desc = false;
+    while (j < toks.len and toks[j].tag != .semicolon) : (j += 1) {
+        const t = toks[j];
+        if (t.tag != .name) return false;
+        if (eqi(t.text, "descending")) {
+            desc = true;
+            continue;
+        }
+        if (eqi(t.text, "_all_") or eqi(t.text, "_numeric_") or eqi(t.text, "_character_")) {
+            const only_num = eqi(t.text, "_numeric_");
+            const only_char = eqi(t.text, "_character_");
+            for (in_view.columns.items, 0..) |c, ci| {
+                if (only_num and c.type != .num) continue;
+                if (only_char and c.type != .char) continue;
+                try keys.append(scratch_a, .{ .col = ci, .desc = desc });
+            }
+            desc = false;
+            continue;
+        }
+        if (eqi(t.text, "groupformat") or eqi(t.text, "notsorted")) return false;
+        const ci = in_view.indexOf(t.text) orelse return false;
+        try keys.append(scratch_a, .{ .col = ci, .desc = desc });
+        desc = false;
+    }
+    if (keys.items.len == 0 or j >= toks.len or toks[j].tag != .semicolon) return false;
+    j += 1;
+    while (j < toks.len and toks[j].tag == .semicolon) j += 1;
+    if (j < toks.len and toks[j].tag == .name and (eqi(toks[j].text, "run") or eqi(toks[j].text, "quit"))) {
+        j += 1;
+    } else if (j < toks.len and toks[j].tag != .eof) return false;
+    while (j < toks.len and (toks[j].tag == .semicolon or toks[j].tag == .eof)) j += 1;
+    if (j < toks.len) return false;
+
+    const memory_limit = sas.io.global_memsize_bytes orelse return false;
+    ctx.lib.beginStep();
+    defer ctx.lib.endStep();
+    const result = sas.engine.stream_sort.run(prod_a, io, .{
+        .input_path = in_path,
+        .output_path = out_path,
+        .input_projection = input_projection,
+        .output_projection = output_projection,
+        .output_meta = out_view,
+        .keys = keys.items,
+        .linguistic = linguistic,
+        .nodupkey = nodupkey,
+        .noduprec = noduprec,
+        .memory_limit = memory_limit,
+        .input_format = input_format,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MemoryBudgetTooSmall, error.OutOfBufferMemory => return ctx.diags.fail(
+            error.ExecError,
+            toks[1].line,
+            "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset",
+            .{memory_limit},
+        ),
+        error.SpillIoError => return ctx.diags.fail(error.ExecError, toks[1].line, "PROC SORT: out-of-core sort could not create or use a spill file", .{}),
+        else => return ctx.diags.fail(error.ExecError, toks[1].line, "PROC SORT: out-of-core sort failed ({s})", .{@errorName(err)}),
+    };
+
+    // Prefer the native file (authoritative on reload) and remove a stale CSV
+    // sidecar so no reader can observe rows from the previous contents.
+    const csv_path = try std.fmt.allocPrint(scratch_a, "{s}/{s}.csv", .{ out_two.lr.dir, out_two.ds });
+    Io.Dir.cwd().deleteFile(io, csv_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => try ctx.diags.report(.warning, 0, "Could not remove stale CSV sidecar {s} ({t}).", .{ csv_path, err }),
+    };
+    const lpath = try std.fmt.allocPrint(scratch_a, "{s}/{s}{s}", .{ out_two.lr.dir, out_two.ds, sas.io.label_ext });
+    if (try sas.io.labelSidecar(scratch_a, out_view)) |meta| {
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = lpath, .data = meta }) catch |err| {
+            try ctx.diags.report(.warning, 0, "Could not write label sidecar {s} ({t}).", .{ lpath, err });
+        };
+    } else {
+        Io.Dir.cwd().deleteFile(io, lpath) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => try ctx.diags.report(.warning, 0, "Could not remove stale label sidecar {s} ({t}).", .{ lpath, err }),
+        };
+    }
+
+    if (streamFindCachedSlot(ctx.lib, out_target)) |slot| ctx.lib.removeAt(slot);
+    ctx.lib.clearOutputIntent(out_target);
+    const enc_key = try std.ascii.allocLowerString(scratch_a, streamStripWork(out_target));
+    _ = ctx.lib.loaded_encrypted.remove(enc_key);
+    if (!in_place or data_opts.len > 0) {
+        const nobs = try std.fmt.allocPrint(scratch_a, "{d}", .{result.rows_out});
+        try ctx.lib.setMacroVar("sysnobs", nobs);
+        try ctx.lib.setMacroVar("syslast", try streamQualifiedUpper(scratch_a, out_target));
+    }
+    return true;
 }
 
 fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics) !void {
@@ -12504,4 +12868,191 @@ test "GH#123 loading a CSV disk member does not leak parsed rows into session ar
     try std.testing.expect(std.mem.indexOf(u8, try d.render(), "N=5000") != null);
     // Parsed rows live in the dataset's owned arena; session_a stays well under 128 KB.
     try std.testing.expect(count_state.bytes < 128 * 1024);
+}
+
+test "PR3 streaming PROC SORT runs unloaded disk input to disk output and reloads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io_, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{dir_path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    const setup = try std.fmt.allocPrint(a,
+        \\{s}data o.src;
+        \\  length grp $6 note $8;
+        \\  label val='Value label';
+        \\  format val best8.2;
+        \\  do i=1 to 3000;
+        \\    grp = cats('g', mod(i, 11));
+        \\    val = mod(i*17, 1009) - 500;
+        \\    note = cats('n', mod(i,5));
+        \\    output;
+        \\  end;
+        \\run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, setup, &log, io_));
+
+    const sort_src = try std.fmt.allocPrint(a,
+        \\{s}options memsize=1m;
+        \\proc sort data=o.src out=o.out; by grp descending val; run;
+        \\data _null_; set o.out end=e;
+        \\  if e then put 'STREAM rows=' _n_;
+        \\run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, sort_src, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "STREAM rows=3000") != null);
+    try tmp.dir.access(io_, "src.sas7bdat", .{});
+    try tmp.dir.access(io_, "src.csv", .{});
+    try tmp.dir.access(io_, "out.sas7bdat", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_, "out.csv", .{}));
+
+    const bytes = try tmp.dir.readFileAlloc(io_, "out.sas7bdat", a, .limited(64 * 1024 * 1024));
+    const ds = try sas.sas7bdat.read(a, bytes, "work.out");
+    try std.testing.expectEqual(@as(usize, 3000), ds.rowCount());
+    const gi = ds.indexOf("grp").?;
+    const vi = ds.indexOf("val").?;
+    try std.testing.expectEqualStrings("Value label", ds.columns.items[vi].label.?);
+    try std.testing.expectEqualStrings("BEST8.2", ds.columns.items[vi].format.?);
+    for (ds.rows.items, 0..) |row, i| {
+        if (i == 0) continue;
+        const prev = ds.rows.items[i - 1];
+        const grp_ord = sas.proc.cmpValue(prev[gi], row[gi]);
+        try std.testing.expect(grp_ord != .gt);
+        if (grp_ord == .eq) try std.testing.expect(sas.proc.cmpValue(prev[vi], row[vi]) != .lt);
+    }
+}
+
+test "PR3 streaming PROC SORT handles input/output projection and evicts stale output cache" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io_, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{dir_path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    const setup = try std.fmt.allocPrint(a,
+        \\{s}data o.src; do i=1 to 20; a=mod(i,4); b=cats('b',i); c=i; output; end; run;
+        \\data o.out; z=99; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, setup, &log, io_));
+
+    const src = try std.fmt.allocPrint(a,
+        \\{s}options memsize=1m;
+        \\data _null_; set o.out end=e; if e then put 'CACHE_OLD=' _n_; run;
+        \\proc sort data=o.src(keep=b a c rename=(a=grp))
+        \\  out=o.out(keep=b c rename=(b=label)); by grp; run;
+        \\data _null_; set o.out(obs=1); put 'PROJ label=' label ' c=' c; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, src, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "CACHE_OLD=1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "PROJ label=b4") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_, "out.csv", .{}));
+
+    const bytes = try tmp.dir.readFileAlloc(io_, "out.sas7bdat", a, .limited(16 * 1024 * 1024));
+    const ds = try sas.sas7bdat.read(a, bytes, "work.out");
+    try std.testing.expectEqual(@as(usize, 2), ds.columns.items.len);
+    try std.testing.expectEqualStrings("label", ds.columns.items[0].name);
+    try std.testing.expectEqualStrings("c", ds.columns.items[1].name);
+    try std.testing.expectEqualStrings("b4", ds.rows.items[0][0].str);
+    try std.testing.expectEqual(@as(f64, 4), ds.rows.items[0][1].num);
+}
+
+test "PR3 streaming sort reads XPORT input and applies NODUPKEY/NODUPREC" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io_, ".", a);
+    const xpt_prefix = try std.fmt.allocPrint(a, "libname x xport '{s}/src.xpt'; ", .{dir_path});
+    const dir_prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{dir_path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const setup = try std.fmt.allocPrint(a,
+        \\{s}data x.src;
+        \\  x=2; y='a'; output; x=1; y='b'; output;
+        \\  x=1; y='b'; output; x=1; y='a'; output; x=2; y='a'; output;
+        \\run;
+    , .{xpt_prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, setup, &log, io_));
+
+    const sort_src = try std.fmt.allocPrint(a,
+        \\{s}options memsize=1m;
+        \\proc sort data=o.src out=o.nd nodupkey; by x; run;
+        \\proc sort data=o.src out=o.nr noduprec; by x y; run;
+        \\data _null_; set o.nd end=e; if e then put 'ND=' _n_; run;
+        \\data _null_; set o.nr end=e; if e then put 'NR=' _n_; run;
+    , .{dir_prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, sort_src, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "ND=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "NR=3") != null);
+    try tmp.dir.access(io_, "nd.sas7bdat", .{});
+    try tmp.dir.access(io_, "nr.sas7bdat", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_, "nd.csv", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_, "nr.csv", .{}));
+}
+
+test "PR3 streaming PROC SORT preserves SYSLAST parity and failure atomicity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io_, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{dir_path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const setup = try std.fmt.allocPrint(a,
+        \\{s}data o.src; do x=3 to 1 by -1; output; end; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, setup, &log, io_));
+
+    const out_src = try std.fmt.allocPrint(a,
+        \\{s}data b; z=1; run; options memsize=1m;
+        \\proc sort data=o.src out=o.dst; by x; run;
+        \\data _null_; put 'SYS [' "&syslast" '] [' "&sysnobs" ']'; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, out_src, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "SYS [O.DST] [3]") != null);
+
+    const inplace_src = try std.fmt.allocPrint(a,
+        \\{s}data b; z=1; run; options memsize=1m;
+        \\proc sort data=o.src; by x; run;
+        \\data _null_; put 'SYS [' "&syslast" '] [' "&sysnobs" ']'; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, inplace_src, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "SYS [WORK.B] [1]") != null);
+
+    const filtered_src = try std.fmt.allocPrint(a,
+        \\{s}data b; z=1; run; options memsize=1m;
+        \\proc sort data=o.src(keep=x); by x; run;
+        \\data _null_; put 'SYS [' "&syslast" '] [' "&sysnobs" ']'; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, filtered_src, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "SYS [O.SRC] [3]") != null);
+
+    const before = try tmp.dir.readFileAlloc(io_, "src.sas7bdat", a, .limited(16 * 1024 * 1024));
+    const too_small = try std.fmt.allocPrint(a,
+        \\{s}options memsize=1;
+        \\proc sort data=o.src; by x; run;
+    , .{prefix});
+    try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out, too_small, &log, io_));
+    try std.testing.expect(std.mem.indexOf(u8, log, "is too small for the out-of-core sort") != null);
+    const after = try tmp.dir.readFileAlloc(io_, "src.sas7bdat", a, .limited(16 * 1024 * 1024));
+    try std.testing.expectEqualSlices(u8, before, after);
 }

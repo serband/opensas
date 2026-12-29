@@ -1,9 +1,8 @@
 # Out-of-core PROC SORT (`OPTIONS MEMSIZE=`)
 
-This is the second slice of the roadmap in
-[GH#123](https://github.com/kirha-ai/opensas/issues/123). It adds the reusable
-out-of-core engine primitives and makes `PROC SORT` use them when the user opts
-in with `OPTIONS MEMSIZE=`.
+This covers the out-of-core engine and bounded `PROC SORT` work from
+[GH#123](https://github.com/kirha-ai/opensas/issues/123). The opt-in is
+`OPTIONS MEMSIZE=`.
 
 ## Enabling it
 
@@ -52,13 +51,54 @@ Spill files can contain unencrypted row data. The engine therefore:
 On a platform with no filesystem (`wasm32-wasi` in the browser demo), the same
 tables and sort code fall back to the in-memory backing store.
 
+## Streaming disk-to-disk PROC SORT
+
+With `MEMSIZE=` set and native I/O available, `PROC SORT` can bypass the
+interpreter's row-oriented `Dataset` entirely for an unloaded directory-libref
+member. The fast path is:
+
+```text
+.sas7bdat / .xpt page stream -> ColumnTable -> externalSort -> .sas7bdat page stream
+```
+
+The streaming `.sas7bdat` reader reads the header and META/MIX pages once and
+then one observation page at a time. Its writer reuses the standard metadata
+builder, streams DATA pages, and patches the final row/page counts and locations
+at finish. The `.xpt` reader/writer use the same fixed-stride raw-row interface
+(IBM float conversion stays at the file boundary). Both support projection so
+dropped input columns are never decoded or spilled.
+
+The fast path is deliberately conservative. It is used only for an unloaded
+input member (`.sas7bdat` preferred, then `.xpt`), a directory libref output
+that is in-place or a disk `OUT=`, and supported options:
+
+- `BY`, `DESCENDING`, `_ALL_`, `_NUMERIC_`, `_CHARACTER_`;
+- `SORTSEQ=ASCII|LINGUISTIC`;
+- `NODUPKEY`, `NODUPREC`;
+- input/output dataset `KEEP=`, `DROP=`, and `RENAME=`.
+
+`WHERE=`, `OUT=_NULL_`, `DUPOUT=`, `OUT=work.x`, an already-loaded input, a
+single-file libref, encrypted input, and any unsupported option fall back to the
+PR 2 Dataset bridge transparently. An encrypted input still fails with the same
+loud error before any spill or output is written.
+
+The output is a newly written native `.sas7bdat` member (including when the
+input was `.xpt`). Its atomic replacement leaves an existing destination
+byte-for-byte untouched until the completed file is committed. Stale `.csv`
+sidecars are removed, `.labels` metadata is rewritten, and any stale in-memory
+member with the destination name is retired so a later step reloads the new
+file. Unfiltered in-place sorts do not advance `&SYSLAST`/`&SYSNOBS`, matching
+the ordinary in-memory path.
+
 ## Current scope
 
-This PR wires the **sort** path. The input `Dataset` is still materialized in
-RAM by the interpreter's existing row-oriented storage; streaming `.sas7bdat`/
-`.xpt`/`.csv` I/O and a streaming DATA step are later PRs in the GH#123
-roadmap. So `MEMSIZE` currently bounds the sort engine's working set, not the
-total memory of the whole program.
+The streaming fast path above avoids materializing a `Dataset` or a whole file
+image, and the `MEMSIZE` accounting includes the reader/writer page buffers and
+raw-row scratch buffers as well as the sort engine. Cases that fall back to the
+PR 2 bridge still materialize the input via the interpreter's existing
+row-oriented storage; streaming DATA-step and general file-I/O integration are
+later GH#123 work. `MEMSIZE` is therefore not a total program-memory cap for
+fallback cases.
 
 `MEMSIZE=` cannot be used to sort an encrypted input member: the engine would
 have to spill decrypted rows. Such a sort fails loudly; without `MEMSIZE`,
@@ -72,6 +112,14 @@ the single opt-in for this slice.
   packed column storage (including all 28 SAS special missing values), external
   merge sort parity against the interpreter's stable sort, the exact
   single-run `NODUPKEY` boundary, the Dataset bridge, `MEMSIZE` parsing/reset,
-  encrypted-member refusal, and spill directory policy.
+  encrypted-member refusal, and spill directory policy. Streaming reader/writer
+  tests compare `.sas7bdat` files (32-bit and 64-bit, truncated numerics and all
+  special missings) and `.xpt` files cell-for-cell with the existing readers,
+  including projection and metadata.
+- A 220,000-row, roughly 17 MB `.sas7bdat` is stream-generated under a 2 MB
+  `MEMSIZE` budget; the heap-peak assertion wraps the streaming sort in a
+  counting allocator and requires the peak to stay well below the file size,
+  then re-reads the sorted file to verify count, order, tie stability, and
+  metadata.
 - Corpus fixtures run `PROC SORT` with `MEMSIZE=64K` and compare the listing
   with the ordinary in-memory path.

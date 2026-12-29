@@ -8377,10 +8377,14 @@ fn contentsRow(arena: std.mem.Allocator, out: *std.ArrayList(u8), cells: [7][]co
 
 /// Rename a library member in place (CHANGE old=new; / RENAME at member level):
 /// the same Dataset keeps its slot under the new name; the old name disappears.
-fn dsRename(lib: *Library, old: []const u8, new: []const u8) bool {
+fn dsRename(lib: *Library, old: []const u8, new: []const u8) diag.Error!bool {
     for (lib.names.items, 0..) |n, i| if (eqi(n, old)) {
-        lib.names.items[i] = new; // token text is program-arena-lived
-        lib.sets.items[i].name = new;
+        // The caller's qualification may live in the PROC scratch arena; the
+        // rename must persist in the library arena for later steps and write-back.
+        const owned = try lib.arena.dupe(u8, new);
+        lib.names.items[i] = owned;
+        lib.sets.items[i].name = owned;
+        lib.sets.items[i].read_only_loaded = false;
         return true;
     };
     return false;
@@ -8732,9 +8736,8 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, vie
     if (base.owned_arena != null) {
         try lib.put(bn, base);
     } else {
-        // Re-install BASE as a FRESH object: the end-of-run writer skips a
-        // disk-loaded input by pointer identity, so re-saving under the same
-        // pointer would silently drop the appended rows on reload.
+        // Non-owned wrappers are re-installed as a fresh object; Library.put
+        // then clones it into the owned arena when a backing allocator exists.
         const saved = try arena.create(Dataset);
         saved.* = base.*;
         try lib.put(bn, saved);
@@ -9276,6 +9279,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                 if (lib.encryptedMember(cur.?.name) != null)
                     return failGap(diags, kw.line, "PROC DATASETS: MODIFY of encrypted member {s} is not supported", .{cur.?.name});
                 cur.?.touch();
+                cur.?.read_only_loaded = false; // modified: persist on exit
                 // `modify d (label='…')` — set the dataset label (BUG-datasetsstrip)
                 for (stmt[2..], 2..) |tk, k| {
                     if (tkKw(tk, "label") and k + 2 < stmt.len and stmt[k + 1].tag == .eq and stmt[k + 2].tag == .string) {
@@ -9343,7 +9347,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                     const oldq = try dsQualify(arena, libname, stmt[k].text);
                     if (lib.encryptedMember(oldq) != null or dsfns.encryptedOnDisk(newq))
                         return failGap(diags, kw.line, "PROC DATASETS: CHANGE involving an encrypted member is not supported", .{});
-                    if (!dsRename(lib, oldq, newq) and !(nowarn and !dsfns.onDisk(oldq)))
+                    if (!try dsRename(lib, oldq, newq) and !(nowarn and !dsfns.onDisk(oldq)))
                         unsupported("PROC DATASETS: CHANGE member not found");
                 } else break;
             }

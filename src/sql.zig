@@ -1462,7 +1462,7 @@ fn runAlter(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, s
                 const idx = try ds.?.addColumn(cname, ty);
                 if (awidth) |w| ds.?.columns.items[idx].len = w;
                 for (ds.?.rows.items) |*r| { // back-fill existing rows with missing
-                    const nr = try arena.alloc(Value, idx + 1);
+                    const nr = try ds.?.arena.alloc(Value, idx + 1);
                     @memcpy(nr[0..idx], r.*);
                     nr[idx] = missingOf(ty);
                     r.* = nr;
@@ -1492,7 +1492,7 @@ fn runAlter(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, s
                 };
                 _ = ds.?.columns.orderedRemove(j);
                 for (ds.?.rows.items) |*r| {
-                    const nr = try arena.alloc(Value, r.len - 1);
+                    const nr = try ds.?.arena.alloc(Value, r.len - 1);
                     @memcpy(nr[0..j], r.*[0..j]);
                     @memcpy(nr[j..], r.*[j + 1 ..]);
                     r.* = nr;

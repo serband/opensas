@@ -10,6 +10,10 @@ pub const names = [_][]const u8{ "ModelInfo", "ClassLevels", "Dimensions", "NObs
 const Request = struct { table: []const u8, target: []const u8, result: ?*Dataset = null };
 pub const Capture = struct {
     requests: std.ArrayList(Request) = .empty,
+    /// Long-lived arena that published results must survive in. A PROC error
+    /// leaves requests in the global capture until a later PROC finishes them,
+    /// so the caller's step/PROC scratch arena must not own these rows.
+    persist_arena: ?std.mem.Allocator = null,
     pub fn wants(self: *const Capture, name: []const u8) bool {
         for (self.requests.items) |r| if (eq(r.table, name)) return true;
         return false;
@@ -60,11 +64,12 @@ pub const Capture = struct {
         for (part.columns.items, 0..) |c, i| for (part.columns.items[0..i]) |previous| {
             if (eq(c.name, previous.name)) return d.fail(error.ParseError, 0, "ODS OUTPUT: ambiguous generated column {s}", .{c.name});
         };
+        const dst_arena = self.persist_arena orelse a;
         for (self.requests.items) |*r| if (eq(r.table, name)) {
             if (r.result == null) {
-                const dst = try a.create(Dataset);
-                dst.* = Dataset.init(a, r.target);
-                dst.label = part.label;
+                const dst = try dst_arena.create(Dataset);
+                dst.* = Dataset.init(dst_arena, try dst_arena.dupe(u8, r.target));
+                dst.label = if (part.label) |l| try dst_arena.dupe(u8, l) else null;
                 r.result = dst;
             }
             const dst = r.result.?;
@@ -75,13 +80,13 @@ pub const Capture = struct {
                     const quantile_estimate = eq(name, "Quantiles") and eq(c.name, "Estimate");
                     if (c.type == .num and (quantile_estimate or eq(name, "FitQuantiles") or eq(name, "GoodnessOfFit") or eq(name, "Bins") or eq(name, "HistogramBins"))) {
                         if (c.format) |incoming| if (dst.columns.items[ci].format) |prior| {
-                            dst.columns.items[ci].format = try mergeNumericDisplayFormat(a, prior, incoming);
+                            dst.columns.items[ci].format = try mergeNumericDisplayFormat(dst_arena, prior, incoming);
                         };
                     }
                 } else {
                     _ = try dst.addColumnLike(c.name, c);
                     for (dst.rows.items) |*row| {
-                        const cells = try a.alloc(Value, dst.columns.items.len);
+                        const cells = try dst_arena.alloc(Value, dst.columns.items.len);
                         @memcpy(cells[0..row.*.len], row.*);
                         cells[cells.len - 1] = missing(c.type);
                         row.* = cells;
@@ -89,9 +94,12 @@ pub const Capture = struct {
                 }
             }
             for (part.rows.items) |row| {
-                const cells = try a.alloc(Value, dst.columns.items.len);
+                const cells = try dst_arena.alloc(Value, dst.columns.items.len);
                 for (dst.columns.items, 0..) |c, j| cells[j] = missing(c.type);
-                for (part.columns.items, row) |c, v| cells[dst.indexOf(c.name).?] = v;
+                for (part.columns.items, row) |c, v| cells[dst.indexOf(c.name).?] = switch (v) {
+                    .str => |s| .{ .str = try dst_arena.dupe(u8, s) },
+                    else => v,
+                };
                 try dst.appendRow(cells);
             }
         };

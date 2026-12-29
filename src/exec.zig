@@ -151,6 +151,15 @@ pub const Library = struct {
     backing: ?std.mem.Allocator = null,
     /// Owned datasets still referenced by an open SCL cursor; freed in `deinit`.
     deferred_frees: std.ArrayList(*Dataset) = .empty,
+    /// Owned datasets replaced or deleted during the current step. They stay
+    /// alive until the step returns because a PROC may still be reading the
+    /// input it replaced via OUT= (MEANS, FREQ, SORT DUPOUT, ...).
+    step_retired: std.ArrayList(*Dataset) = .empty,
+    step_active: bool = false,
+    /// True after a session-retaining PROC (REG/GLM/FORMAT/...) starts. Such a
+    /// PROC's continuation steps can still reference datasets replaced by an
+    /// earlier step, so retired datasets stay alive until the run ends.
+    hold_retired: bool = false,
     names: std.ArrayList([]const u8),
     sets: std.ArrayList(*Dataset),
     /// GAP-sysinfometa: DATAn counter. A step that creates a data set without
@@ -222,16 +231,44 @@ pub const Library = struct {
         return ds;
     }
 
-    /// Release a dataset that was removed or replaced. Defers freeing if an SCL
-    /// cursor (`OPEN(...)`) still points to it.
+    /// Release a dataset that was removed or replaced. Defer freeing while it
+    /// may still be read: until step end during a step, or until run end for
+    /// open SCL cursors and session-retaining PROCs (REG/GLM continuations).
     pub fn releaseDataset(self: *Library, ds: *Dataset) void {
         @import("sql.zig").dropConstraintsFor(ds);
         if (ds.owned_arena == null) return;
-        if (dsfns.isOpen(ds)) {
-            self.deferred_frees.append(self.arena, ds) catch {};
+        if (dsfns.isOpen(ds) or self.hold_retired) {
+            self.deferred_frees.append(self.arena, ds) catch ds.deinit();
+            return;
+        }
+        if (self.step_active) {
+            self.step_retired.append(self.arena, ds) catch ds.deinit();
             return;
         }
         ds.deinit();
+    }
+
+    pub fn beginStep(self: *Library) void {
+        self.step_active = true;
+    }
+
+    /// Release datasets replaced during this step once it is safe to do so.
+    /// An open SCL cursor or session-retaining PROC keeps them until run end.
+    pub fn endStep(self: *Library) void {
+        self.step_active = false;
+        for (self.step_retired.items) |ds| {
+            if (dsfns.isOpen(ds) or self.hold_retired) {
+                self.deferred_frees.append(self.arena, ds) catch ds.deinit();
+            } else {
+                ds.deinit();
+            }
+        }
+        self.step_retired.clearRetainingCapacity();
+    }
+
+    /// Mark that replaced datasets may be read by later continuation steps.
+    pub fn holdRetiredDatasets(self: *Library) void {
+        self.hold_retired = true;
     }
 
     /// Remove member at slot `i` and immediately free its memory if safe.
@@ -254,6 +291,11 @@ pub const Library = struct {
             ds.deinit();
         }
         self.deferred_frees.clearRetainingCapacity();
+        for (self.step_retired.items) |ds| {
+            @import("sql.zig").dropConstraintsFor(ds);
+            ds.deinit();
+        }
+        self.step_retired.clearRetainingCapacity();
     }
 
     fn intentKey(self: *Library, name: []const u8) ![]const u8 {

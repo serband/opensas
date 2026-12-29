@@ -219,6 +219,7 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // reinstalls its own this run) — plus format.zig's other run-scoped globals
     // (BUG-fmterrorneverreset: g_fmt_error, g_nofmterr; see resetPerRun there).
     ods_capture = .{};
+    ods_capture.persist_arena = a;
     ods_listing = .{};
     sas.format.resetPerRun();
     sas.functions.resetPerRun(); // drop prior-run prx/dsfns/hashing handles (taste #12)
@@ -604,6 +605,8 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
             }
             // PROC COPY runs here, not in runProc: it needs the CURRENT libref
             // bindings and Io to write through them eagerly (GAP-proccopy).
+            ctx.lib.beginStep();
+            defer ctx.lib.endStep();
             if (step_toks.len > 1 and eqi(step_toks[0].text, "proc") and eqi(step_toks[1].text, "copy")) {
                 try runProcCopy(ctx, step_toks);
             } else try runStep(a, ctx.out, ctx.lib, ctx.diags, step_toks, ctx.globals, ctx.io, ctx.librefs.items, &ctx.reg_session, &ctx.glm_session);
@@ -1232,8 +1235,112 @@ fn invalidEncryptionKey(diags: *sas.diag.Diagnostics, t: Token) !void {
 /// same key, so a correct first read cannot make a keyless/wrong-key later
 /// reference succeed. Plaintext `.labels` sidecars and `.csv`/`.xpt` fallbacks
 /// are never used for an encrypted request.
+fn appendDatasetsLibMember(a: std.mem.Allocator, libname: []const u8, name: []const u8, line: usize, out: *std.ArrayList(Token)) !void {
+    if (name.len == 0 or eqi(name, "_all_") or std.mem.indexOfScalar(u8, name, '.') != null) return;
+    try out.append(a, .{ .tag = .name, .text = try std.fmt.allocPrint(a, "{s}.{s}", .{ libname, name }), .line = line });
+}
+
+/// PROC DATASETS names members relative to `LIB=member`; the generic loader
+/// only sees literal `libref.member` tokens. Return qualified tokens for the
+/// supported member statements so lazy loading reads them before the step.
+fn collectProcDatasetsLibMembers(a: std.mem.Allocator, toks: []const Token) ![]Token {
+    var out: std.ArrayList(Token) = .empty;
+    var i: usize = 0;
+    while (i + 1 < toks.len) : (i += 1) {
+        if (toks[i].tag != .name or !eqi(toks[i].text, "proc")) continue;
+        if (toks[i + 1].tag != .name or !eqi(toks[i + 1].text, "datasets")) continue;
+        var j = i + 2;
+        var libname: ?[]const u8 = null;
+        while (j < toks.len and toks[j].tag != .semicolon and toks[j].tag != .eof) : (j += 1) {
+            if (toks[j].tag == .name and (eqi(toks[j].text, "lib") or eqi(toks[j].text, "library")) and
+                j + 2 < toks.len and toks[j + 1].tag == .eq and toks[j + 2].tag == .name)
+            {
+                libname = toks[j + 2].text;
+                j += 2;
+            }
+        }
+        if (j >= toks.len or toks[j].tag != .semicolon) {
+            i = j;
+            continue;
+        }
+        j += 1; // past header ';'
+        const ln = libname orelse {
+            i = j;
+            continue;
+        };
+        if (eqi(ln, "work")) {
+            i = j;
+            continue;
+        }
+        while (j < toks.len and toks[j].tag != .eof) {
+            while (j < toks.len and toks[j].tag == .semicolon) : (j += 1) {}
+            if (j >= toks.len or toks[j].tag == .eof) break;
+            if (toks[j].tag == .name and eqi(toks[j].text, "quit")) {
+                j += 1;
+                break;
+            }
+            var k = j;
+            while (k < toks.len and toks[k].tag != .semicolon and toks[k].tag != .eof) : (k += 1) {}
+            const stmt = toks[j..k];
+            if (stmt.len > 0 and stmt[0].tag == .name) {
+                const kw = stmt[0].text;
+                if (eqi(kw, "append")) {
+                    var m: usize = 1;
+                    while (m + 2 < stmt.len) : (m += 1) {
+                        if (stmt[m].tag == .name and (eqi(stmt[m].text, "base") or eqi(stmt[m].text, "data")) and
+                            stmt[m + 1].tag == .eq and stmt[m + 2].tag == .name)
+                        {
+                            try appendDatasetsLibMember(a, ln, stmt[m + 2].text, stmt[m + 2].line, &out);
+                            m += 2;
+                        }
+                    }
+                } else if (eqi(kw, "change")) {
+                    var m: usize = 1;
+                    while (m + 2 < stmt.len) : (m += 3) {
+                        if (stmt[m].tag == .name and stmt[m + 1].tag == .eq and stmt[m + 2].tag == .name) {
+                            try appendDatasetsLibMember(a, ln, stmt[m].text, stmt[m].line, &out);
+                            try appendDatasetsLibMember(a, ln, stmt[m + 2].text, stmt[m + 2].line, &out);
+                        } else break;
+                    }
+                } else if (eqi(kw, "delete")) {
+                    for (stmt[1..]) |t| if (t.tag == .name)
+                        try appendDatasetsLibMember(a, ln, t.text, t.line, &out);
+                } else if (eqi(kw, "modify")) {
+                    if (stmt.len >= 2 and stmt[1].tag == .name)
+                        try appendDatasetsLibMember(a, ln, stmt[1].text, stmt[1].line, &out);
+                } else if (eqi(kw, "contents")) {
+                    var m: usize = 1;
+                    while (m + 2 < stmt.len) : (m += 1) {
+                        if (stmt[m].tag == .name and eqi(stmt[m].text, "data") and
+                            stmt[m + 1].tag == .eq and stmt[m + 2].tag == .name)
+                        {
+                            try appendDatasetsLibMember(a, ln, stmt[m + 2].text, stmt[m + 2].line, &out);
+                            m += 2;
+                        }
+                    }
+                }
+            }
+            j = if (k < toks.len and toks[k].tag == .semicolon) k + 1 else k;
+        }
+        i = j;
+    }
+    return out.toOwnedSlice(a);
+}
+
 fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics) !void {
     const sort_target = if (toks.len >= 2 and eqi(toks[0].text, "proc") and eqi(toks[1].text, "sort")) sortInPlaceTarget(toks) else null;
+    const datasets_lib_members = try collectProcDatasetsLibMembers(a, toks);
+    if (datasets_lib_members.len > 0) {
+        // Never re-open a member that is already loaded: an encrypted member
+        // loaded with a key must keep its cached identity, and the generic
+        // encrypted-member check below would demand the key again from a bare
+        // LIB= name.
+        var extra: std.ArrayList(Token) = .empty;
+        for (datasets_lib_members) |t| if (lib.find(t.text) == null and !sas.dsfns.encryptedOnDisk(t.text))
+            try extra.append(a, t);
+        if (extra.items.len > 0)
+            try loadLibInputs(a, io, lib, librefs, extra.items, loaded_ro, damaged, diags);
+    }
     var data_header = false;
     for (toks, 0..) |t, i| {
         if (t.tag == .semicolon) data_header = false;
@@ -1423,23 +1530,24 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
 /// libref → native `.sas7bdat` (AUTHORITATIVE on reload — preserves variable
 /// type/length, E-sas7write-hookup) PLUS a `.csv` sidecar (diff-friendly / legacy;
 /// ignored on reload when the `.sas7bdat` is present). `.labels` sidecar as before.
-/// Whether `ds` should be written back to disk. A read-only-loaded input that was
-/// never replaced (same object pointer as when loaded) is NOT persisted — writing
-/// it back dirties the input dir and a generated `.sas7bdat` would shadow an edited
-/// `.csv` on the next read. A step that re-creates the name via `lib.put` installs a
-/// NEW object, so it's absent from `loaded_ro` → persisted (E-sas7write-noreadback).
+/// Whether `ds` should be written back to disk. `read_only_loaded` is the
+/// authoritative "unchanged input" flag: an unmodified loaded member is not
+/// rewritten, while APPEND/MODIFY/CHANGE clear the flag even though they keep
+/// the same object pointer. (The legacy `loaded_ro` pointer list cannot tell
+/// those in-place mutations apart.)
 fn shouldPersist(ds: *sas.dataset.Dataset, loaded_ro: []const *sas.dataset.Dataset) bool {
-    return std.mem.indexOfScalar(*sas.dataset.Dataset, loaded_ro, ds) == null;
+    _ = loaded_ro;
+    return !ds.read_only_loaded;
 }
 
 fn writeLibOutputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, loaded_ro: []const *sas.dataset.Dataset) !void {
     for (lib.names.items, 0..) |nm, i| {
         const two = splitTwoLevel(librefs, nm) orelse continue;
         if (two.lr.readonly) continue;
-        // A dataset only READ from a directory libname (same object as loaded, never
-        // replaced by a `data lib.x;`) is not persisted — writing it back is stray
-        // churn that shadows an edited source (E-sas7write-noreadback).
-        if (lib.sets.items[i].read_only_loaded or !shouldPersist(lib.sets.items[i], loaded_ro)) continue;
+        // A dataset only READ from a directory libname is not persisted —
+        // writing it back is stray churn that shadows an edited source
+        // (E-sas7write-noreadback). Mutating PROCs clear read_only_loaded.
+        if (!shouldPersist(lib.sets.items[i], loaded_ro)) continue;
         var intent = try lib.takeOutputIntent(nm);
         defer {
             if (intent) |*in| in.deinit();
@@ -3732,6 +3840,7 @@ fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *
     // when the PROC finishes. Session-retaining PROCs keep `a`.
     const retains_session = eqi(proc, "format") or eqi(proc, "reg") or eqi(proc, "glm") or
         eqi(proc, "anova") or eqi(proc, "plan") or eqi(proc, "catmod");
+    if (retains_session) lib.holdRetiredDatasets();
     var proc_arena_state: ?std.heap.ArenaAllocator = if (retains_session)
         null
     else
@@ -6841,6 +6950,18 @@ fn rcOf(a: std.mem.Allocator, out: *std.ArrayList(u8), src: []const u8, log: *[]
     return testRc(&d);
 }
 
+/// Same as `rcOf`, but with a filesystem for LIBNAME round-trip tests.
+fn rcOfIo(a: std.mem.Allocator, out: *std.ArrayList(u8), src: []const u8, log: *[]const u8, io_: Io) !u8 {
+    resetRcSignals();
+    out.clearRetainingCapacity();
+    var d = sas.diag.Diagnostics.init(a);
+    interpret(a, out, &d, src, io_) catch |e| {
+        if (!d.hasErrors()) return e;
+    };
+    log.* = try d.render();
+    return testRc(&d);
+}
+
 test "GAP-mprint-loglines: macro trace options emit plain lines through NONOTES and honor NO toggles" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -9488,6 +9609,7 @@ test "writeLibOutputs skips read-only-loaded inputs, persists created datasets (
     // `src.nums` was loaded read-only; `target.sorted` was created this run.
     const loaded = try a.create(sas.dataset.Dataset);
     loaded.* = sas.dataset.Dataset.init(a, "src.nums");
+    loaded.read_only_loaded = true;
     const created = try a.create(sas.dataset.Dataset);
     created.* = sas.dataset.Dataset.init(a, "target.sorted");
     const loaded_ro = [_]*sas.dataset.Dataset{loaded};
@@ -11811,4 +11933,58 @@ test "GH#123 PROC SQL mutations, TITLE, constraints, and PROC MEANS survive step
     try std.testing.expect(std.mem.indexOf(u8, out.items, "SQL Summary Title") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "30") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "50") != null);
+}
+
+test "GH#123 PROC APPEND persists a disk-loaded BASE across runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data o.alpha; do i=1 to 5; v=i; output; end; run;" }), &log, std.testing.io));
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data more; do i=6 to 8; v=i; output; end; run;" ++
+            "proc append base=o.alpha data=more; run;" }), &log, std.testing.io));
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data _null_; set o.alpha end=e; if e then put 'NOBS=' _n_; run;" }), &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, log, "NOBS=8") != null);
+}
+
+test "GH#123 PROC DATASETS LIB= append modify change persist across runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data o.alpha; label v='orig'; format v 8.2;" ++
+            "do i=1 to 3; v=i*1.5; output; end; run;" }), &log, std.testing.io));
+    // No literal o.alpha token appears here: the members are reached only via
+    // LIB= and the member statements, which must trigger lazy loading.
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data more; do i=4 to 5; v=i*1.5; output; end; run;" ++
+            "proc datasets lib=o nolist; contents data=alpha; quit;" ++
+            "proc datasets lib=o nolist; append base=alpha data=work.more; quit;" ++
+            "proc datasets lib=o nolist; modify alpha; label v='changed'; format v 10.3; quit;" ++
+            "proc datasets lib=o nolist; change alpha=beta; quit;" }), &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "Observations") != null);
+    // Fresh run: all three mutations must have been written to the renamed member.
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "proc contents data=o.beta; run;" ++
+            "data _null_; set o.beta end=e; if e then put 'NOBS=' _n_; run;" }), &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, log, "NOBS=5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "changed") != null);
 }

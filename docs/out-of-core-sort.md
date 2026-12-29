@@ -1,0 +1,73 @@
+# Out-of-core PROC SORT (`OPTIONS MEMSIZE=`)
+
+This is the second slice of the roadmap in
+[GH#123](https://github.com/kirha-ai/opensas/issues/123). It adds the reusable
+out-of-core engine primitives and makes `PROC SORT` use them when the user opts
+in with `OPTIONS MEMSIZE=`.
+
+## Enabling it
+
+```sas
+options memsize=256m;
+proc sort data=work.big out=work.sorted; by subject visit; run;
+```
+
+`MEMSIZE=` accepts bytes, or a number with a `K`/`M`/`G` suffix. There is **no
+default memory limit**: when `MEMSIZE` is not set, `PROC SORT` uses the existing
+in-memory path unchanged.
+
+`MEMSIZE` is the memory budget for the sort engine's working set (packed
+columns, sort runs, merge buffers, and the block pool). If the requested budget
+is smaller than the minimum workspace needed for the dataset's column count and
+cell widths, the step fails loudly with an explanation instead of silently
+exceeding the limit.
+
+The existing `PROC SORT` surface is preserved in both modes: `OUT=` and
+in-place sorting, `BY` / `DESCENDING`, `WHERE=` and input dataset options,
+`KEEP=`/`DROP=`/`RENAME=`, `NODUPKEY` / `NODUPREC` / `DUPOUT=`,
+`SORTSEQ=ASCII|LINGUISTIC`, labels/formats, sort metadata, and write-back.
+Tie order remains stable.
+
+## Spill files and privacy
+
+Spill files can contain unencrypted row data. The engine therefore:
+
+- chooses the spill directory in this order: the current working directory
+  (the `WORK` location), then `TMPDIR`, `TEMP`, `TMP`, then the platform temp
+  directory (`/tmp` on Unix, `C:\Windows\Temp` on Windows);
+- creates a uniquely named file there, with owner-only permissions on POSIX;
+- immediately unlinks the file while keeping its open handle usable, so a
+  crash or normal exit cannot leave spilled data behind;
+- leaves all pre-existing files and directories untouched.
+
+On a platform with no filesystem (`wasm32-wasi` in the browser demo), the same
+tables and sort code fall back to the in-memory backing store.
+
+## Current scope
+
+This PR wires the **sort** path. The input `Dataset` is still materialized in
+RAM by the interpreter's existing row-oriented storage; streaming `.sas7bdat`/
+`.xpt`/`.csv` I/O and a streaming DATA step are later PRs in the GH#123
+roadmap. So `MEMSIZE` currently bounds the sort engine's working set, not the
+total memory of the whole program.
+
+The hash-aggregation primitive is included and tested as a reusable engine
+component, but `PROC SQL`, `PROC MEANS`, and `PROC FREQ` are not wired to it
+yet. `SORTSIZE=` remains accepted as an inert system option for now; `MEMSIZE=`
+is the single opt-in for this slice.
+
+## Verification
+
+- Unit tests cover the buffer pool's hard memory limit and spill integrity,
+  packed column storage (including all 28 SAS special missing values), external
+  merge sort parity against the interpreter's stable sort, hash aggregation
+  budgeting, the Dataset bridge, `MEMSIZE` parsing/reset, and spill directory
+  policy.
+- Corpus fixtures run `PROC SORT` with `MEMSIZE=64K` and compare the listing
+  with the ordinary in-memory path.
+- The optional benchmark is runnable with:
+
+```sh
+zig build demo-ooc -Doptimize=ReleaseFast
+zig build demo-ooc -Doptimize=ReleaseFast -- --rows 200000 --budget-mb 4
+```

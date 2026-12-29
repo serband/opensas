@@ -80,6 +80,15 @@ saved there in the same formats.
 [`tests/programs/dm`](tests/programs/dm) is a complete example: a raw
 demographics dataset mapped to the SDTM DM domain, with the expected output.
 
+### Sorting with a memory limit
+
+`OPTIONS MEMSIZE=256m;` opts `PROC SORT` into a bounded out-of-core merge sort
+that spills to a private temporary file when the working set exceeds the
+budget. There is no default limit: unset `MEMSIZE=` leaves today's in-memory
+sort unchanged. The spill location, privacy rules, current scope, and
+benchmarks are documented in
+[`docs/out-of-core-sort.md`](docs/out-of-core-sort.md).
+
 ### Graphics
 
 `opensas --graphics-dir figures program.sas` writes each plot as a numbered SVG

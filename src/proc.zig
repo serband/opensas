@@ -39,6 +39,7 @@ const listing_center = @import("listing_center.zig");
 const means_listing = @import("means_listing.zig");
 const io = @import("io.zig"); // reuse the DATA-step WHERE / dataset-option evaluator
 const dsfns = @import("dsfns.zig"); // libref→dir map for on-disk member deletes
+const dataset_sort = @import("engine/dataset_sort.zig");
 
 const Token = lex.Token;
 const freq_stat = @import("stat/freq.zig");
@@ -53,7 +54,7 @@ pub const OdsListing = @import("ods_listing.zig").Listing;
 pub const native_graphics = @import("stat/graphics_svg.zig");
 pub const univariate_plot = @import("stat/univ_plot_data.zig");
 pub const univariate_edf = @import("stat/univ_edf_inference.zig");
-pub const ProcCtx = struct { resolve_fileref: ?*const fn ([]const u8) ?[]const u8 = null, arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, capture: ?*ods.Capture = null, listing: ?*const OdsListing = null, listing_titles: ?*const @import("sql.zig").Titles = null, univariate_plot_sink: ?univariate_plot.Sink = null, graphics: ?*native_graphics.Session = null, graph_title: ?[]const u8 = null, page_titles: ?*const @import("sql.zig").Titles = null, univariate_edf_sampler: ?univariate_edf.AccountedSimulator = null,
+pub const ProcCtx = struct { resolve_fileref: ?*const fn ([]const u8) ?[]const u8 = null, arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, io: ?std.Io = null, capture: ?*ods.Capture = null, listing: ?*const OdsListing = null, listing_titles: ?*const @import("sql.zig").Titles = null, univariate_plot_sink: ?univariate_plot.Sink = null, graphics: ?*native_graphics.Session = null, graph_title: ?[]const u8 = null, page_titles: ?*const @import("sql.zig").Titles = null, univariate_edf_sampler: ?univariate_edf.AccountedSimulator = null,
     /// Did the program say `ods graphics on;` (D-035)?
     pub fn graphsOn(cx: @This()) bool {
         return if (cx.graphics) |g| g.ods == .on else false;
@@ -569,7 +570,22 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     // every sort key indexes a real column of the target (indexOf guaranteed it);
     // sortRows reads row[key.idx] on each row, so an out-of-range key = wrong sort.
     for (keys.items) |k| assert(k.idx < target.columns.items.len);
-    sortRowsColl(target.rows.items, keys.items, linguistic);
+    if (io.global_memsize_bytes) |memory_limit| {
+        const engine_keys = try arena.alloc(dataset_sort.SortKey, keys.items.len);
+        for (keys.items, 0..) |k, ki| engine_keys[ki] = .{ .col = k.idx, .desc = k.desc };
+        _ = dataset_sort.sortDataset(cx.io, target, .{
+            .keys = engine_keys,
+            .linguistic = linguistic,
+            .memory_limit = memory_limit,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MemoryBudgetTooSmall => return diags.fail(error.ExecError, 0, "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset", .{memory_limit}),
+            error.SpillIoError => return diags.fail(error.ExecError, 0, "PROC SORT: out-of-core sort could not create or use a spill file", .{}),
+            else => return diags.fail(error.ExecError, 0, "PROC SORT: out-of-core sort failed ({s})", .{@errorName(err)}),
+        };
+    } else {
+        sortRowsColl(target.rows.items, keys.items, linguistic);
+    }
 
     // NODUPKEY drops a row whose BY key repeats the previous kept row; NODUPREC
     // drops a row identical (EVERY column) to the previous kept row. The stable

@@ -31,6 +31,7 @@ const max_file: Io.Limit = .limited(1 << 31);
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const io = init.io;
+    sas.engine.spill.setProcessEnvironment(init.environ_map);
 
     const args = try init.minimal.args.toSlice(a);
     // Parse `--sasautos <dir>` (autocall library) anywhere in the args; the one
@@ -2414,6 +2415,21 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 }
                 try diags.report(.err, t.line, "Invalid value for the SORTSEQ option.", .{});
                 return;
+            } else if (eqi(t.text, "memsize")) {
+                // `OPTIONS MEMSIZE=n[K|M|G];` — opt-in to the out-of-core
+                // engine. Unset is deliberately different: today's in-memory
+                // paths must remain byte-for-byte unchanged unless asked.
+                if (i + 2 < toks.len and toks[i + 1].tag == .eq and toks[i + 2].tag == .number) {
+                    if (sas.io.parseObsValue(toks, i + 2)) |sz| {
+                        if (sz.val > 0 and sz.val != std.math.maxInt(usize)) {
+                            sas.io.global_memsize_bytes = sz.val;
+                            i += 2 + sz.consumed;
+                            continue;
+                        }
+                    }
+                }
+                try diags.report(.err, t.line, "Invalid value for the MEMSIZE option.", .{});
+                return;
             } else if (eqi(t.text, "nobyline") or eqi(t.text, "byline")) {
                 // NOBYLINE suppresses the BY line atop each BY group's listing.
                 // HONOURED at the two BY-line stampers (main.zig printByLine,
@@ -3086,7 +3102,7 @@ fn isInertOption(name: []const u8) bool {
         "caps",         "nocaps",
         // session/storage tuning: no observable effect on values or listings
         "compress",     "reuse",       "bufsize",    "bufno",       "blksize",
-        "sortsize",     "memsize",     "realmemsize", "sumsize",    "cpucount",
+        "sortsize",     "realmemsize", "sumsize",    "cpucount",
         "threads",      "nothreads",   "s",          "s2",          "spool",
         "nospool",      "dtreset",     "nodtreset",  "noerrorabend", "replace",
         // GH#65: NOCARDIMAGE is the SAS 9.4 default and what opensas does —
@@ -3293,7 +3309,7 @@ fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         if (diags.hasStepErrors()) return;
         try runData(a, out, lib, diags, toks[pos + 1 ..], &primary, io, extras.items, g);
     } else {
-        try runProc(a, out, lib, diags, toks, g, reg_session, glm_session);
+        try runProc(a, out, lib, diags, toks, g, reg_session, glm_session, io);
     }
 }
 
@@ -3897,7 +3913,7 @@ fn sortInPlaceTarget(toks: []const Token) ?[]const u8 {
 
 /// Dispatch a `proc <name> …; … run;` step by name. Each proc hand-parses its
 /// own tokens (parser.zig is A2's) — SORT lives in proc.zig; PRINT is below.
-fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, raw_toks: []const Token, g: *Globals, reg_session: *?sas.reg.Session, glm_session: *?sas.glm.Session) sas.diag.Error!void {
+fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, raw_toks: []const Token, g: *Globals, reg_session: *?sas.reg.Session, glm_session: *?sas.glm.Session, io_opt: ?Io) sas.diag.Error!void {
     if (raw_toks.len < 2 or raw_toks[1].tag != .name) {
         failLoud("PROC name missing or unrecognized", .{});
         return;
@@ -3978,7 +3994,7 @@ fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *
         listing_out.appendSlice(session_a, proc_out.items[proc_out_seed..]) catch {};
     };
     const graph_sink = if (native_graphics_session) |graphics| graphics.sink() else null;
-    const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = pa, .lib = lib, .diags = diags, .capture = &ods_capture, .listing = &ods_listing, .listing_titles = if (eqi(proc, "freq") or eqi(proc, "contents")) g else null, .univariate_plot_sink = graph_sink, .graphics = if (graph_sink != null) native_graphics_session else null, .graph_title = g.titles[0], .page_titles = g };
+    const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = pa, .lib = lib, .diags = diags, .io = io_opt, .capture = &ods_capture, .listing = &ods_listing, .listing_titles = if (eqi(proc, "freq") or eqi(proc, "contents")) g else null, .univariate_plot_sink = graph_sink, .graphics = if (graph_sink != null) native_graphics_session else null, .graph_title = g.titles[0], .page_titles = g };
     if (native_graphics_session) |graphics| graphics.begin();
     // TITLE/FOOTNOTE print with the report procs (a listing), not with SORT or
     // TRANSPOSE (which produce a dataset, no page). Titles atop, footnotes below.
@@ -12079,6 +12095,65 @@ test "GH#123 PROC DATASETS LIB= DELETE removes a member without parsing it" {
         try std.mem.concat(a, u8, &.{ prefix, "proc datasets lib=o nolist; delete bad; quit;" }),
         &log, std.testing.io));
     try std.testing.expectError(error.FileNotFound, dir.dir.access(std.testing.io, "bad.sas7bdat", .{}));
+}
+
+test "OPTIONS MEMSIZE drives the out-of-core PROC SORT path with identical results" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const body =
+        \\data d; label val='Value label'; format val 8.2;
+        \\  do i=1 to 4000;
+        \\    grp = cats('g', mod(i, 17));
+        \\    val = mod(i*13, 1009) - 500;
+        \\    if mod(i, 37) = 0 then val = .;
+        \\    note = cats('n', mod(i, 5));
+        \\    output;
+        \\  end;
+        \\run;
+        \\proc sort data=d(where=(i>3) keep=grp val note) out=s; by grp descending val; run;
+        \\proc print data=s(obs=15) noobs label; run;
+        \\proc sort data=s; by grp val; run;
+        \\proc print data=s(obs=10) noobs label; run;
+        \\proc sort data=d out=u nodupkey dupout=dups; by grp; run;
+        \\proc print data=u(obs=10) noobs label; run;
+        \\proc print data=dups(obs=5) noobs; run;
+    ;
+    const plain = try std.mem.concat(a, u8, &.{ "options sortsize=64k;\n", body });
+    const bounded = try std.mem.concat(a, u8, &.{ "options memsize=64k;\n", body });
+
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, plain, &log, std.testing.io));
+    const plain_out = try a.dupe(u8, out.items);
+    const plain_log = try a.dupe(u8, log);
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, bounded, &log, std.testing.io));
+    try std.testing.expectEqualStrings(plain_out, out.items);
+    try std.testing.expectEqualStrings(plain_log, log);
+}
+
+test "OPTIONS MEMSIZE validates its value and resets between runs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options memsize=abc;", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid value for the MEMSIZE option.") != null);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options memsize=2m;", &log));
+    try std.testing.expectEqual(@as(?usize, 2 * 1024 * 1024), sas.io.global_memsize_bytes);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "data _null_; run;", &log));
+    try std.testing.expectEqual(@as(?usize, null), sas.io.global_memsize_bytes);
+
+    // Prove a set MEMSIZE really enters the bounded sort and fails loud when
+    // the requested budget cannot hold the minimum workspace.
+    try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out,
+        "options memsize=1; data d; do x=1 to 2; output; end; run; proc sort data=d; by x; run;",
+        &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, log, "is too small for the out-of-core sort") != null);
 }
 
 test "GH#123 PROC DATASETS CHANGE then APPEND or overwrite+DELETE keeps index consistent" {

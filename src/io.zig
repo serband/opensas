@@ -85,6 +85,9 @@ pub var global_nobyline: bool = false;
 /// SORTSEQ=LINGUISTIC supplies the DEFAULT collation for PROC SORT (Language Reference: Concepts
 /// p.533; proc.zig BUG-sortseq). ASCII (byte order) is the default.
 pub var global_sortseq_linguistic: bool = false;
+/// `OPTIONS MEMSIZE=n[K|M|G];` — null means unset (today's in-memory SORT);
+/// a set value opts PROC SORT into the bounded out-of-core engine.
+pub var global_memsize_bytes: ?usize = null;
 
 /// `options dlcreatedir;` / `options nodlcreatedir;` (default, BUG-libnamedircreate
 /// GH#118). Whether a LIBNAME statement whose target directory does not exist
@@ -111,6 +114,7 @@ pub fn resetOptions() void {
     global_dkrocond = .warn;
     global_nobyline = false;
     global_sortseq_linguistic = false;
+    global_memsize_bytes = null;
     global_dlcreatedir = false;
 }
 

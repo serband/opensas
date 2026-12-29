@@ -294,6 +294,23 @@ pub fn build(b: *std.Build) void {
     // Coverage lives in a parallel CI job (`zig build wasm`) and release's
     // wasm job; locally use `zig build wasm` / `make wasm` when needed.
 
+    // Out-of-core engine benchmark/demo: `zig build demo-ooc [-Doptimize=ReleaseFast]`.
+    // Not part of the default gate; the engine's unit tests run via `sas.engine`
+    // from the normal `zig build test` gate.
+    const demo_ooc_exe = b.addExecutable(.{
+        .name = "demo-ooc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sas", .module = mod }},
+        }),
+    });
+    const run_demo_ooc = b.addRunArtifact(demo_ooc_exe);
+    if (b.args) |args| run_demo_ooc.addArgs(args);
+    const demo_ooc_step = b.step("demo-ooc", "Run the out-of-core engine benchmark demo");
+    demo_ooc_step.dependOn(&run_demo_ooc.step);
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

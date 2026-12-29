@@ -19,6 +19,7 @@ pub const column_table = @import("column_table.zig");
 pub const external_sort = @import("external_sort.zig");
 pub const dataset_sort = @import("dataset_sort.zig");
 pub const spill = @import("spill.zig");
+pub const stream_sort = @import("stream_sort.zig");
 
 pub const BufferPool = buffer_pool.BufferPool;
 pub const ColumnTable = column_table.ColumnTable;

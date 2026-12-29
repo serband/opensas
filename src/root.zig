@@ -362,4 +362,9 @@ test {
     _ = @import("macro.zig");
     _ = @import("sysfunc_args.zig");
     _ = @import("sql.zig");
+    _ = @import("engine/root.zig");
+    _ = @import("engine/external_sort.zig");
+    _ = @import("engine/dataset_sort.zig");
+    _ = @import("engine/stream_sort.zig");
+    _ = @import("engine/spill.zig");
 }

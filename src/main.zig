@@ -12156,6 +12156,34 @@ test "OPTIONS MEMSIZE validates its value and resets between runs" {
     try std.testing.expect(std.mem.indexOf(u8, log, "is too small for the out-of-core sort") != null);
 }
 
+test "OPTIONS MEMSIZE PROC SORT round-trips a disk-backed sas7bdat" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data o.alpha; do i=1 to 5000; x=mod(i*37,1009); output; end; run;" }), &log, std.testing.io));
+    // Force the native writer/reader, not the CSV sidecar.
+    dir.dir.deleteFile(std.testing.io, "alpha.csv") catch {};
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "options memsize=64k; proc sort data=o.alpha; by x; run;" }), &log, std.testing.io));
+    dir.dir.deleteFile(std.testing.io, "alpha.csv") catch {};
+
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out, try std.mem.concat(a, u8, &.{ prefix,
+        "data _null_; set o.alpha; retain prev bad 0;" ++
+            "if _n_>1 and x<prev then bad=1; prev=x;" ++
+            "if _n_=5000 then do; bad=1-bad; put 'ROUNDTRIP rows=' _n_ 'sorted=' bad; end; run;" }),
+        &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, log, "ROUNDTRIP rows=5000 sorted=1") != null);
+}
+
 test "GH#123 PROC DATASETS CHANGE then APPEND or overwrite+DELETE keeps index consistent" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

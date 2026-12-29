@@ -1302,9 +1302,6 @@ fn collectProcDatasetsLibMembers(a: std.mem.Allocator, toks: []const Token) ![]T
                             try appendDatasetsLibMember(a, ln, stmt[m + 2].text, stmt[m + 2].line, &out);
                         } else break;
                     }
-                } else if (eqi(kw, "delete")) {
-                    for (stmt[1..]) |t| if (t.tag == .name)
-                        try appendDatasetsLibMember(a, ln, t.text, t.line, &out);
                 } else if (eqi(kw, "modify")) {
                     if (stmt.len >= 2 and stmt[1].tag == .name)
                         try appendDatasetsLibMember(a, ln, stmt[1].text, stmt[1].line, &out);
@@ -3840,7 +3837,10 @@ fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *
     // when the PROC finishes. Session-retaining PROCs keep `a`.
     const retains_session = eqi(proc, "format") or eqi(proc, "reg") or eqi(proc, "glm") or
         eqi(proc, "anova") or eqi(proc, "plan") or eqi(proc, "catmod");
-    if (retains_session) lib.holdRetiredDatasets();
+    // REG and GLM keep a dataset pointer in their session spec across
+    // continuation statements. The other retained-session PROCs keep only
+    // tokens/state, so they do not need old datasets held to run end.
+    if (eqi(proc, "reg") or eqi(proc, "glm")) lib.holdRetiredDatasets();
     var proc_arena_state: ?std.heap.ArenaAllocator = if (retains_session)
         null
     else
@@ -11987,4 +11987,25 @@ test "GH#123 PROC DATASETS LIB= append modify change persist across runs" {
             "data _null_; set o.beta end=e; if e then put 'NOBS=' _n_; run;" }), &log, std.testing.io));
     try std.testing.expect(std.mem.indexOf(u8, log, "NOBS=5") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "changed") != null);
+}
+
+test "GH#123 PROC DATASETS LIB= DELETE removes a member without parsing it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "bad.sas7bdat", .data = "not a SAS data set" });
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{path});
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+
+    // A DELETE target must be removed by name; lazy loading must not try to
+    // parse a damaged file the step never reads.
+    try std.testing.expectEqual(@as(u8, 0), try rcOfIo(a, &out,
+        try std.mem.concat(a, u8, &.{ prefix, "proc datasets lib=o nolist; delete bad; quit;" }),
+        &log, std.testing.io));
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(std.testing.io, "bad.sas7bdat", .{}));
 }

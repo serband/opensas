@@ -156,9 +156,9 @@ pub const Library = struct {
     /// input it replaced via OUT= (MEANS, FREQ, SORT DUPOUT, ...).
     step_retired: std.ArrayList(*Dataset) = .empty,
     step_active: bool = false,
-    /// True after a session-retaining PROC (REG/GLM/FORMAT/...) starts. Such a
-    /// PROC's continuation steps can still reference datasets replaced by an
-    /// earlier step, so retired datasets stay alive until the run ends.
+    /// True after REG/GLM starts: their retained session specs keep a dataset
+    /// pointer across continuation steps, so retired datasets stay alive until
+    /// the run ends.
     hold_retired: bool = false,
     names: std.ArrayList([]const u8),
     sets: std.ArrayList(*Dataset),

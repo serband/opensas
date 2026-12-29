@@ -540,7 +540,7 @@ pub const Library = struct {
         self.clearOutputIntent(name);
         if (self.loaded_encrypted.count() != 0) _ = self.loaded_encrypted.remove(try self.intentKey(name));
         ds_in.stamp();
-        const existing_slot = self.slotOf(stripWork(name));
+        const existing_slot = self.slotOf(stripWork(name)) orelse self.scanSlot(stripWork(name));
         // Same pointer re-registered (e.g. in-place PROC SORT): keep as-is.
         if (existing_slot) |i| if (self.sets.items[i] == ds_in) return;
         // Replace an existing member and immediately free the old one.
@@ -568,6 +568,19 @@ pub const Library = struct {
         self.names.appendAssumeCapacity(name_copy);
         self.sets.appendAssumeCapacity(ds);
         self.index.put(self.arena, key, self.sets.items.len - 1) catch {};
+    }
+
+    /// Rename a library member in place and clear the name index so the next
+    /// lookup rebuilds it without stale entries.
+    pub fn renameMember(self: *Library, old: []const u8, new: []const u8) Error!bool {
+        const s = stripWork(old);
+        const i = self.slotOf(s) orelse self.scanSlot(s) orelse return false;
+        const owned = try self.arena.dupe(u8, new);
+        self.names.items[i] = owned;
+        self.sets.items[i].name = owned;
+        self.sets.items[i].read_only_loaded = false;
+        self.index.clearRetainingCapacity();
+        return true;
     }
 
     pub fn find(self: *Library, name: []const u8) ?*Dataset {
@@ -8577,7 +8590,8 @@ pub const Executor = struct {
         hashSortEntries(h); // ordered: hash writes rows in key order (BUG-hashordered)
         if (h.ordered != .none) try self.hashReindex(h); // sort moved slots (PERF-hashscan)
         const ds = try self.lib.createDataset(dsname);
-        errdefer if (ds.owned_arena != null) ds.deinit();
+        var ds_committed = false;
+        defer if (!ds_committed and ds.owned_arena != null) ds.deinit();
         const first = if (h.entries.items.len > 0) h.entries.items[0] else null;
         // SAS .output() writes ONLY the DEFINEDATA variables; a key is written only
         // when it is also defined as data (BUG-hashoutputkeys) — keys are not dumped
@@ -8611,6 +8625,7 @@ pub const Executor = struct {
             if (self.diags.count() != nd) return 1;
         }
         try self.lib.put(dsname, ds);
+        ds_committed = true;
         return 0;
     }
 
@@ -18406,4 +18421,22 @@ test "STAT-SETEND-001: each SET statement keeps its own END=, NOBS= and IN= valu
         try t.expectEqual(@as(u8, 0), rcOf(&f));
     }
     diag.resetGap();
+}
+
+test "GH#123 hashOutput frees owned dataset arena when dataset option errors" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    f.lib.backing = std.testing.allocator;
+    defer f.lib.deinit();
+    var x = f.exec();
+    var h = HashObject{ .name = "h" };
+    try h.keys.append(f.a(), "k");
+    try h.datas.append(f.a(), "v");
+    try h.entries.append(f.a(), .{ .keyvals = &.{.{ .num = 1 }}, .datavals = &.{.{ .str = "owned_value" }} });
+    try x.hashes.append(f.a(), &h);
+    const out_arg = [_]ast.HashArg{.{ .name = "dataset", .value = f.e(.{ .str = "out(badopt=1)" }) }};
+    const rc = try x.hashOutput(x.hashes.items[0], &out_arg);
+    try t.expectEqual(@as(f64, 1), rc);
+    try t.expect(f.lib.find("out") == null);
 }

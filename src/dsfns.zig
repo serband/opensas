@@ -18,6 +18,9 @@ const sio = @import("io.zig");
 
 const OpenDs = struct {
     ds: *Dataset,
+    /// When `ds` is a shallow wrapper (e.g. `OPEN('m(TYPE=...)')`), points to
+    /// the backing library dataset whose arena owns its rows and column slices.
+    origin: ?*const Dataset = null,
     open: bool = true,
     cur: usize = 0, // 1-based current observation; 0 = none fetched yet
     row: ?[]const Value = null, // the fetched row (borrowed from ds.rows)
@@ -52,7 +55,7 @@ pub fn bind(lib: *Library) void {
 /// True if any open SCL cursor (`OPEN(...)`) currently references `ds`.
 /// Used by `Library.releaseDataset` to defer freeing until session end.
 pub fn isOpen(ds: *const Dataset) bool {
-    for (opens.items) |o| if (o.open and o.ds == ds) return true;
+    for (opens.items) |o| if (o.open and (o.ds == ds or o.origin == ds)) return true;
     return false;
 }
 
@@ -245,7 +248,7 @@ pub fn open(name: []const u8) f64 {
         const copy = arena().create(Dataset) catch return 0;
         copy.* = src.*;
         copy.ds_type = std.ascii.allocUpperString(arena(), ov.type_name) catch return 0;
-        opens.append(arena(), .{ .ds = copy }) catch return 0;
+        opens.append(arena(), .{ .ds = copy, .origin = src }) catch return 0;
         return @floatFromInt(opens.items.len);
     }
     // OPEN has no authenticated credential here, even after a keyed SET.

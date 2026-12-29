@@ -10,10 +10,21 @@ pub const names = [_][]const u8{ "ModelInfo", "ClassLevels", "Dimensions", "NObs
 const Request = struct { table: []const u8, target: []const u8, result: ?*Dataset = null };
 pub const Capture = struct {
     requests: std.ArrayList(Request) = .empty,
-    /// Long-lived arena that published results must survive in. A PROC error
-    /// leaves requests in the global capture until a later PROC finishes them,
-    /// so the caller's step/PROC scratch arena must not own these rows.
+    /// Freeing allocator for per-result owned arenas. When set, published
+    /// results are created via `Dataset.createOwned`, transferred into `Library`
+    /// on `finish` without cloning, and freed on `CLOSE`/`CLEAR`/`deinit`.
+    backing: ?std.mem.Allocator = null,
+    /// Fallback long-lived arena when `backing` is null.
     persist_arena: ?std.mem.Allocator = null,
+    pub fn deinit(self: *Capture) void {
+        for (self.requests.items) |*r| {
+            if (r.result) |ds| {
+                ds.deinit();
+                r.result = null;
+            }
+        }
+        self.requests.clearRetainingCapacity();
+    }
     pub fn wants(self: *const Capture, name: []const u8) bool {
         for (self.requests.items) |r| if (eq(r.table, name)) return true;
         return false;
@@ -23,7 +34,7 @@ pub const Capture = struct {
         if (i < toks.len and toks[i].tag == .name and (eq(toks[i].text, "close") or eq(toks[i].text, "clear"))) {
             i += 1;
             if (i < toks.len and toks[i].tag != .semicolon and toks[i].tag != .eof) return d.fail(error.ParseError, 0, "ODS OUTPUT: unexpected token after CLOSE/CLEAR", .{});
-            self.requests.clearRetainingCapacity();
+            self.deinit();
             return;
         }
         var pending: std.ArrayList(Request) = .empty;
@@ -64,15 +75,22 @@ pub const Capture = struct {
         for (part.columns.items, 0..) |c, i| for (part.columns.items[0..i]) |previous| {
             if (eq(c.name, previous.name)) return d.fail(error.ParseError, 0, "ODS OUTPUT: ambiguous generated column {s}", .{c.name});
         };
-        const dst_arena = self.persist_arena orelse a;
         for (self.requests.items) |*r| if (eq(r.table, name)) {
             if (r.result == null) {
-                const dst = try dst_arena.create(Dataset);
-                dst.* = Dataset.init(dst_arena, try dst_arena.dupe(u8, r.target));
-                dst.label = if (part.label) |l| try dst_arena.dupe(u8, l) else null;
+                const dst = if (self.backing) |b|
+                    try Dataset.createOwned(b, r.target)
+                else blk: {
+                    const fallback = self.persist_arena orelse a;
+                    const d0 = try fallback.create(Dataset);
+                    d0.* = Dataset.init(fallback, try fallback.dupe(u8, r.target));
+                    break :blk d0;
+                };
+                errdefer dst.deinit();
+                dst.label = if (part.label) |l| try dst.arena.dupe(u8, l) else null;
                 r.result = dst;
             }
             const dst = r.result.?;
+            const dst_arena = dst.arena;
             for (part.columns.items) |c| {
                 if (dst.indexOf(c.name)) |ci| {
                     if (dst.columns.items[ci].type != c.type) return d.fail(error.ParseError, 0, "ODS OUTPUT: incompatible types for {s}", .{c.name});
@@ -100,7 +118,7 @@ pub const Capture = struct {
                     .str => |s| .{ .str = try dst_arena.dupe(u8, s) },
                     else => v,
                 };
-                try dst.appendRow(cells);
+                try dst.rows.append(dst_arena, cells);
             }
         };
     }
@@ -120,8 +138,11 @@ pub const Capture = struct {
         var i = self.requests.items.len;
         while (i > 0) {
             i -= 1;
-            const r = self.requests.items[i];
-            if (r.result) |ds| try lib.put(r.target, ds) else try d.report(.warning, 0, "Output '{s}' was not created. Make sure the output object is produced by the procedure.", .{r.table});
+            const r = &self.requests.items[i];
+            if (r.result) |ds| {
+                try lib.put(r.target, ds);
+                r.result = null;
+            } else try d.report(.warning, 0, "Output '{s}' was not created. Make sure the output object is produced by the procedure.", .{r.table});
         }
         self.requests.clearRetainingCapacity();
     }
@@ -134,7 +155,7 @@ fn mergeNumericDisplayFormat(a: std.mem.Allocator, left: []const u8, right: []co
     const ri = std.mem.indexOfScalar(u8, right, '.') orelse return left;
     const lw = std.fmt.parseInt(usize, std.mem.trimStart(u8, left[0..li], "DdEe"), 10) catch return left;
     const rw = std.fmt.parseInt(usize, std.mem.trimStart(u8, right[0..ri], "DdEe"), 10) catch return left;
-    if (std.ascii.isDigit(left[0]) and std.ascii.isDigit(right[0]) and eq(left[li..], right[ri..])) return if (lw >= rw) left else right;
+    if (std.ascii.isDigit(left[0]) and std.ascii.isDigit(right[0]) and eq(left[li..], right[ri..])) return if (lw >= rw) left else try a.dupe(u8, right);
     return std.fmt.allocPrint(a, "D{d}.3", .{@max(4, lw, rw)});
 }
 fn missing(t: @import("pdv.zig").VarType) Value {
@@ -390,4 +411,31 @@ test "FEAT-odsoutput negative FREQ weights remove percentage schema SAS M9" {
     try std.testing.expectEqual(@as(f64, 2), o.row(1)[o.indexOf("CumFrequency").?].num);
     try std.testing.expect(c.indexOf("Percent") == null);
     try std.testing.expectEqualStrings("o", @import("proc.zig").lastDataset(&lib).?.name);
+}
+
+test "GH#123 Capture with backing owns datasets and frees unpublished results on CLOSE" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = diag.Diagnostics.init(a);
+    var capture: Capture = .{ .backing = std.testing.allocator };
+    defer capture.deinit();
+    try capture.parse(a, &d, try lex.tokenize(a, "ods output FitQuantiles=fq;", &d));
+    var p1 = Dataset.init(a, "");
+    _ = try p1.addColumn("EstQuantile", .num);
+    p1.columns.items[0].format = "6.2";
+    try p1.appendRow(&.{.{ .num = 1.25 }});
+    try capture.publish(a, &d, "FitQuantiles", &p1);
+    {
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        var p2 = Dataset.init(scratch.allocator(), "");
+        _ = try p2.addColumn("EstQuantile", .num);
+        p2.columns.items[0].format = try scratch.allocator().dupe(u8, "12.2");
+        try p2.appendRow(&.{.{ .num = 12345.25 }});
+        try capture.publish(scratch.allocator(), &d, "FitQuantiles", &p2);
+    }
+    try std.testing.expectEqualStrings("12.2", capture.published("FitQuantiles").?.columns.items[0].format.?);
+    try capture.parse(a, &d, try lex.tokenize(a, "ods output close;", &d));
+    try std.testing.expect(capture.published("FitQuantiles") == null);
 }

@@ -1707,7 +1707,7 @@ pub fn loadRow(pdv: *Pdv, ds: *const Dataset, i: usize, slots: []const usize) st
 
 /// A process-wide blocking Io for the no-`Io` leaf paths (PROC EXPORT/IMPORT here,
 /// `%include` in macro.zig). Sync file ops only — no async/concurrency.
-fn rawIo() std.Io {
+pub fn rawIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
@@ -1992,16 +1992,22 @@ pub fn applyLabelSidecar(a: std.mem.Allocator, ds: *Dataset, bytes: []const u8) 
         const f = try parseCsvLine(a, line, ',');
         if (f.items.len < 2) continue;
         if (std.mem.eql(u8, f.items[0], "*")) { // F8: dataset-level label record
-            if (f.items[1].len > 0) ds.label = f.items[1];
+            if (f.items[1].len > 0) ds.label = try ds.arena.dupe(u8, f.items[1]);
             continue;
         }
         if (std.mem.eql(u8, f.items[0], "*type")) { // STAT-DATASET-001: data set TYPE=
-            if (f.items[1].len > 0) ds.ds_type = f.items[1];
+            if (f.items[1].len > 0) ds.ds_type = try ds.arena.dupe(u8, f.items[1]);
             continue;
         }
-        if (f.items[1].len > 0) ds.setLabel(f.items[0], f.items[1]);
-        if (f.items.len >= 3 and f.items[2].len > 0) ds.setFormat(f.items[0], f.items[2]);
-        if (f.items.len >= 4 and f.items[3].len > 0) ds.setInformat(f.items[0], f.items[3]);
+        if (f.items[1].len > 0) if (ds.indexOf(f.items[0])) |ci| {
+            ds.columns.items[ci].label = try ds.arena.dupe(u8, f.items[1]);
+        };
+        if (f.items.len >= 3 and f.items[2].len > 0) if (ds.indexOf(f.items[0])) |ci| {
+            ds.columns.items[ci].format = try ds.arena.dupe(u8, f.items[2]);
+        };
+        if (f.items.len >= 4 and f.items[3].len > 0) if (ds.indexOf(f.items[0])) |ci| {
+            ds.columns.items[ci].informat = try ds.arena.dupe(u8, f.items[3]);
+        };
     }
 }
 

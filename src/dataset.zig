@@ -173,19 +173,19 @@ pub const Dataset = struct {
     /// Attach a display `format` to a column by name (no-op if absent).
     /// Dupes into `self.arena` so metadata never dangles across step arenas.
     pub fn setFormat(self: *Dataset, name: []const u8, fmt: []const u8) void {
-        if (self.indexOf(name)) |i| self.columns.items[i].format = self.arena.dupe(u8, fmt) catch fmt;
+        if (self.indexOf(name)) |i| self.columns.items[i].format = self.arena.dupe(u8, fmt) catch return;
     }
 
     /// Attach a read `informat` to a column by name (no-op if absent).
     /// Dupes into `self.arena` so metadata never dangles across step arenas.
     pub fn setInformat(self: *Dataset, name: []const u8, inf: []const u8) void {
-        if (self.indexOf(name)) |i| self.columns.items[i].informat = self.arena.dupe(u8, inf) catch inf;
+        if (self.indexOf(name)) |i| self.columns.items[i].informat = self.arena.dupe(u8, inf) catch return;
     }
 
     /// Attach a variable `label` to a column by name (no-op if absent).
     /// Dupes into `self.arena` so metadata never dangles across step arenas.
     pub fn setLabel(self: *Dataset, name: []const u8, label: []const u8) void {
-        if (self.indexOf(name)) |i| self.columns.items[i].label = self.arena.dupe(u8, label) catch label;
+        if (self.indexOf(name)) |i| self.columns.items[i].label = self.arena.dupe(u8, label) catch return;
     }
 
     /// Record a char column's declared length (LENGTH statement) by name.

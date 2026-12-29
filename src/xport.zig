@@ -443,6 +443,359 @@ fn ibmToValue(f: []const u8) Value {
     return .{ .num = sign * frac * std.math.pow(f64, 16, @as(f64, @floatFromInt(exp))) };
 }
 
+/// Streaming XPORT v5 reader. Metadata is read once; observations are decoded
+/// one row at a time through a single reusable buffer. The first member is
+/// streamed (matching `read`), and projection skips unselected columns.
+pub const StreamReader = struct {
+    allocator: std.mem.Allocator,
+    meta_arena: std.heap.ArenaAllocator,
+    io: std.Io,
+    file: std.Io.File,
+    file_open: bool = true,
+    dataset: *Dataset,
+    buf: []u8,
+    obs_len: usize,
+    obs_start: usize,
+    obs_end: usize,
+    next_off: usize,
+    src_offsets: []usize,
+    proj_cols: []usize,
+    raw_row_bytes: usize = 0,
+    row_scratch: []u8,
+    rows_emitted: usize = 0,
+
+    pub const ColumnInfo = struct {
+        name: []const u8,
+        is_char: bool,
+        file_off: usize,
+        file_width: usize,
+        raw_width: usize,
+    };
+
+    pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) !StreamReader {
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        var head: [640]u8 = undefined;
+        if (try file.readPositionalAll(io, &head, 0) < head.len) return error.NotXport;
+        if (!std.mem.startsWith(u8, &head, "HEADER RECORD*******LIBRARY")) return error.NotXport;
+        if (!std.mem.startsWith(u8, head[240..], "HEADER RECORD*******MEMBER")) return error.NotXport;
+        if (!std.mem.startsWith(u8, head[560..], "HEADER RECORD*******NAMESTR")) return error.NotXport;
+        const namestr_size = parseNum(head[240 + 74 .. 240 + 78]) orelse 140;
+        const nvars = parseNum(head[560 + 54 .. 560 + 58]) orelse return error.NotXport;
+        if (namestr_size < 88) return error.NotXport;
+        const namestr_bytes = std.math.mul(usize, nvars, namestr_size) catch return error.NotXport;
+        const meta_end = roundUp(640 + namestr_bytes, 80);
+        const obs_start = meta_end + 80;
+        const file_size = (try file.stat(io)).size;
+        if (file_size < obs_start) return error.NotXport;
+
+        const meta_buf = try allocator.alloc(u8, obs_start);
+        defer allocator.free(meta_buf);
+        if (try file.readPositionalAll(io, meta_buf, 0) != obs_start) return error.NotXport;
+        var meta_arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer meta_arena.deinit();
+        const meta_ds = try read(meta_arena.allocator(), meta_buf, name);
+        if (meta_ds.columns.items.len == 0) return error.NotXport;
+
+        const src_offsets = try allocator.alloc(usize, meta_ds.columns.items.len);
+        errdefer allocator.free(src_offsets);
+        var obs_len: usize = 0;
+        for (meta_ds.columns.items, 0..) |c, i| {
+            src_offsets[i] = obs_len;
+            obs_len = std.math.add(usize, obs_len, if (c.type == .char) @max(c.len orelse 0, 1) else 8) catch return error.NotXport;
+        }
+        if (obs_len == 0) return error.NotXport;
+
+        const buf_len = @max(@as(usize, 64000), obs_len);
+        const buf = try allocator.alloc(u8, buf_len);
+        errdefer allocator.free(buf);
+        // Find the next member header on an 80-byte boundary, matching read().
+        var obs_end: usize = @intCast(file_size);
+        var pos: usize = obs_start;
+        const scan_chunk = (buf.len / 80) * 80;
+        outer: while (pos + 80 <= file_size) {
+            const want = @min(scan_chunk, file_size - pos);
+            const got = try file.readPositionalAll(io, buf[0..want], pos);
+            if (got < 80) break;
+            var k: usize = 0;
+            while (k + 80 <= got) : (k += 80) {
+                if (std.mem.startsWith(u8, buf[k..], "HEADER RECORD*******")) {
+                    obs_end = pos + k;
+                    break :outer;
+                }
+            }
+            if (got < want) break;
+            pos += got;
+        }
+        const proj = try allocator.alloc(usize, meta_ds.columns.items.len);
+        errdefer allocator.free(proj);
+        for (proj, 0..) |*p, i| p.* = i;
+        var sr = StreamReader{
+            .allocator = allocator,
+            .meta_arena = meta_arena,
+            .io = io,
+            .file = file,
+            .dataset = meta_ds,
+            .buf = buf,
+            .obs_len = obs_len,
+            .obs_start = obs_start,
+            .obs_end = obs_end,
+            .next_off = obs_start,
+            .src_offsets = src_offsets,
+            .proj_cols = proj,
+            .row_scratch = &.{},
+        };
+        try sr.setProjection(null);
+        return sr;
+    }
+
+    pub fn declaredRowCount(self: *const StreamReader) ?usize {
+        _ = self;
+        return null;
+    }
+
+    pub fn pageSize(self: *const StreamReader) usize {
+        return self.buf.len;
+    }
+
+    pub fn sourceColumnCount(self: *const StreamReader) usize {
+        return self.dataset.columns.items.len;
+    }
+
+    pub fn sourceColumn(self: *const StreamReader, i: usize) ColumnInfo {
+        const c = self.dataset.columns.items[i];
+        return .{
+            .name = c.name,
+            .is_char = c.type == .char,
+            .file_off = self.src_offsets[i],
+            .file_width = if (c.type == .char) @max(c.len orelse 0, 1) else 8,
+            .raw_width = if (c.type == .char) @max(c.len orelse 0, 1) else 8,
+        };
+    }
+
+    pub fn projectedRawRowBytes(self: *const StreamReader) usize {
+        return self.raw_row_bytes;
+    }
+
+    pub fn closeFile(self: *StreamReader, io: std.Io) void {
+        if (self.file_open) {
+            self.file.close(io);
+            self.file_open = false;
+        }
+    }
+
+    pub fn deinit(self: *StreamReader) void {
+        self.closeFile(self.io);
+        self.allocator.free(self.buf);
+        self.allocator.free(self.src_offsets);
+        self.allocator.free(self.proj_cols);
+        if (self.row_scratch.len > 0) self.allocator.free(self.row_scratch);
+        self.meta_arena.deinit();
+    }
+
+    pub fn setProjection(self: *StreamReader, proj: ?[]const usize) !void {
+        const old = self.proj_cols;
+        const n = if (proj) |p| p.len else self.dataset.columns.items.len;
+        const new_proj = try self.allocator.alloc(usize, n);
+        errdefer self.allocator.free(new_proj);
+        var raw_bytes: usize = 0;
+        for (0..n) |i| {
+            const ci = if (proj) |p| p[i] else i;
+            if (ci >= self.dataset.columns.items.len) return error.NotXport;
+            new_proj[i] = ci;
+            const c = self.dataset.columns.items[ci];
+            raw_bytes = std.math.add(usize, raw_bytes, if (c.type == .char) @max(c.len orelse 0, 1) else 8) catch return error.NotXport;
+        }
+        const new_scratch = try self.allocator.alloc(u8, raw_bytes);
+        errdefer self.allocator.free(new_scratch);
+        if (self.row_scratch.len > 0) self.allocator.free(self.row_scratch);
+        self.allocator.free(old);
+        self.proj_cols = new_proj;
+        self.row_scratch = new_scratch;
+        self.raw_row_bytes = raw_bytes;
+        self.rows_emitted = 0;
+        self.next_off = self.obs_start;
+    }
+
+    pub fn nextRawRow(self: *StreamReader, dst: []u8) !bool {
+        if (dst.len != self.raw_row_bytes) return error.NotXport;
+        if (self.next_off >= self.obs_end) return false;
+        const remain = self.obs_end - self.next_off;
+        const take = @min(remain, self.obs_len);
+        if (try self.file.readPositionalAll(self.io, self.buf[0..take], self.next_off) != take) return error.NotXport;
+        if (allBlank(self.buf[0..take])) return false;
+        if (take < self.obs_len) return error.NotXport;
+        var out_off: usize = 0;
+        for (self.proj_cols) |ci| {
+            const c = self.dataset.columns.items[ci];
+            const field = self.buf[self.src_offsets[ci]..][0 .. if (c.type == .char) @max(c.len orelse 0, 1) else 8];
+            if (c.type == .char) {
+                const w = field.len;
+                @memset(dst[out_off..][0..w], ' ');
+                @memcpy(dst[out_off..][0..w], field);
+                out_off += w;
+            } else {
+                const v = ibmToValue(field);
+                std.mem.writeInt(u64, dst[out_off..][0..8], @bitCast(v.num), .little);
+                out_off += 8;
+            }
+        }
+        self.next_off += self.obs_len;
+        self.rows_emitted += 1;
+        return true;
+    }
+
+    pub fn nextRow(self: *StreamReader, out: []Value) !bool {
+        if (out.len != self.proj_cols.len) return error.NotXport;
+        if (!try self.nextRawRow(self.row_scratch)) return false;
+        var off: usize = 0;
+        for (self.proj_cols, 0..) |ci, i| {
+            const c = self.dataset.columns.items[ci];
+            if (c.type == .char) {
+                const w = @max(c.len orelse 0, 1);
+                out[i] = .{ .str = trimTrail(self.row_scratch[off..][0..w]) };
+                off += w;
+            } else {
+                const bits = std.mem.readInt(u64, self.row_scratch[off..][0..8], .little);
+                out[i] = .{ .num = @bitCast(bits) };
+                off += 8;
+            }
+        }
+        return true;
+    }
+};
+
+/// Streaming XPORT v5 writer. The header/NAMESTR/OBS prefix is generated by
+/// the existing writer from a schema-only Dataset; raw rows then stream into a
+/// reusable buffer and are padded to the 80-byte record boundary at finish.
+pub const StreamWriter = struct {
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    page_buf: []u8,
+    page_used: usize = 0,
+    raw_offs: []usize,
+    raw_widths: []usize,
+    is_num: []bool,
+    raw_row_bytes: usize,
+    rows_bytes: usize = 0,
+    atomic: std.Io.File.Atomic = undefined,
+    opened: bool = false,
+    finished: bool = false,
+    io: std.Io = undefined,
+
+    pub fn prepare(allocator: std.mem.Allocator, ds: *const Dataset) !StreamWriter {
+        if (ds.columns.items.len == 0) return error.NotXport;
+        if (ds.rows.items.len != 0) return error.NotXport;
+        // writeReport relies on its allocator being an arena for its temporary
+        // header-formatting strings. Build into a scratch arena, then keep only
+        // the prefix bytes that the writer actually streams.
+        var meta_arena = std.heap.ArenaAllocator.init(allocator);
+        defer meta_arena.deinit();
+        const prefix_tmp = try writeReport(meta_arena.allocator(), ds, null);
+        const prefix = try allocator.dupe(u8, prefix_tmp);
+        errdefer allocator.free(prefix);
+        const n = ds.columns.items.len;
+        const raw_offs = try allocator.alloc(usize, n);
+        errdefer allocator.free(raw_offs);
+        const raw_widths = try allocator.alloc(usize, n);
+        errdefer allocator.free(raw_widths);
+        const is_num = try allocator.alloc(bool, n);
+        errdefer allocator.free(is_num);
+        var raw_len: usize = 0;
+        for (ds.columns.items, 0..) |c, i| {
+            raw_offs[i] = raw_len;
+            raw_widths[i] = if (c.type == .char) @max(c.len orelse 0, 1) else 8;
+            is_num[i] = c.type == .num;
+            raw_len = std.math.add(usize, raw_len, raw_widths[i]) catch return error.NotXport;
+        }
+        const page_size = @max(@as(usize, 64 * 1024), raw_len);
+        const page_buf = try allocator.alloc(u8, page_size);
+        errdefer allocator.free(page_buf);
+        return .{
+            .allocator = allocator,
+            .prefix = prefix,
+            .page_buf = page_buf,
+            .raw_offs = raw_offs,
+            .raw_widths = raw_widths,
+            .is_num = is_num,
+            .raw_row_bytes = raw_len,
+        };
+    }
+
+    pub fn rawRowBytes(self: *const StreamWriter) usize {
+        return self.raw_row_bytes;
+    }
+    pub fn getPageSize(self: *const StreamWriter) usize {
+        return self.page_buf.len;
+    }
+    pub fn metadataBufferBytes(self: *const StreamWriter) usize {
+        return self.prefix.len;
+    }
+
+    pub fn openAtomic(self: *StreamWriter, io: std.Io, path: []const u8) !void {
+        if (self.opened) return error.NotXport;
+        var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        errdefer atomic.deinit(io);
+        try atomic.file.writeStreamingAll(io, self.prefix);
+        self.atomic = atomic;
+        self.opened = true;
+        self.io = io;
+        self.allocator.free(self.prefix);
+        self.prefix = &.{};
+    }
+
+    fn flush(self: *StreamWriter) !void {
+        if (self.page_used == 0) return;
+        try self.atomic.file.writeStreamingAll(self.io, self.page_buf[0..self.page_used]);
+        self.page_used = 0;
+    }
+
+    pub fn writeRawRow(self: *StreamWriter, raw: []const u8) !void {
+        if (!self.opened or self.finished) return error.NotXport;
+        if (raw.len != self.raw_row_bytes) return error.NotXport;
+        if (self.page_used + self.raw_row_bytes > self.page_buf.len) try self.flush();
+        var dst = self.page_buf[self.page_used..][0..self.raw_row_bytes];
+        for (0..self.raw_offs.len) |i| {
+            const ro = self.raw_offs[i];
+            const w = self.raw_widths[i];
+            if (self.is_num[i]) {
+                const bits = std.mem.readInt(u64, raw[ro..][0..8], .little);
+                var f: [8]u8 = undefined;
+                _ = valueToIbm(&f, .{ .num = @as(f64, @bitCast(bits)) });
+                @memcpy(dst[ro..][0..8], &f);
+            } else {
+                @memcpy(dst[ro..][0..w], raw[ro..][0..w]);
+            }
+        }
+        self.page_used += self.raw_row_bytes;
+        self.rows_bytes += self.raw_row_bytes;
+    }
+
+    pub fn finish(self: *StreamWriter) !void {
+        if (!self.opened or self.finished) return error.NotXport;
+        try self.flush();
+        if (self.rows_bytes > 0) {
+            const pad = roundUp(self.rows_bytes, 80) - self.rows_bytes;
+            if (pad > 0) {
+                var spaces = [_]u8{' '} ** 80;
+                try self.atomic.file.writeStreamingAll(self.io, spaces[0..pad]);
+            }
+        }
+        try self.atomic.file.sync(self.io);
+        try self.atomic.replace(self.io);
+        self.finished = true;
+    }
+
+    pub fn deinit(self: *StreamWriter, io: std.Io) void {
+        if (self.opened) self.atomic.deinit(io);
+        if (self.prefix.len > 0) self.allocator.free(self.prefix);
+        self.allocator.free(self.page_buf);
+        self.allocator.free(self.raw_offs);
+        self.allocator.free(self.raw_widths);
+        self.allocator.free(self.is_num);
+    }
+};
+
 test "XPORT write → read round-trips columns, char/numeric values, and missing" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -760,4 +1113,134 @@ test "IBM hex float decode: known values and missings" {
     try t.expect(ibmToValue(&.{ '.', 0, 0, 0, 0, 0, 0, 0 }).isMissing());
     // 0.5 = 8 · 16^-1 → 0x40 0x80 …
     try t.expectEqual(@as(f64, 0.5), ibmToValue(&.{ 0x40, 0x80, 0, 0, 0, 0, 0, 0 }).num);
+}
+
+fn expectXptValue(a: Value, b: Value) !void {
+    const t = std.testing;
+    switch (a) {
+        .str => |s| {
+            try t.expect(b == .str);
+            try t.expectEqualStrings(s, b.str);
+        },
+        .num => |x| {
+            try t.expect(b == .num);
+            if (std.math.isNan(x)) {
+                try t.expect(b.isMissing());
+                try t.expectEqual(Value.missingChar(x), Value.missingChar(b.num));
+            } else {
+                try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(b.num)));
+            }
+        },
+    }
+}
+
+test "XPORT StreamReader matches read, including projection and special missings" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = Dataset.init(a, "work.src");
+    _ = try src.addColumn("id", .num);
+    _ = try src.addColumn("name", .char);
+    src.setLen("name", 5);
+    _ = try src.addColumn("val", .num);
+    src.setLabel("id", "Identifier");
+    src.setLabel("name", "Name");
+    src.setFormat("val", "BEST8.2");
+    const rows = [_][3]Value{
+        .{ .{ .num = 1 }, .{ .str = "Ann" }, .{ .num = 1.5 } },
+        .{ .{ .num = 2 }, .{ .str = "Bob" }, Value.specialMissing('A') },
+        .{ .{ .num = 3 }, .{ .str = "Cy" }, Value.missing },
+        .{ .{ .num = 4 }, .{ .str = "Dee" }, .{ .num = -2.25 } },
+    };
+    for (rows) |r| try src.appendRow(&r);
+    const bytes = try write(a, &src);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.xpt", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.xpt", alloc);
+    defer alloc.free(path);
+    const ref = try read(a, bytes, "work.src");
+    var sr = try StreamReader.open(alloc, io, path, "work.src");
+    defer sr.deinit();
+    try t.expectEqual(ref.columns.items.len, sr.sourceColumnCount());
+    try t.expectEqual(ref.rowCount(), @as(usize, 4));
+    const vals = try alloc.alloc(Value, 3);
+    defer alloc.free(vals);
+    for (ref.rows.items) |row| {
+        try t.expect(try sr.nextRow(vals));
+        for (row, vals) |x, y| try expectXptValue(x, y);
+    }
+    try t.expect(!try sr.nextRow(vals));
+
+    const proj = [_]usize{ 2, 0 };
+    try sr.setProjection(&proj);
+    for (ref.rows.items) |row| {
+        try t.expect(try sr.nextRow(vals[0..2]));
+        try expectXptValue(row[2], vals[0]);
+        try expectXptValue(row[0], vals[1]);
+    }
+    try t.expect(!try sr.nextRow(vals[0..2]));
+}
+
+test "XPORT StreamWriter streams known and unknown counts with metadata" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = Dataset.init(a, "work.src");
+    _ = try src.addColumn("id", .num);
+    _ = try src.addColumn("name", .char);
+    src.setLen("name", 5);
+    _ = try src.addColumn("val", .num);
+    src.setLabel("name", "Name");
+    src.setFormat("val", "BEST8.2");
+    const rows = [_][3]Value{
+        .{ .{ .num = 1 }, .{ .str = "Ann" }, .{ .num = 1.5 } },
+        .{ .{ .num = 2 }, .{ .str = "Bob" }, Value.specialMissing('A') },
+        .{ .{ .num = 3 }, .{ .str = "Cy" }, Value.missing },
+    };
+    for (rows) |r| try src.appendRow(&r);
+    var meta = Dataset.init(a, "stream");
+    for (src.columns.items) |c| {
+        const idx = try meta.addColumn(c.name, c.type);
+        meta.columns.items[idx].format = if (c.format) |f| try a.dupe(u8, f) else null;
+        meta.columns.items[idx].informat = if (c.informat) |f| try a.dupe(u8, f) else null;
+        meta.columns.items[idx].label = if (c.label) |l| try a.dupe(u8, l) else null;
+        meta.columns.items[idx].len = c.len;
+    }
+    const raw_layout = [_]usize{ 8, 5, 8 };
+    const raw_offs: [3]usize = .{ 0, 8, 13 };
+    var raw = [_]u8{' '} ** 21;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_path);
+    const path = try std.fs.path.join(alloc, &.{ dir_path, "stream.xpt" });
+    defer alloc.free(path);
+    var writer = try StreamWriter.prepare(alloc, &meta);
+    defer writer.deinit(io);
+    try writer.openAtomic(io, path);
+    for (rows) |r| {
+        @memset(&raw, ' ');
+        std.mem.writeInt(u64, raw[raw_offs[0]..][0..8], @bitCast(r[0].num), .little);
+        const s = r[1].str;
+        @memcpy(raw[raw_offs[1]..][0..@min(s.len, raw_layout[1])], s[0..@min(s.len, raw_layout[1])]);
+        std.mem.writeInt(u64, raw[raw_offs[2]..][0..8], @bitCast(r[2].num), .little);
+        try writer.writeRawRow(&raw);
+    }
+    try writer.finish();
+    const bytes = try tmp.dir.readFileAlloc(io, "stream.xpt", a, .limited(1 << 20));
+    const back = try read(a, bytes, "work.out");
+    try t.expectEqual(@as(usize, 3), back.rowCount());
+    try t.expectEqualStrings("Name", back.columns.items[1].label.?);
+    try t.expectEqualStrings("BEST8.2", back.columns.items[2].format.?);
+    for (src.rows.items, back.rows.items) |x, y| {
+        for (x, y) |xv, yv| try expectXptValue(xv, yv);
+    }
 }

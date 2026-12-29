@@ -536,12 +536,15 @@ pub fn setCardBlock(a: std.mem.Allocator, lines: []const []const u8) !void {
     card_widths_src = lines.ptr;
 }
 
-/// Drop the step-scoped card-width cache before its arena is freed. The next
-/// DATA step may reuse the same addresses for a different DATALINES block, so
-/// a pointer+length match alone is not a safe cache hit across steps.
-pub fn clearCardBlockCache() void {
+/// Drop step-scoped IO caches before their arena is freed. The next DATA step
+/// may reuse the same addresses for a different DATALINES block, so a pointer
+/// match alone is not a safe cache hit across steps.
+pub fn resetStepCaches() void {
     card_widths = &.{};
     card_widths_src = null;
+    flow_note_count = 0;
+    flow_note_lines = null;
+    flow_note_li = 0;
 }
 
 /// BZ sees field blanks as zeros, so on a card image the blanks past the
@@ -4207,6 +4210,29 @@ test "flow-over NOTE is capped per input stream (PERF-flownoteperrecord)" {
     _ = try readList(&pdv, &items, &lines2, 0, null, false, false, null);
     try std.testing.expectEqual(@as(usize, FLOW_NOTE_MAX + 2), diags.list.items.len);
     try std.testing.expectEqualStrings("SAS went to a new line when INPUT statement reached past the end of a line.", diags.list.items[FLOW_NOTE_MAX + 1].message);
+}
+
+test "resetStepCaches clears step-scoped card width and flow-note caches" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line_storage = [_][]const u8{ "a", "bcd" };
+    const lines: []const []const u8 = &line_storage;
+
+    resetStepCaches();
+    try setCardBlock(a, lines);
+    try std.testing.expectEqual(lines.len, card_widths.len);
+    try std.testing.expectEqual(@as(?[*]const []const u8, lines.ptr), card_widths_src);
+    flow_note_count = 5;
+    flow_note_lines = lines.ptr;
+    flow_note_li = 1;
+
+    resetStepCaches();
+    try std.testing.expectEqual(@as(usize, 0), card_widths.len);
+    try std.testing.expect(card_widths_src == null);
+    try std.testing.expectEqual(@as(usize, 0), flow_note_count);
+    try std.testing.expect(flow_note_lines == null);
+    try std.testing.expectEqual(@as(usize, 0), flow_note_li);
 }
 
 test "round trip: PDV → snapshot → Dataset → loadRow → fresh PDV" {

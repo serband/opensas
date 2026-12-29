@@ -3323,7 +3323,7 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     // vars, CALL EXECUTE fragments) stay in the session arena `a`.
     var step_arena_state = std.heap.ArenaAllocator.init(backingAllocator());
     defer step_arena_state.deinit();
-    defer sas.io.clearCardBlockCache();
+    defer sas.io.resetStepCaches();
     const sa = step_arena_state.allocator();
 
     const body = try resolveFilerefs(sa, body_in); // GAP-filenameref

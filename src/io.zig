@@ -536,6 +536,14 @@ pub fn setCardBlock(a: std.mem.Allocator, lines: []const []const u8) !void {
     card_widths_src = lines.ptr;
 }
 
+/// Drop the step-scoped card-width cache before its arena is freed. The next
+/// DATA step may reuse the same addresses for a different DATALINES block, so
+/// a pointer+length match alone is not a safe cache hit across steps.
+pub fn clearCardBlockCache() void {
+    card_widths = &.{};
+    card_widths_src = null;
+}
+
 /// BZ sees field blanks as zeros, so on a card image the blanks past the
 /// record's text count (`1 2` with `x $ y bz4.` → y=2000, real SAS 9.4).
 fn cardPad(a: std.mem.Allocator, seg: []const u8, lim: usize, s: usize, w: usize) ![]const u8 {

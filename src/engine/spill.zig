@@ -1,0 +1,81 @@
+//! Spill-location policy for the out-of-core engine.
+//!
+//! Order is: the work directory (the process current directory), then the
+//! platform temporary-directory variables (`TMPDIR`, `TEMP`, `TMP`), then the
+//! system temp directory. Candidate directories must already exist; the engine
+//! never creates directories outside the caller's explicit spill directory.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// CLI main installs the process environment once at startup. Tests and the
+/// WASM entry leave it null and use the current directory + system fallback.
+var process_environ: ?*const std.process.Environ.Map = null;
+
+pub fn setProcessEnvironment(env: ?*const std.process.Environ.Map) void {
+    process_environ = env;
+}
+
+fn envValue(name: []const u8) ?[]const u8 {
+    const map = process_environ orelse return null;
+    const value = map.get(name) orelse return null;
+    return if (value.len > 0) value else null;
+}
+
+fn systemTempDir() []const u8 {
+    return if (builtin.os.tag == .windows) "C:\\Windows\\Temp" else "/tmp";
+}
+
+pub const Candidates = struct {
+    items: [6][]const u8 = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const Candidates) []const []const u8 {
+        return self.items[0..self.len];
+    }
+
+    fn add(self: *Candidates, path: []const u8) void {
+        if (path.len == 0 or self.len >= self.items.len) return;
+        for (self.items[0..self.len]) |existing| if (std.mem.eql(u8, existing, path)) return;
+        self.items[self.len] = path;
+        self.len += 1;
+    }
+};
+
+/// Candidate spill directories in the order agreed for GH#123 PR2.
+pub fn candidates() Candidates {
+    var out: Candidates = .{};
+    // The "work" directory in OpenSAS is the process working directory.
+    out.add(".");
+    out.add(envValue("TMPDIR") orelse "");
+    out.add(envValue("TEMP") orelse "");
+    out.add(envValue("TMP") orelse "");
+    out.add(systemTempDir());
+    return out;
+}
+
+test "spill candidates put the work dir before TMPDIR/TEMP and system temp" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    const saved = process_environ;
+    defer process_environ = saved;
+
+    if (builtin.os.tag == .windows) {
+        try env.put("TEMP", "C:\\TempA");
+        try env.put("TMP", "C:\\TempB");
+    } else {
+        try env.put("TMPDIR", "/tmp/opensas-test-tmpdir");
+        try env.put("TEMP", "/tmp/opensas-test-temp");
+    }
+    process_environ = &env;
+    const got = candidates().slice();
+    try std.testing.expectEqualStrings(".", got[0]);
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqualStrings("C:\\TempA", got[1]);
+        try std.testing.expectEqualStrings("C:\\TempB", got[2]);
+    } else {
+        try std.testing.expectEqualStrings("/tmp/opensas-test-tmpdir", got[1]);
+        try std.testing.expectEqualStrings("/tmp/opensas-test-temp", got[2]);
+    }
+    try std.testing.expect(std.mem.eql(u8, got[got.len - 1], systemTempDir()));
+}

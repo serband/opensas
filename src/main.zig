@@ -12173,28 +12173,24 @@ test "OPTIONS MEMSIZE validates its value and resets between runs" {
     try std.testing.expect(std.mem.indexOf(u8, log, "is too small for the out-of-core sort") != null);
 }
 
-test "OPTIONS MEMSIZE sort OUT= assigns fresh creation dates" {
+test "OPTIONS MEMSIZE preserves SYSLAST/SYSNOBS for an unfiltered in-place sort" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     defer resetRcSignals();
     const a = arena.allocator();
     var out: std.ArrayList(u8) = .empty;
     var log: []const u8 = "";
-    const src =
-        \\data src; do x=2,1; output; end; run;
-        \\data _null_; t0=datetime(); call symputx('t0',t0);
-        \\  do until(datetime() >= t0 + 2); end;
-        \\run;
-        \\options memsize=1m;
-        \\proc sort data=src out=sortout; by x; run;
-        \\proc contents data=sortout out=co noprint; run;
-        \\data _null_; set co(obs=1);
-        \\  created=(crdate-&t0>1); modified=(modate-&t0>1);
-        \\  put 'FRESH created=' created 'modified=' modified;
-        \\run;
+    const body =
+        \\data a; x=2; output; x=1; output; run;
+        \\data b; y=1; run;
+        \\proc sort data=a; by x; run;
+        \\data _null_; put "PARITY [&syslast] [&sysnobs]"; run;
     ;
-    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, src, &log));
-    try std.testing.expect(std.mem.indexOf(u8, log, "FRESH created=1 modified=1") != null);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, body, &log));
+    const plain_log = log;
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, try std.mem.concat(a, u8, &.{ "options memsize=64k;\n", body }), &log));
+    try std.testing.expectEqualStrings(plain_log, log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "PARITY [WORK.B] [1]") != null);
 }
 
 test "OPTIONS MEMSIZE PROC SORT round-trips a disk-backed sas7bdat" {

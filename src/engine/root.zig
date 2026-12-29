@@ -1,4 +1,4 @@
-//! Out-of-core execution engine prototype for OpenSAS.
+//! Out-of-core execution engine for OpenSAS.
 //!
 //! Self-contained, zero-dependency Zig primitives for running SAS workloads
 //! larger than RAM:
@@ -135,6 +135,23 @@ test "buffer_pool works without filesystem (WASM fallback mode)" {
     }
     try std.testing.expectEqual(@as(u64, 0), pool.stats.spills_to_disk);
     try std.testing.expect(pool.stats.peak_resident_bytes <= block_size * 4);
+}
+
+test "buffer_pool initAuto fails closed on an unusable explicit work dir" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const saved_work_dir = spill.explicitWorkDir();
+    defer spill.setWorkDir(saved_work_dir);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+    const missing = try std.fs.path.join(alloc, &.{ base, "missing" });
+    defer alloc.free(missing);
+
+    spill.setWorkDir(missing);
+    try std.testing.expectError(error.SpillIoError, BufferPool.initAuto(alloc, io, 64 * 1024, 4096));
 }
 
 test "column_table preserves all 28 SAS special missings and projection" {

@@ -181,9 +181,10 @@ pub const BufferPool = struct {
         return bp;
     }
 
-    /// Pick a spill directory from the system policy: work dir, TMPDIR/TEMP,
-    /// then the platform temp directory. With no `io` (WASM), evicted blocks
-    /// stay in the in-memory backing store instead.
+    /// Pick a spill directory from the system policy: explicit work dir,
+    /// TMPDIR/TEMP, then the platform temp directory. An explicit work dir is
+    /// fail-closed: if it cannot be opened or used, do not silently spill to a
+    /// temp directory. With no `io` (WASM), evicted blocks stay in memory.
     pub fn initAuto(
         allocator: std.mem.Allocator,
         io_opt: ?std.Io,
@@ -193,8 +194,13 @@ pub const BufferPool = struct {
         var bp = basePool(allocator, io_opt, memory_limit, block_size);
         if (io_opt) |io| {
             const candidates = spill.candidates();
-            for (candidates.slice()) |root| {
-                var dir = std.Io.Dir.cwd().openDir(io, root, .{}) catch continue;
+            const explicit_work_dir = spill.explicitWorkDir();
+            for (candidates.slice(), 0..) |root, candidate_index| {
+                const must_use = explicit_work_dir != null and candidate_index == 0;
+                var dir = std.Io.Dir.cwd().openDir(io, root, .{}) catch {
+                    if (must_use) return error.SpillIoError;
+                    continue;
+                };
                 if (bp.openSpillFile(allocator, io, dir)) |_| {
                     return bp;
                 } else |err| switch (err) {
@@ -204,6 +210,7 @@ pub const BufferPool = struct {
                     },
                     else => {
                         dir.close(io);
+                        if (must_use) return error.SpillIoError;
                         continue;
                     },
                 }

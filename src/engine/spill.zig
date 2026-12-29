@@ -22,6 +22,11 @@ pub fn setWorkDir(path: ?[]const u8) void {
     configured_work_dir = path;
 }
 
+pub fn explicitWorkDir() ?[]const u8 {
+    const path = configured_work_dir orelse return null;
+    return if (path.len > 0) path else null;
+}
+
 pub fn setProcessEnvironment(env: ?*const std.process.Environ.Map) void {
     process_environ = env;
 }
@@ -55,7 +60,7 @@ pub const Candidates = struct {
 /// Candidate spill directories in the order agreed for GH#123 PR2.
 pub fn candidates() Candidates {
     var out: Candidates = .{};
-    if (configured_work_dir) |work_dir| out.add(work_dir);
+    if (explicitWorkDir()) |work_dir| out.add(work_dir);
     out.add(envValue("TMPDIR") orelse "");
     out.add(envValue("TEMP") orelse "");
     out.add(envValue("TMP") orelse "");

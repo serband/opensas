@@ -37,7 +37,9 @@ Spill files can contain unencrypted row data. The engine therefore:
 - chooses the spill directory in this order: an explicit `--work-dir <dir>`,
   then `TMPDIR`, `TEMP`, `TMP`, then the platform temp directory (`/tmp` on
   Unix, `C:\Windows\Temp` on Windows). The process current directory is not
-  used implicitly: it may be a repository, synced folder, or network filesystem;
+  used implicitly: it may be a repository, synced folder, or network filesystem.
+  An explicit `--work-dir` is fail-closed: if it is missing or cannot be used,
+  the sort stops instead of falling back to a temp directory;
 - creates a uniquely named file there, with owner-only permissions on POSIX;
 - requires the create-then-unlink step to succeed before sorting; on POSIX the
   name disappears immediately while the open descriptor remains usable, and on

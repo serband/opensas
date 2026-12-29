@@ -228,18 +228,21 @@ pub fn externalSort(
     // ── Phase 2: Multi-Pass K-Way Merge ──────────────────────────────────────
     // Ensure `fan_in` scanners + 1 output writer fit inside the pool's block
     // budget, and reserve the merge heads/previous-row buffers OUTSIDE the pool
-    // from the same total memory budget. Choose the largest fan-in that fits;
-    // if even a two-way merge cannot, fail instead of exceeding MEMSIZE.
+    // from the same total memory budget. Use the caller's total budget, not the
+    // already-rounded pool limit, so a sub-block remainder is not discarded.
+    // Choose the largest fan-in that fits; if even a two-way merge cannot, fail
+    // instead of exceeding MEMSIZE.
     var fan_in: usize = 0;
     var merge_pool_limit: usize = orig_pool_limit;
-    if (orig_pool_limit / pool.block_size >= 2) {
-        const max_by_pool = orig_pool_limit / pool.block_size / ncols;
+    const merge_budget = opts.total_memory_budget;
+    if (merge_budget / pool.block_size >= 2) {
+        const max_by_pool = merge_budget / pool.block_size / ncols;
         const max_candidate = @min(opts.max_merge_fan_in, if (max_by_pool > 1) max_by_pool - 1 else 0);
         var k = max_candidate;
         while (k >= 2) : (k -= 1) {
             const reserve = std.math.mul(usize, row_bytes, k + 1) catch continue;
-            if (orig_pool_limit <= reserve) continue;
-            const after = orig_pool_limit - reserve;
+            if (merge_budget <= reserve) continue;
+            const after = merge_budget - reserve;
             const blocks = after / pool.block_size;
             if (blocks >= (k + 1) * ncols) {
                 fan_in = k;

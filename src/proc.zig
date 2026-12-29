@@ -347,6 +347,31 @@ fn buildOwnedSortTarget(lib: *Library, src: *const Dataset, name: []const u8) !*
     return owned;
 }
 
+test "owned sort target leaves creation dates for Library.put to stamp" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lib = Library.init(a);
+    lib.backing = std.testing.allocator;
+    defer lib.deinit();
+
+    var src = Dataset.init(a, "src");
+    src.crdate = 123.0;
+    src.modate = 456.0;
+    _ = try src.addColumn("x", .num);
+    try src.appendRow(&.{.{ .num = 1 }});
+
+    const target = try buildOwnedSortTarget(&lib, &src, "out");
+    try std.testing.expect(target.crdate == null);
+    try std.testing.expect(target.modate == null);
+    try std.testing.expectEqual(@as(usize, 1), target.rows.items.len);
+
+    try lib.put("out", target);
+    const stored = lib.find("out").?;
+    try std.testing.expect(stored.crdate != null);
+    try std.testing.expect(stored.crdate.? != 123.0);
+}
+
 /// Run a `proc sort …; by …; run;` step. `toks` is the whole step, starting at
 /// the `proc` token (no trailing `.eof` required — we walk with bounds checks).
 pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
@@ -725,7 +750,14 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
         }
     } else if (target != raw) {
         const raw_name = try arena.dupe(u8, raw.name);
-        try lib.put(raw_name, target);
+        // With MEMSIZE=, an in-place sort has a fresh owned target even when
+        // the input was not filtered (src == raw). It is replacing the storage
+        // of the same member, not creating a data set, so it must not advance
+        // &SYSLAST/&SYSNOBS — parity with the target == raw path below.
+        if (src == raw)
+            try lib.putInput(raw_name, target)
+        else
+            try lib.put(raw_name, target);
         if (target_owned) target_committed = true;
         if (protected) |member| {
             try lib.setOutputIntent(raw_name, intent);

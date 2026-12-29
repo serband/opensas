@@ -221,3 +221,34 @@ test "dataset_sort fits wide character cells with smaller blocks under a tight b
         if (i > 0) try std.testing.expect(ds.rows.items[i - 1][1].num >= row[1].num);
     }
 }
+
+test "dataset_sort accepts the exact minimum budget with a sub-block remainder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "work.min");
+    for (0..10) |ci| {
+        var name_buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "x{d}", .{ci});
+        _ = try ds.addColumn(name, .num);
+    }
+    var row: [10]Value = undefined;
+    for (0..2000) |r| {
+        for (0..10) |ci| row[ci] = .{ .num = @floatFromInt((r * (ci + 3) + ci) % 1009) };
+        try ds.appendRow(&row);
+    }
+
+    const keys = [_]SortKey{.{ .col = 0 }};
+    // 10 numeric columns => 30 pool blocks plus three (row + index) slots.
+    // The 252-byte remainder is real budget and must remain available to the
+    // Phase 2 merge-head reserve instead of being rounded away.
+    const memory_limit = 30 * 4096 + 3 * (80 + 4);
+    const stats = try sortDataset(a, null, &ds, .{
+        .keys = &keys,
+        .memory_limit = memory_limit,
+        .block_size = 4096,
+    });
+    try std.testing.expectEqual(@as(usize, 2000), stats.rows_out);
+    try std.testing.expect(stats.runs_created > 1);
+    try std.testing.expect(stats.merge_passes >= 1);
+}

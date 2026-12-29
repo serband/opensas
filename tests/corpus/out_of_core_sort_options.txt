@@ -1,0 +1,35 @@
+Student name   Sex   Age     Height
+
+Mary           F      15      66.50
+Barbara        F      13      65.30
+Judy           F      14      64.30
+Carol          F      14      62.80
+Janet          F      15      62.50
+Jane           F      12      59.80
+Alice          F      13      56.50
+Louise         F      12      56.30
+Philip         M      16      72.00
+Alfred         M      14      69.00
+Student name   Sex   Age     Height
+
+Mary           F      15      66.50
+Philip         M      16      72.00
+Name      Sex   Age     Height
+
+Barbara   F      13      65.30
+Judy      F      14      64.30
+Carol     F      14      62.80
+Janet     F      15      62.50
+Jane      F      12      59.80
+Name      Sex   Age     Height
+
+Alfred    M      14      69.00
+Alice     F      13      56.50
+Barbara   F      13      65.30
+Carol     F      14      62.80
+Henry     M      14      63.50
+James     M      12      57.30
+Jane      F      12      59.80
+Janet     F      15      62.50
+Jeffrey   M      13      62.50
+John      M      12      59.00

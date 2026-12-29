@@ -1381,7 +1381,7 @@ fn streamSortBenignOption(name: []const u8) bool {
 /// The streaming SORT hook only accepts KEEP=/DROP=/RENAME= dataset options.
 /// WHERE=, OBS=, data-set labels and other changing options fall back to the
 /// already-tested Dataset path in proc.zig.
-fn streamSortOptionsSupported(opts: []const Token) bool {
+fn streamSortOptionsSupported(opts: []const Token, allow_encryption: bool) bool {
     var depth: usize = 0;
     for (opts, 0..) |t, i| {
         if (t.tag == .lparen) {
@@ -1389,10 +1389,19 @@ fn streamSortOptionsSupported(opts: []const Token) bool {
         } else if (t.tag == .rparen) {
             if (depth > 0) depth -= 1;
         } else if (depth == 0 and t.tag == .name and i + 1 < opts.len and opts[i + 1].tag == .eq) {
-            if (!(eqi(t.text, "keep") or eqi(t.text, "drop") or eqi(t.text, "rename"))) return false;
+            if (!(eqi(t.text, "keep") or eqi(t.text, "drop") or eqi(t.text, "rename") or
+                (allow_encryption and (eqi(t.text, "encrypt") or eqi(t.text, "encryptkey"))))) return false;
         }
     }
     return true;
+}
+
+fn streamHasEncryptionOption(opts: []const Token) bool {
+    for (opts, 0..) |t, i| {
+        if (t.tag == .name and i + 1 < opts.len and opts[i + 1].tag == .eq and
+            (eqi(t.text, "encrypt") or eqi(t.text, "encryptkey"))) return true;
+    }
+    return false;
 }
 
 fn streamCollectRenames(
@@ -1530,7 +1539,7 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!b
     const input_name = data_name orelse return false;
     const out_target = out_name orelse input_name;
     if (eqi(out_target, "_null_")) return false;
-    if (!streamSortOptionsSupported(data_opts) or !streamSortOptionsSupported(out_opts)) return false;
+    if (!streamSortOptionsSupported(data_opts, true) or !streamSortOptionsSupported(out_opts, false)) return false;
     const in_place = out_name == null or eqi(streamStripWork(out_name.?), streamStripWork(input_name));
 
     const in_two = splitTwoLevel(ctx.librefs.items, input_name) orelse return false;
@@ -1587,6 +1596,11 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!b
             break :blk try streamCloneMetadata(scratch_a, reader.dataset, input_name);
         }
     };
+    // An encrypted SAS7BDAT fails above (KeyRequired) with the PR 2 message.
+    // A plain file carrying ENCRYPTKEY= is outside this fast path; let the
+    // normal loader apply its existing validation. An XPT with encryption
+    // options is likewise outside the fast path.
+    if (streamHasEncryptionOption(data_opts)) return false;
 
     const in_view = try streamCloneMetadata(scratch_a, source_ds, input_name);
     var in_old: std.ArrayList([]const u8) = .empty;

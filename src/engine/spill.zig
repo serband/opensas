@@ -1,16 +1,26 @@
 //! Spill-location policy for the out-of-core engine.
 //!
-//! Order is: the work directory (the process current directory), then the
+//! Order is: the explicitly configured work directory (`--work-dir`), then the
 //! platform temporary-directory variables (`TMPDIR`, `TEMP`, `TMP`), then the
-//! system temp directory. Candidate directories must already exist; the engine
-//! never creates directories outside the caller's explicit spill directory.
+//! system temp directory. The process current directory is not used implicitly:
+//! it may be a repository, a synced folder, or a network filesystem. Candidate
+//! directories must already exist; the engine never creates directories.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
 /// CLI main installs the process environment once at startup. Tests and the
-/// WASM entry leave it null and use the current directory + system fallback.
+/// WASM entry leave it null and use the platform temp fallback.
 var process_environ: ?*const std.process.Environ.Map = null;
+
+/// Optional caller-chosen working directory. The CLI exposes this as
+/// `--work-dir`; OpenSAS has no on-disk WORK library, so there is no implicit
+/// substitute for an explicit choice.
+var configured_work_dir: ?[]const u8 = null;
+
+pub fn setWorkDir(path: ?[]const u8) void {
+    configured_work_dir = path;
+}
 
 pub fn setProcessEnvironment(env: ?*const std.process.Environ.Map) void {
     process_environ = env;
@@ -45,8 +55,7 @@ pub const Candidates = struct {
 /// Candidate spill directories in the order agreed for GH#123 PR2.
 pub fn candidates() Candidates {
     var out: Candidates = .{};
-    // The "work" directory in OpenSAS is the process working directory.
-    out.add(".");
+    if (configured_work_dir) |work_dir| out.add(work_dir);
     out.add(envValue("TMPDIR") orelse "");
     out.add(envValue("TEMP") orelse "");
     out.add(envValue("TMP") orelse "");
@@ -54,7 +63,7 @@ pub fn candidates() Candidates {
     return out;
 }
 
-test "spill candidates put the work dir before TMPDIR/TEMP and system temp" {
+test "spill candidates prefer an explicit work dir, then temp variables and system temp" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     const saved = process_environ;
@@ -67,9 +76,24 @@ test "spill candidates put the work dir before TMPDIR/TEMP and system temp" {
         try env.put("TMPDIR", "/tmp/opensas-test-tmpdir");
         try env.put("TEMP", "/tmp/opensas-test-temp");
     }
+    const saved_work_dir = configured_work_dir;
+    defer configured_work_dir = saved_work_dir;
     process_environ = &env;
+    configured_work_dir = null;
+    const without_work = candidates().slice();
+    try std.testing.expect(without_work.len >= 2);
+    try std.testing.expect(!std.mem.eql(u8, without_work[0], "."));
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectEqualStrings("C:\\TempA", without_work[0]);
+        try std.testing.expectEqualStrings("C:\\TempB", without_work[1]);
+    } else {
+        try std.testing.expectEqualStrings("/tmp/opensas-test-tmpdir", without_work[0]);
+        try std.testing.expectEqualStrings("/tmp/opensas-test-temp", without_work[1]);
+    }
+
+    configured_work_dir = "/work/explicit";
     const got = candidates().slice();
-    try std.testing.expectEqualStrings(".", got[0]);
+    try std.testing.expectEqualStrings("/work/explicit", got[0]);
     if (builtin.os.tag == .windows) {
         try std.testing.expectEqualStrings("C:\\TempA", got[1]);
         try std.testing.expectEqualStrings("C:\\TempB", got[2]);

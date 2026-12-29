@@ -109,24 +109,24 @@ pub fn externalSort(
 
     const row_bytes = input.row_bytes;
     const ncols = input.schema.len;
+    if (ncols == 0) return error.SchemaMismatch;
     const col_offsets = try computeColOffsets(allocator, input.schema);
     defer allocator.free(col_offsets);
 
     // Reserve enough pool budget for input scanner + output writer (2 blocks per col).
     const min_pool_bytes = @max(@as(usize, 4) * pool.block_size, (ncols * 2 + 2) * pool.block_size);
-    const desired_run = @min(opts.run_memory_budget, if (opts.total_memory_budget > min_pool_bytes) opts.total_memory_budget - min_pool_bytes else pool.block_size);
+    const desired_run = @min(opts.run_memory_budget, if (opts.total_memory_budget > min_pool_bytes) opts.total_memory_budget - min_pool_bytes else 0);
     const bytes_per_entry = row_bytes + @sizeOf(u32);
-    const max_rows_per_run = @max(@as(usize, 2), desired_run / @max(@as(usize, 1), bytes_per_entry));
+    const max_rows_per_run = desired_run / @max(@as(usize, 1), bytes_per_entry);
+    if (max_rows_per_run == 0) return error.OutOfBufferMemory;
     const run_buf_bytes = @min(desired_run, max_rows_per_run * row_bytes);
     const run_idx_bytes = max_rows_per_run * @sizeOf(u32);
 
     // Tighten pool limit while the run buffer is allocated so combined RAM stays
     // strictly inside `total_memory_budget`.
-    const pool_during_runs = if (opts.total_memory_budget > run_buf_bytes + run_idx_bytes)
-        opts.total_memory_budget - (run_buf_bytes + run_idx_bytes)
-    else
-        min_pool_bytes;
-    try pool.setMemoryLimit(@max(min_pool_bytes, pool_during_runs));
+    const run_bytes = run_buf_bytes + run_idx_bytes;
+    if (opts.total_memory_budget < min_pool_bytes + run_bytes) return error.OutOfBufferMemory;
+    try pool.setMemoryLimit(opts.total_memory_budget - run_bytes);
 
     var runs: std.ArrayList(ColumnTable) = .empty;
     errdefer {
@@ -187,7 +187,7 @@ pub fn externalSort(
             }, SortCtx.less);
 
             // Release input scanner pins before writing if memory is tight.
-            const single_run_final = (n < max_rows_per_run and runs.items.len == 0);
+            const single_run_final = (scan.cur_row >= input.row_count and runs.items.len == 0);
             if (single_run_final) scan.releasePins();
 
             var run_tbl = try ColumnTable.init(allocator, pool, input.schema);
@@ -226,13 +226,30 @@ pub fn externalSort(
     }
 
     // ── Phase 2: Multi-Pass K-Way Merge ──────────────────────────────────────
-    // Ensure `fan_in` scanners + 1 output writer fit inside the pool's block budget.
-    const usable_blocks = if (pool.max_resident_blocks > ncols + 2)
-        pool.max_resident_blocks - (ncols + 2)
-    else
-        2;
-    const budget_fan_in = @max(@as(usize, 2), usable_blocks / @max(@as(usize, 1), ncols));
-    const fan_in = @min(opts.max_merge_fan_in, budget_fan_in);
+    // Ensure `fan_in` scanners + 1 output writer fit inside the pool's block
+    // budget, and reserve the merge heads/previous-row buffers OUTSIDE the pool
+    // from the same total memory budget. Choose the largest fan-in that fits;
+    // if even a two-way merge cannot, fail instead of exceeding MEMSIZE.
+    var fan_in: usize = 0;
+    var merge_pool_limit: usize = orig_pool_limit;
+    if (orig_pool_limit / pool.block_size >= 2) {
+        const max_by_pool = orig_pool_limit / pool.block_size / ncols;
+        const max_candidate = @min(opts.max_merge_fan_in, if (max_by_pool > 1) max_by_pool - 1 else 0);
+        var k = max_candidate;
+        while (k >= 2) : (k -= 1) {
+            const reserve = std.math.mul(usize, row_bytes, k + 1) catch continue;
+            if (orig_pool_limit <= reserve) continue;
+            const after = orig_pool_limit - reserve;
+            const blocks = after / pool.block_size;
+            if (blocks >= (k + 1) * ncols) {
+                fan_in = k;
+                merge_pool_limit = blocks * pool.block_size;
+                break;
+            }
+        }
+    }
+    if (fan_in < 2) return error.OutOfBufferMemory;
+    try pool.setMemoryLimit(merge_pool_limit);
 
     while (runs.items.len > 1) {
         stats.merge_passes += 1;
@@ -397,4 +414,35 @@ fn mergeBatch(
     }
 
     return out;
+}
+
+test "external_sort nodupkey removes duplicates when input fills exactly one run" {
+    const alloc = std.testing.allocator;
+    const block_size = 4096;
+    const total_budget = 1024 * 1024;
+    var pool = try BufferPool.init(alloc, null, null, total_budget, block_size);
+    defer pool.deinit();
+
+    const schema = [_]ColSpec{ColSpec.num("key")};
+    var input = try ColumnTable.init(alloc, &pool, &schema);
+    defer input.deinit();
+    var w = try input.writer();
+    for (0..1000) |i| try w.appendRow(&.{.{ .num = @floatFromInt(i % 10) }});
+    w.finish();
+
+    // 1 MiB budget and 12 KB run budget on an 8-byte numeric row (plus a
+    // 4-byte index) gives exactly 1000 rows per run, matching the input size.
+    const res = try externalSort(alloc, &pool, &input, .{
+        .keys = &.{.{ .col = 0 }},
+        .nodupkey = true,
+        .total_memory_budget = total_budget,
+        .run_memory_budget = 12_000,
+        .max_merge_fan_in = 4,
+    });
+    var out = res.table;
+    defer out.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.stats.runs_created);
+    try std.testing.expectEqual(@as(usize, 0), res.stats.merge_passes);
+    try std.testing.expectEqual(@as(usize, 10), out.row_count);
+    try std.testing.expectEqual(@as(usize, 990), res.stats.duplicates_dropped);
 }

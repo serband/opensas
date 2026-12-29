@@ -85,9 +85,55 @@ pub var global_nobyline: bool = false;
 /// SORTSEQ=LINGUISTIC supplies the DEFAULT collation for PROC SORT (Language Reference: Concepts
 /// p.533; proc.zig BUG-sortseq). ASCII (byte order) is the default.
 pub var global_sortseq_linguistic: bool = false;
-/// `OPTIONS MEMSIZE=n[K|M|G];` — null means unset (today's in-memory SORT);
+/// `OPTIONS MEMSIZE=n[K|M|G|T];` — null means unset (today's in-memory SORT);
 /// a set value opts PROC SORT into the bounded out-of-core engine.
 pub var global_memsize_bytes: ?usize = null;
+
+/// Parsed `MEMSIZE=` value. `bytes == null` is the standard reset spelling
+/// (`MEMSIZE=0` or `MEMSIZE=MAX`), not a parse failure.
+pub const MemsizeValue = struct { bytes: ?usize, consumed: usize };
+
+/// Parse a system-option memory size: a positive integer in bytes, optionally
+/// followed by K/M/G/T (powers of 1024), or 0/MAX to clear the limit.
+///
+/// Unlike `parseObsValue`, this is deliberately strict about suffixes: `64MB`,
+/// `64X`, and overflowing values are rejected instead of parsing as 64 and
+/// letting a later statement fail after the budget was already changed.
+pub fn parseMemsizeValue(toks: []const lex.Token, j: usize) ?MemsizeValue {
+    if (j >= toks.len) return null;
+    const t = toks[j];
+    if (t.tag == .name) {
+        if (eqiTok(t.text, "max")) return .{ .bytes = null, .consumed = 1 };
+        return null;
+    }
+    if (t.tag != .number) return null;
+    var val = std.fmt.parseInt(usize, t.text, 10) catch return null;
+    var consumed: usize = 1;
+    // The lexer separates the suffix: `64m` is the number `64` followed by the
+    // name `m`. Only an immediately adjacent name is a suffix; a separated
+    // name can be the next OPTIONS option (for example `memsize=64 obs=10`).
+    if (j + 1 < toks.len and toks[j + 1].tag == .name) {
+        const suffix = toks[j + 1];
+        const adjacent = suffix.line == t.line and t.col != 0 and
+            suffix.col == t.col + t.text.len;
+        if (adjacent) {
+            if (suffix.text.len != 1) return null;
+            const mult: u64 = switch (std.ascii.toLower(suffix.text[0])) {
+                'k' => 1 << 10,
+                'm' => 1 << 20,
+                'g' => 1 << 30,
+                't' => 1 << 40,
+                else => return null,
+            };
+            if (val == 0) return .{ .bytes = null, .consumed = 2 };
+            if (mult > std.math.maxInt(usize)) return null;
+            val = std.math.mul(usize, val, @intCast(mult)) catch return null;
+            consumed = 2;
+        }
+    }
+    if (val == 0) return .{ .bytes = null, .consumed = consumed };
+    return .{ .bytes = val, .consumed = consumed };
+}
 
 /// `options dlcreatedir;` / `options nodlcreatedir;` (default, BUG-libnamedircreate
 /// GH#118). Whether a LIBNAME statement whose target directory does not exist

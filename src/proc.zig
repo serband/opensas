@@ -304,6 +304,49 @@ fn whereStmtToks(arena: std.mem.Allocator, toks: []const Token) !?[]const Token 
     return out;
 }
 
+/// Create an owned PROC SORT result without deep-copying the input rows yet.
+/// Column metadata and the small 0/1-row cases are copied now; for larger
+/// inputs the external-sort bridge replaces `rows` with freshly built owned
+/// row slices. This avoids the generic Library.put clone (the previous
+/// scratch-arena target caused a second full copy) while keeping the result
+/// independent of its source dataset.
+fn buildOwnedSortTarget(lib: *Library, src: *const Dataset, name: []const u8) !*Dataset {
+    const owned = try lib.createDataset(name);
+    errdefer owned.deinit();
+    const arena = owned.arena;
+    owned.label = if (src.label) |l| try arena.dupe(u8, l) else null;
+    owned.ds_type = if (src.ds_type) |ty| try arena.dupe(u8, ty) else null;
+    owned.write_blocked = src.write_blocked;
+    owned.sortseq_linguistic = src.sortseq_linguistic;
+    // OUT= is a newly created member and gets fresh CRDATE/MODATE at put();
+    // an in-place sort explicitly restarts both dates later in runSort.
+    owned.read_only_loaded = false;
+    for (src.columns.items) |c| {
+        const idx = try owned.addColumn(c.name, c.type);
+        owned.columns.items[idx].format = if (c.format) |f| try arena.dupe(u8, f) else null;
+        owned.columns.items[idx].informat = if (c.informat) |inf| try arena.dupe(u8, inf) else null;
+        owned.columns.items[idx].label = if (c.label) |l| try arena.dupe(u8, l) else null;
+        owned.columns.items[idx].len = c.len;
+    }
+    if (src.rows.items.len <= 1) {
+        for (src.rows.items) |row| {
+            const own = try arena.alloc(Value, row.len);
+            for (row, 0..) |v, ci| {
+                own[ci] = switch (v) {
+                    .num => v,
+                    .str => |s| .{ .str = try arena.dupe(u8, s) },
+                };
+            }
+            try owned.rows.append(arena, own);
+        }
+    } else {
+        // The next step is externalSort, which builds a fresh row view in this
+        // arena before the target can be published or used after this step.
+        try owned.rows.appendSlice(arena, src.rows.items);
+    }
+    return owned;
+}
+
 /// Run a `proc sort …; by …; run;` step. `toks` is the whole step, starting at
 /// the `proc` token (no trailing `.eof` required — we walk with bounds checks).
 pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
@@ -422,6 +465,14 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
 
     const protected = lib.encryptedMember(raw.name);
     const in_place = out_name == null or eqi(stripWorkPrefix(out_name.?), stripWorkPrefix(raw.name));
+    if (io.global_memsize_bytes != null and protected != null) {
+        return diags.fail(
+            error.ExecError,
+            toks[1].line,
+            "PROC SORT: MEMSIZE= cannot be used with an encrypted input member because out-of-core spill files would contain plaintext",
+            .{},
+        );
+    }
     var intent = if (in_place) try lib.updateIntent(raw.name, dataOptionToks(toks), diags) else io.EncryptionIntent{};
     defer intent.deinit();
 
@@ -441,7 +492,20 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     // `out=_null_ nodupkey dupout=g` still extracts dups) — only the final put of
     // the sorted result is skipped (F5).
     const out_null = out_name != null and eqi(out_name.?, "_null_");
+    // With MEMSIZE and a real owned-dataset library (PR #124), make the final
+    // sort output own its own arena immediately. The bridge then sorts into that
+    // arena instead of a PROC scratch arena and Library.put does not need to
+    // clone it a second time. In-place sorts also retire the old dataset at the
+    // end of the step instead of retaining its old rows until run shutdown.
+    const owned_sort_target = io.global_memsize_bytes != null and lib.backing != null;
+    var target_owned = false;
+    var target_committed = false;
     const target = if (!in_place) blk: {
+        if (owned_sort_target and !out_null) {
+            const o = try buildOwnedSortTarget(lib, src, out_name.?);
+            target_owned = true;
+            break :blk o;
+        }
         const o = try arena.create(Dataset);
         o.* = Dataset.init(arena, out_name.?);
         o.sortseq_linguistic = src.sortseq_linguistic;
@@ -450,7 +514,12 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
         for (src.columns.items) |c| try o.columns.append(arena, c); // full struct: keep format/informat/label (GH#49)
         try o.rows.appendSlice(arena, src.rows.items);
         break :blk o;
+    } else if (owned_sort_target) blk: {
+        const o = try buildOwnedSortTarget(lib, src, raw.name);
+        target_owned = true;
+        break :blk o;
     } else src;
+    defer if (target_owned and !target_committed) target.deinit();
     // A keyed read always returns a private option-filtered copy. Do not
     // publish it (or lose the existing member's key) before BY validation.
     if (protected != null) {
@@ -466,7 +535,10 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     // so it stays tolerant (SORT-emptytol). A 0-obs input WITH a schema goes
     // through BY parsing/validation like any other.
     if (target.rows.items.len == 0 and target.columns.items.len == 0) {
-        if (!in_place and !out_null) try lib.put(out_name.?, target);
+        if (!in_place and !out_null) {
+            try lib.put(out_name.?, target);
+            if (target_owned) target_committed = true;
+        }
         return;
     }
 
@@ -573,13 +645,13 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     if (io.global_memsize_bytes) |memory_limit| {
         const engine_keys = try arena.alloc(dataset_sort.SortKey, keys.items.len);
         for (keys.items, 0..) |k, ki| engine_keys[ki] = .{ .col = k.idx, .desc = k.desc };
-        _ = dataset_sort.sortDataset(cx.io, target, .{
+        _ = dataset_sort.sortDataset(dataset_sort.engineAllocator(), cx.io, target, .{
             .keys = engine_keys,
             .linguistic = linguistic,
             .memory_limit = memory_limit,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.MemoryBudgetTooSmall => return diags.fail(error.ExecError, 0, "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset", .{memory_limit}),
+            error.MemoryBudgetTooSmall, error.OutOfBufferMemory => return diags.fail(error.ExecError, 0, "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset", .{memory_limit}),
             error.SpillIoError => return diags.fail(error.ExecError, 0, "PROC SORT: out-of-core sort could not create or use a spill file", .{}),
             else => return diags.fail(error.ExecError, 0, "PROC SORT: out-of-core sort failed ({s})", .{@errorName(err)}),
         };
@@ -629,7 +701,7 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
 
     // CONTENTS OUT= reports the sort (SORTED, SORTEDBY, NODUPKEY, NODUPREC).
     // A sort in place replaces the member, so its dates start again.
-    if (target == src) {
+    if (in_place) {
         target.crdate = null;
         target.modate = null;
         target.stamp();
@@ -647,10 +719,14 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     if (out_name != null) try applyOutOptions(target.arena, target, toks, diags, "out");
     if (diags.hasStepErrors()) return;
     if (!in_place) {
-        if (!out_null) try lib.put(out_name.?, target);
+        if (!out_null) {
+            try lib.put(out_name.?, target);
+            if (target_owned) target_committed = true;
+        }
     } else if (target != raw) {
         const raw_name = try arena.dupe(u8, raw.name);
         try lib.put(raw_name, target);
+        if (target_owned) target_committed = true;
         if (protected) |member| {
             try lib.setOutputIntent(raw_name, intent);
             try lib.setEncryptedMember(raw_name, member);

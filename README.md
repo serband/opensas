@@ -85,8 +85,8 @@ demographics dataset mapped to the SDTM DM domain, with the expected output.
 `OPTIONS MEMSIZE=256m;` opts `PROC SORT` into a bounded out-of-core merge sort
 that spills to a private temporary file when the working set exceeds the
 budget. There is no default limit: unset `MEMSIZE=` leaves today's in-memory
-sort unchanged. The spill location, privacy rules, current scope, and
-benchmarks are documented in
+sort unchanged. The spill location, privacy rules, and current scope are
+documented in
 [`docs/out-of-core-sort.md`](docs/out-of-core-sort.md).
 
 ### Graphics

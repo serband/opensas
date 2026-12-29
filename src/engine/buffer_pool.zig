@@ -138,15 +138,25 @@ pub const BufferPool = struct {
                 dir.deleteFile(io, file_name) catch {};
                 return err;
             };
-            self.spill_parent = dir;
-            self.spill_file = file;
-            self.spill_file_name = name_copy;
             // The open descriptor keeps the blocks addressable; unlink now so
             // neither cleanup-on-exit nor a crash can leave the data behind.
+            // Zig opens Windows files with FILE_SHARE_DELETE; NTFS supports
+            // immediate delete, while other filesystems may leave deletion
+            // pending until this handle closes (which a crash also performs).
+            // If the OS refuses the unlink, fail before any row data is written
+            // instead of silently operating without crash cleanup.
             if (dir.deleteFile(io, file_name)) |_| {
+                self.spill_parent = dir;
+                self.spill_file = file;
+                self.spill_file_name = name_copy;
                 self.spill_unlinked = true;
-            } else |_| {}
-            return;
+                return;
+            } else |_| {
+                file.close(io);
+                allocator.free(name_copy);
+                dir.deleteFile(io, file_name) catch {};
+                return error.SpillIoError;
+            }
         }
         return error.SpillIoError;
     }

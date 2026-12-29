@@ -39,6 +39,7 @@ pub fn main(init: std.process.Init) !void {
     // line that names no program to run is the user's error: exit 1 (D-009).
     var file: ?[]const u8 = null;
     var graphics_dir: ?[]const u8 = null;
+    var work_dir: ?[]const u8 = null;
     var sasautos: ?[]const u8 = init.environ_map.get("SASAUTOS");
     var ai: usize = 1;
     while (ai < args.len) : (ai += 1) {
@@ -50,6 +51,10 @@ pub fn main(init: std.process.Init) !void {
             if (ai + 1 >= args.len or args[ai + 1].len == 0) usageExit("--graphics-dir requires a directory", "");
             ai += 1;
             graphics_dir = args[ai];
+        } else if (std.mem.eql(u8, args[ai], "--work-dir")) {
+            if (ai + 1 >= args.len or args[ai + 1].len == 0) usageExit("--work-dir requires a directory", "");
+            ai += 1;
+            work_dir = args[ai];
         } else if (std.mem.eql(u8, args[ai], "--version") or std.mem.eql(u8, args[ai], "-V")) {
             // GH#10 ISS-versionflag: SHORT-CIRCUIT before the input file is even
             // opened — `sas --version anything.sas` still prints, and the old
@@ -71,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (file == null) usageExit("no program file", "");
+    sas.engine.spill.setWorkDir(work_dir);
     sas.macro.setAutocallDir(sasautos);
 
     const src = Io.Dir.cwd().readFileAlloc(io, file.?, a, max_file) catch |e| {
@@ -106,7 +112,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// A command line opensas cannot act on: say why, show the usage, exit 1.
 fn usageExit(why: []const u8, what: []const u8) noreturn {
-    std.debug.print("opensas: {s}{s}\nusage: opensas [--sasautos <dir>] [--graphics-dir <dir>] <file.sas>\n", .{ why, what });
+    std.debug.print("opensas: {s}{s}\nusage: opensas [--sasautos <dir>] [--graphics-dir <dir>] [--work-dir <dir>] <file.sas>\n", .{ why, what });
     std.process.exit(1);
 }
 
@@ -2416,16 +2422,15 @@ fn handleGlobal(a: std.mem.Allocator, g: *Globals, diags: *sas.diag.Diagnostics,
                 try diags.report(.err, t.line, "Invalid value for the SORTSEQ option.", .{});
                 return;
             } else if (eqi(t.text, "memsize")) {
-                // `OPTIONS MEMSIZE=n[K|M|G];` — opt-in to the out-of-core
-                // engine. Unset is deliberately different: today's in-memory
-                // paths must remain byte-for-byte unchanged unless asked.
-                if (i + 2 < toks.len and toks[i + 1].tag == .eq and toks[i + 2].tag == .number) {
-                    if (sas.io.parseObsValue(toks, i + 2)) |sz| {
-                        if (sz.val > 0 and sz.val != std.math.maxInt(usize)) {
-                            sas.io.global_memsize_bytes = sz.val;
-                            i += 2 + sz.consumed;
-                            continue;
-                        }
+                // `OPTIONS MEMSIZE=n[K|M|G|T];` opts in; the standard SAS reset
+                // spellings `0` and `MAX` restore the ordinary in-memory path.
+                // Parse completely before mutating the global, so a bad suffix
+                // cannot leave a half-applied budget behind.
+                if (i + 2 < toks.len and toks[i + 1].tag == .eq) {
+                    if (sas.io.parseMemsizeValue(toks, i + 2)) |sz| {
+                        sas.io.global_memsize_bytes = sz.bytes;
+                        i += 2 + sz.consumed;
+                        continue;
                     }
                 }
                 try diags.report(.err, t.line, "Invalid value for the MEMSIZE option.", .{});
@@ -12145,8 +12150,20 @@ test "OPTIONS MEMSIZE validates its value and resets between runs" {
     try std.testing.expect(std.mem.indexOf(u8, log, "Invalid value for the MEMSIZE option.") != null);
     try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options memsize=2m;", &log));
     try std.testing.expectEqual(@as(?usize, 2 * 1024 * 1024), sas.io.global_memsize_bytes);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options memsize=64t;", &log));
+    try std.testing.expectEqual(@as(?usize, 64 << 40), sas.io.global_memsize_bytes);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options memsize=2m; options memsize=max; data _null_; run;", &log));
+    try std.testing.expectEqual(@as(?usize, null), sas.io.global_memsize_bytes);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options memsize=2m; options memsize=0; data _null_; run;", &log));
+    try std.testing.expectEqual(@as(?usize, null), sas.io.global_memsize_bytes);
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "options memsize=2m obs=10; data _null_; run;", &log));
+    try std.testing.expectEqual(@as(?usize, 2 * 1024 * 1024), sas.io.global_memsize_bytes);
     try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, "data _null_; run;", &log));
     try std.testing.expectEqual(@as(?usize, null), sas.io.global_memsize_bytes);
+    // A malformed suffix rejects the option without changing an existing budget.
+    try std.testing.expectEqual(@as(u8, 1), try rcOf(a, &out, "options memsize=2m; options memsize=64mb;", &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "Invalid value for the MEMSIZE option.") != null);
+    try std.testing.expectEqual(@as(?usize, 2 * 1024 * 1024), sas.io.global_memsize_bytes);
 
     // Prove a set MEMSIZE really enters the bounded sort and fails loud when
     // the requested budget cannot hold the minimum workspace.
@@ -12154,6 +12171,30 @@ test "OPTIONS MEMSIZE validates its value and resets between runs" {
         "options memsize=1; data d; do x=1 to 2; output; end; run; proc sort data=d; by x; run;",
         &log, std.testing.io));
     try std.testing.expect(std.mem.indexOf(u8, log, "is too small for the out-of-core sort") != null);
+}
+
+test "OPTIONS MEMSIZE sort OUT= assigns fresh creation dates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const src =
+        \\data src; do x=2,1; output; end; run;
+        \\data _null_; t0=datetime(); call symputx('t0',t0);
+        \\  do until(datetime() >= t0 + 2); end;
+        \\run;
+        \\options memsize=1m;
+        \\proc sort data=src out=sortout; by x; run;
+        \\proc contents data=sortout out=co noprint; run;
+        \\data _null_; set co(obs=1);
+        \\  created=(crdate-&t0>1); modified=(modate-&t0>1);
+        \\  put 'FRESH created=' created 'modified=' modified;
+        \\run;
+    ;
+    try std.testing.expectEqual(@as(u8, 0), try rcOf(a, &out, src, &log));
+    try std.testing.expect(std.mem.indexOf(u8, log, "FRESH created=1 modified=1") != null);
 }
 
 test "OPTIONS MEMSIZE PROC SORT round-trips a disk-backed sas7bdat" {
@@ -12182,6 +12223,34 @@ test "OPTIONS MEMSIZE PROC SORT round-trips a disk-backed sas7bdat" {
             "if _n_=5000 then do; bad=1-bad; put 'ROUNDTRIP rows=' _n_ 'sorted=' bad; end; run;" }),
         &log, std.testing.io));
     try std.testing.expect(std.mem.indexOf(u8, log, "ROUNDTRIP rows=5000 sorted=1") != null);
+}
+
+test "OPTIONS MEMSIZE refuses an encrypted input instead of spilling plaintext" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io_ = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io_, ".", a);
+    const prefix = try std.fmt.allocPrint(a, "libname o '{s}'; ", .{path});
+
+    _ = try encryptedRun(a, prefix,
+        "data o.m(encrypt=aes2 encryptkey='DemoKey42'); v=2; output; v=1; output; run;", 0);
+    const before = try dir.dir.readFileAlloc(io_, "m.sas7bdat", a, max_file);
+    const message = "MEMSIZE= cannot be used with an encrypted input member";
+
+    const out_log = try encryptedRun(a, prefix,
+        "options memsize=64k; proc sort data=o.m(encryptkey='DemoKey42') out=o.plain; by v; run;", 1);
+    try std.testing.expect(std.mem.indexOf(u8, out_log, message) != null);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "plain.sas7bdat", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io_, "plain.csv", .{}));
+    try std.testing.expectEqualSlices(u8, before, try dir.dir.readFileAlloc(io_, "m.sas7bdat", a, max_file));
+
+    const in_place_log = try encryptedRun(a, prefix,
+        "options memsize=64k; proc sort data=o.m(encryptkey='DemoKey42'); by v; run;", 1);
+    try std.testing.expect(std.mem.indexOf(u8, in_place_log, message) != null);
+    try std.testing.expectEqualSlices(u8, before, try dir.dir.readFileAlloc(io_, "m.sas7bdat", a, max_file));
 }
 
 test "GH#123 PROC DATASETS CHANGE then APPEND or overwrite+DELETE keeps index consistent" {

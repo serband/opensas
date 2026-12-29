@@ -2961,6 +2961,10 @@ fn expectStreamMatchesRead(bytes: []const u8) !void {
         try t.expectEqual(a.label == null, b.label == null);
         if (a.label) |l| try t.expectEqualStrings(l, b.label.?);
     }
+    try t.expectEqual(ref.label == null, sds.label == null);
+    if (ref.label) |l| try t.expectEqualStrings(l, sds.label.?);
+    try t.expectEqual(ref.ds_type == null, sds.ds_type == null);
+    if (ref.ds_type) |ty| try t.expectEqualStrings(ty, sds.ds_type.?);
     try t.expectEqual(ref.rowCount(), sr.declaredRowCount());
 
     const values = try alloc.alloc(Value, ref.columns.items.len);

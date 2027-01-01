@@ -259,12 +259,29 @@ pub fn build(b: *std.Build) void {
     }
     gate_step.dependOn(cli_step);
 
+    // This narrow driver exercises the statistical adapters before any
+    // procedure depends on them. Keep the portable gate Python-free.
+    const stat_cases = b.addExecutable(.{
+        .name = "stat_cases",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/stat_cases.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "sas", .module = mod }},
+        }),
+    });
+    const stat_seed = b.option(u64, "stat-seed", "Seed for generated statistical input checks") orelse 94;
+    const check_stat = b.addSystemCommand(&.{ "python3", "-B", "scripts/test_stat_cases.py", "--seed", b.fmt("{d}", .{stat_seed}), "--runner" });
+    check_stat.addArtifactArg(stat_cases);
+    b.step("stat-check", "Compare statistical streams with a seeded reference").dependOn(&check_stat.step);
+
     // Run after the gate so test compiles cannot distort query timings.
     // Keep the portable gate independent of Python and native OS counters.
     const check_engine = b.addSystemCommand(&.{ "python3", "-B", "scripts/check_engine.py", "--build", @tagName(optimize), "--exe" });
     check_engine.addArtifactArg(exe);
     if (b.args) |args| check_engine.addArgs(args);
     check_engine.step.dependOn(gate_step);
+    check_engine.step.dependOn(&check_stat.step);
     const engine_step = b.step("engine-check", "Run gate, generated queries and engine performance checks (macOS/Linux)");
     engine_step.dependOn(&check_engine.step);
 

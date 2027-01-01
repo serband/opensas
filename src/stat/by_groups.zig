@@ -127,15 +127,81 @@ fn slices(a: A, ds: *const Dataset, cols: []const usize) ![]proc.BySlice {
     return groups.items;
 }
 
+fn checkOrder(ds: *const Dataset, previous: []const Value, next: []const Value, cols: []const usize, desc: []const bool, d: *diag.Diagnostics) diag.Error!void {
+    if (proc.byOrderViolation(next, previous, cols, desc, ds.sortseq_linguistic orelse io.global_sortseq_linguistic)) |k| {
+        const direction: []const u8 = if (k < desc.len and desc[k]) "descending" else "ascending";
+        return d.fail(error.ParseError, 0, "Data set {s} is not sorted in {s} sequence.", .{ ds.name, direction });
+    }
+}
+
+/// Consecutive groups over borrowed rows. The caller chooses whether to
+/// apply statistical exclusions before or after push. Only BY values of
+/// the first row of the current group survive a batch refill.
+pub const Cursor = struct {
+    ds: *const Dataset,
+    cols: []const usize,
+    desc: []const bool,
+    notsorted: bool,
+    first: []Value,
+    keys: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    number: usize = 0,
+
+    pub fn init(a: A, ds: *const Dataset, cols: []const usize, desc: []const bool, notsorted: bool) !Cursor {
+        for (cols) |ci| if (ci >= ds.columns.items.len) return error.SchemaMismatch;
+        if (desc.len > cols.len) return error.SchemaMismatch;
+        return .{
+            .ds = ds,
+            .cols = cols,
+            .desc = desc,
+            .notsorted = notsorted,
+            .first = try a.alloc(Value, if (cols.len == 0) 0 else ds.columns.items.len),
+            .keys = std.heap.ArenaAllocator.init(a),
+            .scratch = std.heap.ArenaAllocator.init(a),
+        };
+    }
+
+    pub fn deinit(self: *Cursor) void {
+        self.keys.child_allocator.free(self.first);
+        self.keys.deinit();
+        self.scratch.deinit();
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *Cursor) void {
+        self.number = 0;
+    }
+
+    /// An empty ungrouped input still has one pooled analysis.
+    pub fn groupCount(self: *const Cursor) usize {
+        return if (self.cols.len == 0) 1 else self.number;
+    }
+
+    /// True on the first row of each group, including the initial row.
+    pub fn push(self: *Cursor, row: []const Value, d: *diag.Diagnostics) diag.Error!bool {
+        if (row.len != self.ds.columns.items.len) return error.ExecError;
+        if (self.number != 0) {
+            _ = self.scratch.reset(.retain_capacity);
+            if (try sameKey(self.scratch.allocator(), self.ds, self.first, row, self.cols)) return false;
+            if (!self.notsorted) try checkOrder(self.ds, self.first, row, self.cols, self.desc, d);
+        }
+        _ = self.keys.reset(.retain_capacity);
+        for (self.cols) |ci| self.first[ci] = switch (row[ci]) {
+            .num => row[ci],
+            .str => |v| .{ .str = try self.keys.allocator().dupe(u8, v) },
+        };
+        self.number += 1;
+        return true;
+    }
+};
+
 /// M9 checks the original key on the first observation of successive formatted
 /// groups. An internal reversal within a single formatted group is valid.
 pub fn checkedSlices(a: A, ds: *const Dataset, cols: []const usize, desc: []const bool, notsorted: bool, d: *diag.Diagnostics) diag.Error![]proc.BySlice {
     const groups = try slices(a, ds, cols);
     if (!notsorted and groups.len > 1) {
         for (groups[1..], groups[0 .. groups.len - 1]) |next, previous| {
-            if (proc.byOrderViolation(next.rep.?, previous.rep.?, cols, desc, ds.sortseq_linguistic orelse io.global_sortseq_linguistic)) |k| {
-                return d.fail(error.ParseError, 0, "Data set {s} is not sorted in {s} sequence.", .{ ds.name, if (desc[k]) @as([]const u8, "descending") else "ascending" });
-            }
+            try checkOrder(ds, previous.rep.?, next.rep.?, cols, desc, d);
         }
     }
     return groups;
@@ -189,4 +255,63 @@ test "statistical BY numbered keys resolve in source order with one descending m
     const resolved = try by.resolve(a, &ds, &d);
     for (resolved.names, [_][]const u8{ "g1", "g2", "g3" }) |actual, expected| try std.testing.expectEqualStrings(expected, actual);
     try std.testing.expectEqualSlices(bool, &.{ true, false, false }, resolved.desc);
+}
+
+test "streaming BY checks original representatives across formatted collisions" {
+    const t = std.testing;
+    const entries = [_]format.UserFmtEntry{
+        .{ .lo = 10, .hi = 10, .label = "X" },
+        .{ .lo = 20, .hi = 20, .label = "Y" },
+        .{ .lo = 30, .hi = 30, .label = "X" },
+    };
+    const formats = [_]format.UserFmt{.{ .name = "bucket", .is_char = false, .entries = &entries }};
+    const saved = format.userFormats();
+    format.setUserFormats(&formats);
+    defer format.setUserFormats(saved);
+
+    const ds = try Dataset.createOwned(t.allocator, "sample");
+    defer ds.deinit();
+    _ = try ds.addColumn("k", .num);
+    ds.setFormat("k", "bucket.");
+    for ([_]f64{ 30, 10, 20, 10 }) |k| try ds.appendRow(&.{.{ .num = k }});
+    var d = diag.Diagnostics.init(ds.arena);
+    var asc = try Cursor.init(t.allocator, ds, &.{0}, &.{false}, false);
+    defer asc.deinit();
+    try t.expectEqual(0, asc.groupCount());
+    try t.expect(try asc.push(ds.row(0), &d));
+    try t.expect(!try asc.push(ds.row(1), &d));
+    // 20 follows 10 but is less than the group's representative, 30.
+    try t.expectError(error.ParseError, asc.push(ds.row(2), &d));
+    try t.expectError(error.ParseError, checkedSlices(ds.arena, ds, &.{0}, &.{false}, false, &d));
+    try t.expectEqualStrings(d.list.items[0].message, d.list.items[1].message);
+    for ([_]bool{ true, false }) |notsorted| {
+        var cursor = try Cursor.init(t.allocator, ds, &.{0}, &.{true}, notsorted);
+        defer cursor.deinit();
+        const slices_ = try checkedSlices(ds.arena, ds, &.{0}, &.{true}, notsorted, &d);
+        for (ds.rows.items, [_]bool{ true, false, true, true }) |row, starts|
+            try t.expectEqual(starts, try cursor.push(row, &d));
+        try t.expectEqual(slices_.len, cursor.groupCount());
+        cursor.reset();
+        try t.expect(try cursor.push(ds.row(0), &d));
+    }
+    var pooled = try Cursor.init(t.allocator, ds, &.{}, &.{}, false);
+    defer pooled.deinit();
+    try t.expectEqual(1, pooled.groupCount());
+}
+
+test "BY cursor owns borrowed characters and keeps linguistic ties distinct" {
+    const t = std.testing;
+    const ds = try Dataset.createOwned(t.allocator, "sample");
+    defer ds.deinit();
+    _ = try ds.addColumn("key", .char);
+    ds.sortseq_linguistic = true;
+    var d = diag.Diagnostics.init(ds.arena);
+    var cursor = try Cursor.init(t.allocator, ds, &.{0}, &.{}, false);
+    defer cursor.deinit();
+    var key = [_]u8{ 'a', ' ' };
+    try t.expect(try cursor.push(&.{.{ .str = &key }}, &d));
+    key[0] = 'A';
+    try t.expect(try cursor.push(&.{.{ .str = &key }}, &d));
+    try t.expect(!try cursor.push(&.{.{ .str = "A" }}, &d));
+    try t.expectEqual(2, cursor.groupCount());
 }

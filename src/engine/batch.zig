@@ -290,7 +290,13 @@ pub const Rows = struct {
     /// Borrow the current record until the next pull. State that survives a
     /// SET must be copied by the executor before the batch can be refilled.
     pub fn nextValues(self: *Rows, cells: []Value) !bool {
-        if (try self.finishIfExhausted()) return false;
+        return try self.nextNumbered(cells) != null;
+    }
+
+    /// One-based position before scan filtering, even if whole batches
+    /// were skipped. The selection contains offsets in the current batch.
+    pub fn nextNumbered(self: *Rows, cells: []Value) !?usize {
+        if (try self.finishIfExhausted()) return null;
         const row = self.pending[0];
         self.pending = self.pending[1..];
         const schema = self.scan.batch.projection.schema;
@@ -302,7 +308,7 @@ pub const Rows = struct {
                 .char => .{ .str = ct.trimTrailingSpaces(bytes) },
             };
         }
-        return true;
+        return self.scan.rows - self.scan.batch.data.count + row + 1;
     }
 
     pub fn nextRawInto(self: *Rows, dst: []u8) !bool {

@@ -121,103 +121,191 @@ fn labelFor(a: A, column: data.Column, value: Value) diag.Error![]const u8 {
 /// The returned row map is aligned to rows, not to the original dataset indices.
 pub fn build(a: A, ds: *const data.Dataset, rows: []const []const Value, column_index: usize, o: Options) diag.Error!Levels {
     if (column_index >= ds.columns.items.len) return error.ExecError;
-    try validateDimensions(o, rows.len);
-    const values = try a.alloc(Value, rows.len);
-    defer a.free(values);
-    for (rows, 0..) |row, i| {
-        values[i] = Value.missing;
-        if (!included(o, i)) continue;
-        if (o.frequencies) |frequencies| if (frequencies[i] == 0) continue;
-        if (column_index >= row.len) return error.ExecError;
-        values[i] = row[column_index];
-    }
-    return buildValues(a, values, ds.columns.items[column_index], o);
+    return collect(a, .{ .rows = rows }, column_index, ds.columns.items[column_index], o);
 }
 
-/// Lower-level single-column entry point for callers with column vectors.
-/// Values, masks, and frequencies share one row index. No mutable input or
-/// global format/catalog ownership is taken; all output values/labels are copied.
 pub fn buildValues(a: A, values: []const Value, column: data.Column, o: Options) diag.Error!Levels {
-    try validateDimensions(o, values.len);
-    var storage = std.heap.ArenaAllocator.init(a);
-    errdefer storage.deinit();
-    const owned = storage.allocator();
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
-    var text_scratch = std.heap.ArenaAllocator.init(a);
-    defer text_scratch.deinit();
-    var numeric: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-    var labels: std.StringHashMapUnmanaged(usize) = .empty;
-    var discovered: std.ArrayList(Level) = .empty;
-    const row_map = try owned.alloc(?usize, values.len);
+    return collect(a, .{ .values = values }, 0, column, o);
+}
+
+const Input = union(enum) { rows: []const []const Value, values: []const Value };
+
+/// Only the resident adapter requests a row map. Streaming consumers use
+/// discovery IDs directly or look up sorted levels on a second pass.
+fn collect(a: A, input: Input, ci: usize, column: data.Column, o: Options) diag.Error!Levels {
+    const n = switch (input) {
+        inline else => |items| items.len,
+    };
+    try validateDimensions(o, n);
+    var dict = Dictionary.init(a, column, .{ .missing = o.missing, .truncate = o.truncate });
+    defer dict.deinit();
+    const row_map = try dict.storage.allocator().alloc(?usize, n);
     @memset(row_map, null);
-    const raw_numeric = column.type == .num and explicitFormat(column) == null;
-    for (values, 0..) |original, i| {
+    for (0..n) |i| {
         if (!included(o, i)) continue;
         const frequency = if (o.frequencies) |fs| fs[i] else 1;
-        if (!std.math.isFinite(frequency) or frequency < 0) return error.ExecError;
         if (frequency == 0) continue;
-        if ((column.type == .num and original != .num) or (column.type == .char and original != .str)) return error.ExecError;
-        if (o.missing == .exclude and missing(original)) continue;
-        if (original == .num and !std.math.isNan(original.num) and !std.math.isFinite(original.num)) return error.ExecError;
-        const value: Value = if (original == .num and original.num == 0) .{ .num = 0 } else original;
-        _ = text_scratch.reset(.retain_capacity);
-        const full = try labelFor(text_scratch.allocator(), column, value);
-        const label = if (o.truncate) full[0..@min(full.len, 16)] else full;
-        const found = if (raw_numeric) numeric.get(numericKey(value.num)) else labels.get(label);
-        if (found) |index| {
-            const level = &discovered.items[index];
-            level.frequency += frequency;
-            if (!std.math.isFinite(level.frequency)) return error.ExecError;
-            if (proc.cmpValue(value, level.value) == .lt) level.value = try copyValue(owned, value);
-            row_map[i] = index;
-        } else {
-            const index = discovered.items.len;
-            const owned_label = try owned.dupe(u8, label);
-            try discovered.append(tmp, .{ .value = try copyValue(owned, value), .label = owned_label, .frequency = frequency, .first_row = i });
-            if (raw_numeric) try numeric.put(tmp, numericKey(value.num), index) else try labels.put(tmp, owned_label, index);
-            row_map[i] = index;
-        }
+        const value = switch (input) {
+            .values => |values| values[i],
+            .rows => |rows| if (ci < rows[i].len) rows[i][ci] else return error.ExecError,
+        };
+        row_map[i] = try dict.add(value, frequency, i);
     }
-    const order = try tmp.alloc(usize, discovered.items.len);
-    for (order, 0..) |*entry, i| entry.* = i;
-    const Context = struct {
-        levels: []const Level,
-        order: Order,
-        raw_numeric: bool,
-        fn less(c: @This(), left: usize, right: usize) bool {
-            const x = c.levels[left];
-            const y = c.levels[right];
-            if (c.order == .data) return x.first_row < y.first_row;
-            if (c.order == .freq and x.frequency != y.frequency) return x.frequency > y.frequency;
-            // FREQ ties use internal order even when labels/values disagree.
-            const comparison = if (c.order == .internal or c.order == .freq or c.raw_numeric)
-                proc.cmpValue(x.value, y.value)
-            else
-                proc.cmpValue(.{ .str = x.label }, .{ .str = y.label });
-            if (comparison != .eq) return comparison == .lt;
-            return x.first_row < y.first_row;
-        }
-    };
-    const shell = o.order == .freq and o.freq_ties == .shell_formatted;
-    std.mem.sort(usize, order, Context{ .levels = discovered.items, .order = if (shell) .formatted else o.order, .raw_numeric = raw_numeric }, Context.less);
-    if (shell) shellByFrequency(order, discovered.items);
-    const sorted = try owned.alloc(Level, order.len);
-    const inverse = try tmp.alloc(usize, order.len);
-    for (order, 0..) |old, new| {
-        sorted[new] = discovered.items[old];
-        inverse[old] = new;
-    }
+    const sorted = try dict.seal(o.order, o.freq_ties);
     for (row_map) |*entry| if (entry.*) |old| {
-        entry.* = inverse[old];
+        entry.* = dict.ranks.?[old];
     };
+    const storage = dict.storage;
+    dict.storage = std.heap.ArenaAllocator.init(a);
     return .{ .levels = sorted, .row_to_level = row_map, .storage = storage };
 }
 
+/// One dictionary per CLASS column and analysis scope. The descriptor is
+/// borrowed. Values, labels and counts are owned. Use Budget.allocator()
+/// for streaming so excess cardinality fails without a full-table retry.
+pub const Dictionary = struct {
+    pub const Membership = struct { missing: Missing = .exclude, truncate: bool = false };
+    pub const Key = struct { value: Value, label: []const u8, found: ?usize };
+
+    a: A,
+    column: data.Column,
+    rules: Membership,
+    raw_numeric: bool,
+    storage: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    numeric: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    labels: std.StringHashMapUnmanaged(usize) = .empty,
+    discovered: std.ArrayList(Level) = .empty,
+    ranks: ?[]usize = null,
+
+    pub fn init(a: A, column: data.Column, rules: Membership) Dictionary {
+        return .{
+            .a = a,
+            .column = column,
+            .rules = rules,
+            .raw_numeric = column.type == .num and explicitFormat(column) == null,
+            .storage = std.heap.ArenaAllocator.init(a),
+            .scratch = std.heap.ArenaAllocator.init(a),
+        };
+    }
+
+    pub fn deinit(self: *Dictionary) void {
+        for (self.discovered.items) |level| if (level.value == .str) self.a.free(level.value.str);
+        self.discovered.deinit(self.a);
+        self.numeric.deinit(self.a);
+        self.labels.deinit(self.a);
+        if (self.ranks) |ranks| self.a.free(ranks);
+        self.scratch.deinit();
+        self.storage.deinit();
+        self.* = undefined;
+    }
+
+    pub fn normalize(self: *const Dictionary, original: Value) diag.Error!?Value {
+        if ((self.column.type == .num) != (original == .num)) return error.ExecError;
+        if (self.rules.missing == .exclude and missing(original)) return null;
+        if (original == .num and std.math.isInf(original.num)) return error.ExecError;
+        return if (original == .num and original.num == 0) Value{ .num = 0 } else original;
+    }
+
+    /// Scratch label expires on the next call. Shared by both storage paths.
+    pub fn key(self: *Dictionary, original: Value) diag.Error!?Key {
+        const value = try self.normalize(original) orelse return null;
+        // No formatting on a repeated unformatted numeric key. Distinct
+        // raw numbers can have the same displayed BEST value.
+        if (self.raw_numeric) {
+            if (self.numeric.get(numericKey(value.num))) |index| {
+                return .{ .value = value, .label = self.discovered.items[index].label, .found = index };
+            }
+        }
+        _ = self.scratch.reset(.retain_capacity);
+        const full = try labelFor(self.scratch.allocator(), self.column, value);
+        const label = if (self.rules.truncate) full[0..@min(full.len, 16)] else full;
+        return .{ .value = value, .label = label, .found = if (self.raw_numeric) null else self.labels.get(label) };
+    }
+
+    /// Return a stable discovery ID. Frequency is already adjusted by the
+    /// caller. A zero count or excluded missing value creates no level.
+    pub fn add(self: *Dictionary, original: Value, frequency: f64, row_index: usize) diag.Error!?usize {
+        if (self.ranks != null or !std.math.isFinite(frequency) or frequency < 0) return error.ExecError;
+        if (frequency == 0) return null;
+        const k = try self.key(original) orelse return null;
+        if (k.found) |index| {
+            const level = &self.discovered.items[index];
+            const total = level.frequency + frequency;
+            if (!std.math.isFinite(total)) return error.ExecError;
+            if (proc.cmpValue(k.value, level.value) == .lt) {
+                // A descending run may replace the minimum on every row.
+                // Retire its old bytes immediately, outside the label arena.
+                const replacement = try copyValue(self.a, k.value);
+                if (level.value == .str) self.a.free(level.value.str);
+                level.value = replacement;
+            }
+            level.frequency = total;
+            return index;
+        }
+        const index = self.discovered.items.len;
+        try self.discovered.ensureUnusedCapacity(self.a, 1);
+        if (self.raw_numeric) try self.numeric.ensureUnusedCapacity(self.a, 1) else try self.labels.ensureUnusedCapacity(self.a, 1);
+        const label = try self.storage.allocator().dupe(u8, k.label);
+        const value = try copyValue(self.a, k.value);
+        self.discovered.appendAssumeCapacity(.{ .value = value, .label = label, .frequency = frequency, .first_row = row_index });
+        if (self.raw_numeric) self.numeric.putAssumeCapacity(numericKey(value.num), index) else self.labels.putAssumeCapacity(label, index);
+        return index;
+    }
+
+    /// Resolve a borrowed value during replay without changing any counts.
+    pub fn lookup(self: *Dictionary, original: Value) diag.Error!?usize {
+        const ranks = self.ranks orelse return error.ExecError;
+        const k = try self.key(original) orelse return null;
+        return ranks[k.found orelse return null];
+    }
+
+    /// Final order can depend on counts or minimum representatives, so it
+    /// is established only once all rows have been seen. Borrow until deinit.
+    pub fn seal(self: *Dictionary, ordering: Order, ties: FreqTies) diag.Error![]const Level {
+        if (self.ranks != null) return error.ExecError;
+        const order = try self.a.alloc(usize, self.discovered.items.len);
+        defer self.a.free(order);
+        for (order, 0..) |*entry, i| entry.* = i;
+        const Context = struct {
+            levels: []const Level,
+            order: Order,
+            raw_numeric: bool,
+            fn less(c: @This(), left: usize, right: usize) bool {
+                const x = c.levels[left];
+                const y = c.levels[right];
+                if (c.order == .data) return x.first_row < y.first_row;
+                if (c.order == .freq and x.frequency != y.frequency) return x.frequency > y.frequency;
+                // FREQ ties use internal order even when labels/values disagree.
+                const comparison = if (c.order == .internal or c.order == .freq or c.raw_numeric)
+                    proc.cmpValue(x.value, y.value)
+                else
+                    proc.cmpValue(.{ .str = x.label }, .{ .str = y.label });
+                if (comparison != .eq) return comparison == .lt;
+                return x.first_row < y.first_row;
+            }
+        };
+        const shell = ordering == .freq and ties == .shell_formatted;
+        const levels = self.discovered.items;
+        std.mem.sort(usize, order, Context{ .levels = levels, .order = if (shell) .formatted else ordering, .raw_numeric = self.raw_numeric }, Context.less);
+        if (shell) shellByFrequency(order, levels);
+        const owned = self.storage.allocator();
+        const sorted = try owned.alloc(Level, order.len);
+        const ranks = try self.a.alloc(usize, order.len);
+        errdefer self.a.free(ranks);
+        for (order, 0..) |old, new| {
+            sorted[new] = levels[old];
+            sorted[new].value = try copyValue(owned, levels[old].value);
+            ranks[old] = new;
+        }
+        self.ranks = ranks;
+        return sorted;
+    }
+};
+
 /// Shell's original sort (gaps n/2, n/4, ..., 1; strict comparison inside
 /// each gapped insertion pass) by descending frequency.
-fn shellByFrequency(order: []usize, levels: []const Level) void {
+pub fn shellByFrequency(order: []usize, levels: anytype) void {
     var gap = order.len / 2;
     while (gap > 0) : (gap /= 2) {
         var i = gap;
@@ -448,4 +536,69 @@ test "STAT-GENMOD-001 CLASS_LEVELS ORDER=FREQ shell tie order (SAS GENMOD) and i
         defer r.deinit();
         for (case[1], r.levels) |c, level| try std.testing.expectEqualStrings(&.{c}, level.label);
     }
+}
+
+test "CLASS_LEVELS TRUNCATE length 16 collision preserves FREQ minimum and exclusions" {
+    const values = [_]Value{
+        .{ .str = "ABCDEFGHIJKLMNOP-second" },
+        .{ .str = "ABCDEFGHIJKLMNOP-first" },
+        .{ .str = "ABCDEFGHIJKLMNOP-second" },
+        .{ .str = "ABCDEFGHIJKLMNOP-first" },
+        .{ .str = "ABCDEFGHIJKLMNOP-first" },
+        .{ .str = "ZZZ" },
+    };
+    var r = try buildValues(std.testing.allocator, &values, char_column, .{
+        .order = .freq,
+        .truncate = true,
+        .include_rows = &.{ true, true, true, false, true, true },
+        .frequencies = &.{ 1, 1_000_000_000, 2, 9, 0, 7 },
+    });
+    defer r.deinit();
+    try expectLabels(&.{ "ABCDEFGHIJKLMNOP", "ZZZ" }, r);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 0, 0, null, null, 1 }, r.row_to_level);
+    try std.testing.expectEqualStrings("ABCDEFGHIJKLMNOP-first", r.levels[0].value.str);
+    try std.testing.expectEqual(@as(usize, 0), r.levels[0].first_row);
+    try std.testing.expectEqual(@as(f64, 1_000_000_003), r.levels[0].frequency);
+    try std.testing.expectEqual(@as(f64, 7), r.levels[1].frequency);
+    try std.testing.expectEqualStrings("ZZZ", r.levels[1].value.str);
+}
+
+test "streamed CLASS uses sorted IDs on replay and releases old character minima" {
+    const t = std.testing;
+    var budget = @import("../engine/budget.zig").Budget{ .parent = t.allocator, .limit = 8192 };
+    defer std.debug.assert(budget.used == 0);
+    var dict = Dictionary.init(budget.allocator(), char_column, .{ .truncate = true });
+    defer dict.deinit();
+    _ = try dict.add(.{ .str = "Z" }, 2, 0);
+    try t.expectError(error.ExecError, dict.lookup(.{ .str = "Z" }));
+    var buffer: [32]u8 = undefined;
+    for (0..2000) |i| {
+        const str = try std.fmt.bufPrint(&buffer, "ABCDEFGHIJKLMNOP{d:0>4}", .{2000 - i});
+        try t.expectEqual(1, (try dict.add(.{ .str = str }, 1, i + 1)).?);
+    }
+    @memset(&buffer, 'X');
+    const sorted = try dict.seal(.freq, .internal);
+    try t.expectEqual(2, sorted.len);
+    try t.expectEqualStrings("ABCDEFGHIJKLMNOP0001", sorted[0].value.str);
+    try t.expectEqual(1, sorted[0].first_row);
+    try t.expectEqual(2000, sorted[0].frequency);
+    try t.expectEqual(0, (try dict.lookup(.{ .str = "ABCDEFGHIJKLMNOP2000" })).?);
+    try t.expectEqual(1, (try dict.lookup(.{ .str = "Z " })).?);
+    try t.expect(try dict.lookup(.{ .str = "absent" }) == null);
+    try t.expectError(error.ExecError, dict.add(.{ .str = "Z" }, 1, 2001));
+    try t.expect(!budget.exceeded);
+}
+
+test "a CLASS dictionary that outgrows its budget fails cleanly" {
+    const t = std.testing;
+    var budget = @import("../engine/budget.zig").Budget{ .parent = t.allocator, .limit = 8192 };
+    var dict = Dictionary.init(budget.allocator(), num_column, .{});
+    defer dict.deinit();
+    for (0..1000) |i| {
+        _ = dict.add(.{ .num = @floatFromInt(i) }, 1, i) catch |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            break;
+        };
+    }
+    try t.expect(budget.exceeded);
 }

@@ -31,12 +31,14 @@ const max_file: Io.Limit = .limited(1 << 31);
 const means_plan = @import("means_plan.zig");
 const sql_plan = @import("sql_plan.zig");
 var trace_plan: bool = false;
+var require_engine: bool = false;
 const stream_step = @import("engine/stream_step.zig");
 var trace_step: bool = false;
 var trace_sort: bool = false;
 
 pub fn main(init: std.process.Init) !void {
     trace_plan = std.mem.eql(u8, init.environ_map.get("OPENSAS_PLAN") orelse "", "1");
+    require_engine = std.mem.eql(u8, init.environ_map.get("OPENSAS_REQUIRE_ENGINE") orelse "", "1");
     sas.engine.dataset_sort.trace_plan = trace_plan;
     sas.engine.work.trace = trace_plan;
     trace_step = std.mem.eql(u8, init.environ_map.get("OPENSAS_STEP_STATS") orelse "", "1");
@@ -1523,42 +1525,57 @@ fn loadStreamedLast(ptr: *anyopaque, name: []const u8) ?*sas.dataset.Dataset {
     return ctx.lib.find(name);
 }
 
-/// Select the execution path before the interpreter's whole-file loader.
-/// Unrecognised shapes remain ordinary SAS programs, including diagnostics.
+/// Decide before the ordinary loader. Only binding and admission can
+/// decline. Once a reader advances or a writer starts, errors are final.
 fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
     const limit = sas.io.global_memsize_bytes orelse return false;
     if (toks.len < 2) return false;
+    const data = eqi(toks[0].text, "data");
+    if (!data and !eqi(toks[0].text, "proc")) return false;
     var budget = sas.engine.Budget{ .parent = sas.engine.dataset_sort.engineAllocator(), .limit = limit };
     defer std.debug.assert(budget.used == 0);
-    if (eqi(toks[0].text, "data")) {
-        const streamed = tryStreamingStep(ctx, toks, io, &budget) catch |err| {
+    const mark = ctx.diags.count();
+    const warning_status = ctx.diags.warning_status;
+    const decision: TableDecision = if (data)
+        tryStreamingStep(ctx, toks, io, &budget) catch |err| {
             if (err == error.OutOfMemory and budget.exceeded)
                 return ctx.diags.fail(error.ExecError, toks[1].line, "MEMSIZE={d} is too small for DATA step buffers", .{limit});
             return err;
-        };
-        if (!streamed and trace_step) std.debug.print("OPENSAS_STEP fallback=ordinary\n", .{});
-        if (!streamed and trace_plan) std.debug.print("OPENSAS_PLAN fallback=ordinary op=data reason=ineligible_step\n", .{});
-        return streamed;
-    }
-    if (!eqi(toks[0].text, "proc")) return false;
-    if (eqi(toks[1].text, "sort")) {
-        return tryStreamingSort(ctx, toks, io, &budget) catch |err| {
+        }
+    else if (eqi(toks[1].text, "sort")) blk: {
+        const sorted = tryStreamingSort(ctx, toks, io, &budget) catch |err| {
             if (err == error.OutOfMemory and budget.exceeded)
                 return ctx.diags.fail(error.ExecError, toks[1].line, "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset", .{limit});
             return err;
         };
+        break :blk if (sorted) .executed else .ineligible_sort;
+    } else if (eqi(toks[1].text, "means") or eqi(toks[1].text, "summary") or eqi(toks[1].text, "sql"))
+        runTablePlan(ctx, toks, io, &budget) catch |err| {
+            if (err == error.ExecError and ctx.diags.hasStepErrors()) return error.ExecError;
+            if (err == error.OutOfMemory and !budget.exceeded) return error.OutOfMemory;
+            if (err == error.OutOfMemory or err == error.OutOfBufferMemory or err == error.MemoryBudgetTooSmall)
+                return ctx.diags.fail(error.ExecError, toks[1].line, "MEMSIZE={d} is too small for this execution plan", .{limit});
+            return ctx.diags.fail(error.ExecError, toks[1].line, "Table execution failed ({t})", .{err});
+        }
+    else
+        .unsupported_procedure;
+    if (decision == .executed or ctx.diags.hasStepErrors()) return true;
+
+    // Discard only speculative notes and warnings. Ordinary execution
+    // diagnoses its own program once, and strict runs never load it.
+    ctx.diags.list.shrinkRetainingCapacity(mark);
+    ctx.diags.warning_status = warning_status;
+    if (require_engine) {
+        try ctx.diags.report(.err, toks[1].line, "Bounded execution required for {s} ({s})", .{
+            if (data) "DATA" else toks[1].text, @tagName(decision),
+        });
+        return true;
     }
-    if (!eqi(toks[1].text, "means") and !eqi(toks[1].text, "summary") and !eqi(toks[1].text, "sql")) return false;
-    const decision = runTablePlan(ctx, toks, io, &budget) catch |err| {
-        if (err == error.ExecError and ctx.diags.hasStepErrors()) return error.ExecError;
-        if (err == error.OutOfMemory and !budget.exceeded) return error.OutOfMemory;
-        if (err == error.OutOfMemory or err == error.OutOfBufferMemory or err == error.MemoryBudgetTooSmall)
-            return ctx.diags.fail(error.ExecError, toks[1].line, "MEMSIZE={d} is too small for this execution plan", .{limit});
-        return ctx.diags.fail(error.ExecError, toks[1].line, "Table execution failed ({t})", .{err});
-    };
-    if (decision != .executed and trace_plan)
-        std.debug.print("OPENSAS_PLAN fallback=ordinary reason={s}\n", .{@tagName(decision)});
-    return decision == .executed;
+    if (data and trace_step) std.debug.print("OPENSAS_STEP fallback=ordinary\n", .{});
+    if (trace_plan and decision != .unsupported_procedure) {
+        std.debug.print("OPENSAS_PLAN fallback=ordinary {s}reason={s}\n", .{ if (data) "op=data " else "", @tagName(decision) });
+    }
+    return false;
 }
 
 fn resolveMember(a: std.mem.Allocator, io: Io, diags: *sas.diag.Diagnostics, dir: []const u8, member: []const u8) sas.diag.Error!sas.io.MemberFiles {
@@ -1601,7 +1618,8 @@ fn publishResult(ctx: *StepCtx, io: Io, a: std.mem.Allocator, target: Target, na
 }
 
 const TableDecision = enum {
-    executed, session_options, unsupported_syntax, output_library,
+    executed, ineligible_step, output_schema, ineligible_sort, unsupported_procedure,
+    session_options, unsupported_syntax, output_library,
     member_state, not_fresh, loaded_disk_member, input_library, native_reader, schema,
 };
 
@@ -1615,7 +1633,7 @@ const PlanInput = struct {
     }
 };
 
-fn openPlanInput(input: *PlanInput, ctx: *StepCtx, a: std.mem.Allocator, io: Io, budget: *sas.engine.Budget, name: []const u8) !?TableDecision {
+fn openPlanInput(input: *PlanInput, ctx: *StepCtx, a: std.mem.Allocator, io: Io, budget: *sas.engine.Budget, name: []const u8, line: usize) sas.diag.Error!?TableDecision {
     if (ctx.damaged.contains(name) or ctx.lib.encryptedMember(name) != null) return .member_state;
     if (ctx.lib.peek(name)) |ds| {
         // A loaded directory member could have an encryption intent. Only
@@ -1630,7 +1648,8 @@ fn openPlanInput(input: *PlanInput, ctx: *StepCtx, a: std.mem.Allocator, io: Io,
         const files = try resolveMember(a, io, ctx.diags, src.lr.dir, src.ds);
         const path = files.existing(".sas7bdat") orelse return .native_reader;
         input.reader = sas.sas7bdat.StreamReader.open(budget.allocator(), io, path, name) catch |err| switch (err) {
-            error.Damaged, error.OutOfMemory => return err,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged => return ctx.diags.fail(error.ExecError, line, "cannot load {s}: the file exists but is damaged or truncated", .{path}),
             else => return .native_reader,
         };
         input.source = .{ .native = &input.reader.? };
@@ -1641,7 +1660,8 @@ fn openPlanInput(input: *PlanInput, ctx: *StepCtx, a: std.mem.Allocator, io: Io,
             try sas.io.applyLabelSidecar(a, input.descriptor, bytes);
         } else |err| switch (err) {
             error.FileNotFound => {},
-            else => return err,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return ctx.diags.fail(error.ExecError, line, "Cannot read {s} ({t})", .{ labels, err }),
         }
     }
     return null;
@@ -1775,7 +1795,7 @@ const SqlBlock = struct {
             } else {
                 const table = if (i == 0) req.q.table else req.q.joins[i - 1].table;
                 if (eqi(streamStripWork(table), streamStripWork(output))) return .not_fresh;
-                if (try openPlanInput(&self.inputs[i], ctx, a, io, budget, table)) |reason| return reason;
+                if (try openPlanInput(&self.inputs[i], ctx, a, io, budget, table, 0)) |reason| return reason;
                 descriptors[i] = self.inputs[i].descriptor;
                 self.sources[i] = self.inputs[i].source;
             }
@@ -1953,6 +1973,7 @@ fn runSelectPlan(ctx: *StepCtx, a: std.mem.Allocator, toks: []const Token, io: I
             req.q.joins.len, @tagName(req.q.joins[0].kind), @tagName(sources[1]), plan.sides[1].cols.items.len, plan.sides[1].slots.len,
             stats.join.rows, stats.join.runs, stats.join.sort_write, stats.join.sort_read, stats.join.index_write, stats.join.index_read, stats.join.reused_work,
         });
+        if (plan.row_having != null) std.debug.print(" having=true", .{});
         if (stats.group) |g| std.debug.print(" group={s} group_keys={d} selected={d} groups={d} having={} kept={d} replayed={d} group_runs={d} group_write={d} staged={d}", .{
             @tagName(g.strategy), req.q.group_exprs.len, g.selected, g.groups, req.q.having != null, stats.having_rows, g.replayed, g.runs, g.spill_write, stats.staged_bytes,
         });
@@ -1987,7 +2008,7 @@ fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.
     const target = try engineTarget(ctx, a, io, request.output, &spool) orelse return .not_fresh;
     var input = PlanInput{};
     defer input.deinit();
-    if (try openPlanInput(&input, ctx, a, io, budget, request.input)) |reason| return reason;
+    if (try openPlanInput(&input, ctx, a, io, budget, request.input, toks[1].line)) |reason| return reason;
     const source = input.source;
     const descriptor = input.descriptor;
     const bound = try request.bind(a, descriptor, toks) orelse return .schema;
@@ -2004,78 +2025,53 @@ fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.
 /// Decide before the ordinary loader reads the member or a writer starts.
 /// Only new disk destinations qualify. Existing members and sidecars keep
 /// the normal interpreter's replacement and encryption checks.
-fn tryStreamingStep(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) sas.diag.Error!bool {
-    if (toks.len < 6 or toks[1].tag != .name or toks[2].tag != .semicolon or sas.io.globalObsActive()) return false;
-    const body = toks[3..];
-    const input = stream_step.sourceName(body) orelse return false;
+fn tryStreamingStep(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) sas.diag.Error!TableDecision {
+    if (toks.len < 6 or toks[1].tag != .name or toks[2].tag != .semicolon) return .ineligible_step;
+    const input = stream_step.sourceOf(toks[3..]) orelse return .ineligible_step;
+    if (input == .dataset and sas.io.globalObsActive()) return .ineligible_step;
     const target = toks[1].text;
-    if (ctx.damaged.contains(input) or ctx.lib.encryptedMember(input) != null) return false;
     var arena = std.heap.ArenaAllocator.init(budget.parent);
     defer arena.deinit();
     const a = arena.allocator();
+    const body = if (input == .infile) try resolveFilerefs(a, toks[3..]) else toks[3..];
     var spool = Spool{};
     defer spool.deinit();
-    const dest: ?sas.engine.output.Target = if (eqi(target, "_null_")) null else try engineTarget(ctx, a, io, target, &spool) orelse return false;
+    const dest: ?sas.engine.output.Target = if (eqi(target, "_null_")) null else try engineTarget(ctx, a, io, target, &spool) orelse return .output_library;
     // Discard speculative diagnostics on fallback. The ordinary path will
     // parse the original program and report any errors exactly once.
     var probe = sas.diag.Diagnostics.init(a);
     var parser = sas.parser.Parser.init(a, try withEof(a, body), &probe);
     const program = parser.parseProgram() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        else => return .ineligible_step,
     };
-    if (probe.count() != 0 or !stream_step.supported(program, input)) return false;
-    var reader: ?sas.sas7bdat.StreamReader = null;
-    defer if (reader) |*r| r.deinit();
-    var source: sas.engine.batch.Source = undefined;
-    var schema: *sas.dataset.Dataset = undefined;
-    if (ctx.lib.peek(input)) |ds| {
-        if (!workMember(ctx, input) or sas.engine.work.rowWidth(ds) == null) return false;
-        schema = try streamCloneMetadata(a, ds, input);
-        source = if (ds.work_file != null) .{ .work = ds } else .{ .memory = ds };
-    } else {
-        const src = splitTwoLevel(ctx.librefs.items, input) orelse return false;
-        if (eqi(src.lr.name, "work") or sas.io.endsWithIgnoreCase(src.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(src.lr.dir, ".xpt")) return false;
-        const files = try resolveMember(a, io, ctx.diags, src.lr.dir, src.ds);
-        const path = files.existing(".sas7bdat") orelse return false;
-        reader = sas.sas7bdat.StreamReader.open(budget.allocator(), io, path, input) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Damaged => return ctx.diags.fail(error.ExecError, toks[1].line, "cannot load {s}: the file exists but is damaged or truncated", .{path}),
-            else => return false,
-        };
-        schema = try streamCloneMetadata(a, reader.?.dataset(), input);
-        source = .{ .native = &reader.? };
-        const labels = try files.output(a, sas.io.label_ext);
-        if (Io.Dir.cwd().readFileAlloc(io, labels, a, max_file)) |bytes| {
-            try sas.io.applyLabelSidecar(a, schema, bytes);
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return ctx.diags.fail(error.ExecError, toks[1].line, "Cannot read {s} ({t})", .{ labels, err }),
-        }
+    if (probe.count() != 0 or !stream_step.supported(program, input)) return .ineligible_step;
+    var bound = PlanInput{};
+    defer bound.deinit();
+    var table: ?stream_step.Table = null;
+    var columns: usize = 0;
+    if (input == .dataset) {
+        if (try openPlanInput(&bound, ctx, a, io, budget, input.dataset, toks[1].line)) |reason| return reason;
+        table = .{ .source = bound.source, .descriptor = bound.descriptor };
+        columns = bound.descriptor.columns.items.len;
+    } else for (program) |stmt| {
+        if (stmt == .input) columns = stmt.input.len;
     }
     var out = sas.dataset.Dataset.init(a, target);
     out.stamp();
-    const mark = ctx.diags.count();
-    const warning_status = ctx.diags.warning_status;
     const declared = try lengthVars(a, body, ctx.diags);
-    if (ctx.diags.hasStepErrors()) return true;
+    if (ctx.diags.hasStepErrors()) return .executed;
     defer sas.io.resetStepCaches();
-    const stats = (stream_step.run(a, io, ctx.diags, source, schema, &out, dest, program, declared, budget) catch |err| switch (err) {
-        error.Fallback => {
-            // Only row-local programs can reach this point. The regular
-            // executor will reproduce any diagnostics from the probe.
-            ctx.diags.list.shrinkRetainingCapacity(mark);
-            ctx.diags.warning_status = warning_status;
-            return false;
-        },
+    const stats = (stream_step.run(a, io, ctx.diags, table, &out, dest, program, declared, budget) catch |err| switch (err) {
+        error.Fallback => return .output_schema,
         else => |e| return e,
-    }) orelse return true;
+    }) orelse return .executed;
     if (dest) |sink| try publishResult(ctx, io, a, sink, target, &out, stats.rows_out, true);
     if (trace_step) std.debug.print("OPENSAS_STEP rows_in={d} rows_out={d} buffer_bytes={d}\n", .{ stats.rows_in, stats.rows_out, budget.peak });
     if (trace_plan) std.debug.print("OPENSAS_PLAN scan={s} columns={d} op=data eval=ordered sink={s} rows={d} selected={d} batches={d} output={d} limit={d} peak={d}\n", .{
-        @tagName(source), schema.columns.items.len, if (dest) |sink| @tagName(sink) else "discard", stats.rows_in, stats.selected, stats.batches, stats.rows_out, budget.limit, budget.peak,
+        if (table) |t| @tagName(t.source) else "infile", columns, if (dest) |sink| @tagName(sink) else "discard", stats.rows_in, stats.selected, stats.batches, stats.rows_out, budget.limit, budget.peak,
     });
-    return true;
+    return .executed;
 }
 
 /// Narrow PR3 fast path. It returns false for every construct outside the
@@ -13879,6 +13875,38 @@ test "streamed SORT rejects a short final page even when only padding is lost" {
     try t.expect(std.mem.indexOf(u8, log, "damaged or truncated") != null);
     for (files, before) |name, bytes|
         try t.expectEqualSlices(u8, bytes, try tmp.dir.readFileAlloc(t.io, name, a, .limited(1024 * 1024)));
+}
+
+test "strict engine admission rejects fallback before PUT or destination replacement" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const saved = require_engine;
+    require_engine = true;
+    defer require_engine = saved;
+    const setup =
+        \\data src; length s $4; s='abcd'; x=1; run;
+        \\data dest; x=17; run;
+        \\options memsize=256k nosyntaxcheck;
+        \\
+    ;
+    for ([_][]const u8{
+        "data dest; set src; retain t; if x=1 then t=s; put 'READ-ROW'; run;",
+        "data dest; set src; where abs(lag(x))>0; put 'READ-ROW'; run;",
+        "proc sql; create table out as select lag(x) as v from src; quit;",
+        "proc print data=src; run;",
+    }, [_][]const u8{ "output_schema", "ineligible_step", "unsupported_syntax", "unsupported_procedure" }) |step, reason| {
+        var out: std.ArrayList(u8) = .empty;
+        var log: []const u8 = "";
+        const a = arena.allocator();
+        const job = try std.mem.concat(a, u8, &.{ setup, step, " options memsize=max; data _null_; set dest; put x=; run;" });
+        try t.expectEqual(1, try rcOfIo(a, &out, job, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, reason) != null);
+        try t.expect(std.mem.indexOf(u8, log, "READ-ROW") == null);
+        try t.expect(std.mem.indexOf(u8, log, "x=17") != null);
+        try t.expectEqual(0, out.items.len);
+    }
 }
 
 test "streaming DATA step filters before _N_, retains across pages and writes projected rows" {

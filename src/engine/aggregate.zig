@@ -18,6 +18,16 @@ pub const Accumulator = struct {
     min: f64 = std.math.inf(f64),
     max: f64 = -std.math.inf(f64),
 
+    pub const fields = 1;
+
+    pub fn updatePacked(self: *Accumulator, bytes: []const u8) !void {
+        if (bytes.len == 0) {
+            self.frequency += 1;
+            return;
+        }
+        self.update(ct.readF64(bytes));
+    }
+
     pub fn update(self: *Accumulator, x: f64) void {
         self.frequency += 1;
         if (std.math.isNan(x)) {
@@ -98,33 +108,32 @@ const Layout = struct {
         }
     }
 
-    fn newState(self: Layout, a: Allocator) ![]Accumulator {
-        const state = try a.alloc(Accumulator, @max(1, self.schema.len - self.keys.len));
+    fn newState(self: Layout, comptime State: type, a: Allocator) ![]State {
+        const n = (self.schema.len - self.keys.len) / State.fields;
+        const state = try a.alloc(State, @max(1, n));
         @memset(state, .{});
         return state;
     }
 
-    fn update(self: Layout, state: []Accumulator, row: []const u8) void {
-        if (row.len == self.width) {
-            state[0].frequency += 1;
-            return;
+    fn update(self: Layout, comptime State: type, state: []State, row: []const u8) !void {
+        const size = State.fields * 8;
+        if (row.len == self.width) return state[0].updatePacked(&.{});
+        for (state, 0..) |*acc, i| try acc.updatePacked(row[self.width + i * size ..][0..size]);
+    }
+};
+
+fn Entry(comptime State: type) type {
+    return struct {
+        key: []const u8,
+        state: []const State,
+
+        fn less(layout: Layout, l: @This(), r: @This()) bool {
+            return layout.compare(l.key, r.key) == .lt;
         }
-        for (state, 0..) |*acc, i| acc.update(ct.readF64(row[self.width + i * 8 ..]));
-    }
-};
+    };
+}
 
-const Entry = struct {
-    key: []const u8,
-    state: []const Accumulator,
-
-    fn less(layout: Layout, l: Entry, r: Entry) bool {
-        return layout.compare(l.key, r.key) == .lt;
-    }
-};
-
-const Groups = std.StringHashMapUnmanaged([]Accumulator);
-
-fn collect(layout: Layout, map: *Groups, table_allocator: Allocator, a: Allocator, input: anytype, stats: *Metrics) ![]Entry {
+fn collect(comptime State: type, layout: Layout, map: *std.StringHashMapUnmanaged([]State), table_allocator: Allocator, a: Allocator, input: anytype, stats: *Metrics) ![]Entry(State) {
     const raw = try a.alloc(u8, ct.rowByteWidth(layout.schema));
     while (try input.nextRawInto(raw)) {
         stats.selected += 1;
@@ -133,26 +142,26 @@ fn collect(layout: Layout, map: *Groups, table_allocator: Allocator, a: Allocato
         const g = try map.getOrPut(table_allocator, key);
         if (!g.found_existing) {
             g.key_ptr.* = try a.dupe(u8, key);
-            g.value_ptr.* = try layout.newState(a);
+            g.value_ptr.* = try layout.newState(State, a);
         }
-        layout.update(g.value_ptr.*, raw);
+        try layout.update(State, g.value_ptr.*, raw);
     }
-    const entries = try a.alloc(Entry, map.count());
+    const entries = try a.alloc(Entry(State), map.count());
     var iter = map.iterator();
     for (entries) |*entry| {
         const g = iter.next().?;
         entry.* = .{ .key = g.key_ptr.*, .state = g.value_ptr.* };
     }
-    std.mem.sortUnstable(Entry, entries, layout, Entry.less);
+    std.mem.sortUnstable(Entry(State), entries, layout, Entry(State).less);
     return entries;
 }
 
-fn hashGroups(layout: Layout, budget: *Budget, input: anytype, sink: anytype, stats: *Metrics) !bool {
+fn hashGroups(comptime State: type, layout: Layout, budget: *Budget, input: anytype, sink: anytype, stats: *Metrics) !bool {
     var arena = std.heap.ArenaAllocator.init(budget.allocator());
     defer arena.deinit();
-    var map: Groups = .empty;
+    var map: std.StringHashMapUnmanaged([]State) = .empty;
     defer map.deinit(budget.allocator());
-    const entries = collect(layout, &map, budget.allocator(), arena.allocator(), input, stats) catch |err| {
+    const entries = collect(State, layout, &map, budget.allocator(), arena.allocator(), input, stats) catch |err| {
         if (err == error.OutOfMemory and budget.exceeded) return false;
         return err;
     };
@@ -163,26 +172,29 @@ fn hashGroups(layout: Layout, budget: *Budget, input: anytype, sink: anytype, st
 
 // One group survives across sorted rows. Stable sorting preserves
 // floating-point addition order across batches and merge passes.
-fn Fold(comptime Sink: type) type {
+fn Fold(comptime State: type, comptime Sink: type) type {
     return struct {
         sink: Sink,
         layout: Layout,
         key: []u8,
-        state: []Accumulator,
+        state: []State,
+        started: bool = false,
         groups: usize = 0,
 
         fn flush(self: *@This()) !void {
-            if (self.state[0].frequency == 0) return;
+            if (!self.started) return;
             try self.sink.emit(self.key, self.state);
             self.groups += 1;
+            self.started = false;
             @memset(self.state, .{});
         }
 
         pub fn appendRawRow(self: *@This(), raw: []const u8) !void {
             const k = raw[0..self.key.len];
-            if (self.state[0].frequency != 0 and self.layout.compare(self.key, k) != .eq) try self.flush();
-            if (self.state[0].frequency == 0) @memcpy(self.key, k);
-            self.layout.update(self.state, raw);
+            if (self.started and self.layout.compare(self.key, k) != .eq) try self.flush();
+            if (!self.started) @memcpy(self.key, k);
+            self.started = true;
+            try self.layout.update(State, self.state, raw);
         }
     };
 }
@@ -190,7 +202,16 @@ fn Fold(comptime Sink: type) type {
 /// Reduce a rewindable scan or join pipeline. Only hash-table pressure
 /// can request replay. Input, sink and spill errors propagate unchanged.
 pub fn reduce(budget: *Budget, io: std.Io, schema: []const ct.ColSpec, keys: []const sort.SortKey, count: ?usize, input: anytype, sink: anytype) !Metrics {
+    return reduceWith(Accumulator, budget, io, schema, keys, count, input, sink);
+}
+
+/// State owns no external storage. Each group starts with default-initialized
+/// cells, each consuming State.fields successive numeric columns per row.
+/// Both algorithms visit the observations within each group in source order.
+pub fn reduceWith(comptime State: type, budget: *Budget, io: std.Io, schema: []const ct.ColSpec, keys: []const sort.SortKey, count: ?usize, input: anytype, sink: anytype) !Metrics {
     if (keys.len == 0 or keys.len > schema.len) return error.SchemaMismatch;
+    if ((schema.len - keys.len) % State.fields != 0 or
+        (schema.len == keys.len and State != Accumulator)) return error.SchemaMismatch;
     for (schema[keys.len..]) |spec| if (spec.kind != .num) return error.SchemaMismatch;
     const a = budget.allocator();
     const offsets = try a.alloc(usize, keys.len);
@@ -204,16 +225,16 @@ pub fn reduce(budget: *Budget, io: std.Io, schema: []const ct.ColSpec, keys: []c
     const layout = Layout{ .schema = schema, .keys = keys, .offsets = offsets, .width = width };
     var stats = Metrics{};
     var child = Budget{ .parent = a, .limit = (budget.limit - budget.used) / 2 };
-    if (!try hashGroups(layout, &child, input, sink, &stats)) {
+    if (!try hashGroups(State, layout, &child, input, sink, &stats)) {
         std.debug.assert(child.used == 0);
         stats.strategy = .sorted;
         stats.replayed = stats.selected;
         input.rewind();
         const key = try a.alloc(u8, width);
         defer a.free(key);
-        const state = try layout.newState(a);
+        const state = try layout.newState(State, a);
         defer a.free(state);
-        var fold = Fold(@TypeOf(sink)){ .sink = sink, .layout = layout, .key = key, .state = state };
+        var fold = Fold(State, @TypeOf(sink)){ .sink = sink, .layout = layout, .key = key, .state = state };
         const sorted = try order.executeRows(budget, io, schema, count, input, &fold, .{ .keys = keys });
         try fold.flush();
         stats.selected = sorted.stats.rows_in;

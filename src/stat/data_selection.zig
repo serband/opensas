@@ -38,15 +38,50 @@ pub const Observation = struct {
     frequency: Value, // raw value: truncation/exclusion is procedure-specific
     weight: Value,
 
+    /// Cells are borrowed. The source number is independent of projection,
+    /// filtering and statistical exclusion.
+    pub fn init(cells: []const Value, number: usize, roles: Roles) Observation {
+        return .{
+            .source_number = number,
+            .cells = cells,
+            .frequency = if (roles.frequency) |ci| cells[ci] else .{ .num = 1 },
+            .weight = if (roles.weight) |ci| cells[ci] else .{ .num = 1 },
+        };
+    }
+
     pub fn isMissing(self: Observation, column: usize) bool {
         return missing(self.cells[column]);
+    }
+
+    /// Apply a policy to a copy. Pairwise consumers can ask about several
+    /// sets of columns on the same physical observation.
+    pub fn select(self: Observation, policy: Policy) ?Observation {
+        var row = self;
+        for (policy.missing_columns) |ci| if (row.isMissing(ci)) return null;
+        if (policy.frequency == .truncate_positive) {
+            const f = row.frequency.num;
+            if (!std.math.isFinite(f) or f < 1) return null;
+            row.frequency = .{ .num = @trunc(f) };
+        }
+        switch (policy.weight) {
+            .preserve => {},
+            .exclude_missing => if (missing(row.weight)) return null,
+            .positive_only => if (missing(row.weight) or row.weight.num <= 0) return null,
+            .clamp_negative => {
+                if (!std.math.isFinite(row.weight.num)) return null;
+                row.weight = .{ .num = @max(0, row.weight.num) };
+            },
+        }
+        return row;
     }
 };
 
 pub const Policy = struct {
     missing_columns: []const usize = &.{}, // per-variable or listwise, caller chosen
     frequency: enum { preserve, truncate_positive } = .preserve,
-    weight: enum { preserve, exclude_missing, positive_only } = .preserve,
+    // Some procedures count a nonpositive weight toward N but give it
+    // zero influence on the weighted moments.
+    weight: enum { preserve, exclude_missing, positive_only, clamp_negative } = .preserve,
 };
 
 pub const View = struct {
@@ -56,31 +91,15 @@ pub const View = struct {
 
     pub fn init(a: A, input: proc.ProcInput, roles: Roles) !View {
         const rows = try a.alloc(Observation, input.ds.rows.items.len);
-        for (input.ds.rows.items, 0..) |cells, i| rows[i] = .{
-            .source_number = if (input.srcobs) |ids| ids[i] else i + 1,
-            .cells = cells,
-            .frequency = if (roles.frequency) |ci| cells[ci] else .{ .num = 1 },
-            .weight = if (roles.weight) |ci| cells[ci] else .{ .num = 1 },
-        };
+        for (input.ds.rows.items, 0..) |cells, i|
+            rows[i] = Observation.init(cells, if (input.srcobs) |ids| ids[i] else i + 1, roles);
         return .{ .source = input.ds, .roles = roles, .observations = rows };
     }
 
     pub fn select(self: View, a: A, policy: Policy) !View {
         var rows: std.ArrayList(Observation) = .empty;
-        next: for (self.observations) |original| {
-            var row = original;
-            for (policy.missing_columns) |ci| if (row.isMissing(ci)) continue :next;
-            if (policy.frequency == .truncate_positive) {
-                const f = row.frequency.num;
-                if (!std.math.isFinite(f) or f < 1) continue;
-                row.frequency = .{ .num = @trunc(f) };
-            }
-            switch (policy.weight) {
-                .preserve => {},
-                .exclude_missing => if (missing(row.weight)) continue,
-                .positive_only => if (missing(row.weight) or row.weight.num <= 0) continue,
-            }
-            try rows.append(a, row);
+        for (self.observations) |original| {
+            if (original.select(policy)) |row| try rows.append(a, row);
         }
         var result = self;
         result.observations = rows.items;
@@ -200,4 +219,29 @@ test "STAT-COMMON-002 FREQ rejection and weight policies do not conflate multipl
     const ordinary = try View.init(a, .{ .ds = &ds }, .{});
     try std.testing.expectEqual(@as(f64, 1), ordinary.observations[0].frequency.num);
     try std.testing.expectEqual(@as(f64, 1), ordinary.observations[0].weight.num);
+}
+
+test "STAT-COMMON-002 pairwise Nxx=4 and listwise Nxy=3 preserve non-contiguous physical row ids" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = data.Dataset.init(a, "sample");
+    _ = try ds.addColumn("x", .num);
+    _ = try ds.addColumn("y", .num);
+    try ds.appendRow(&.{ .{ .num = 1 }, .{ .num = 2 } });
+    try ds.appendRow(&.{ .{ .num = 2 }, .{ .num = 4 } });
+    try ds.appendRow(&.{ .{ .num = 3 }, .{ .num = 6 } });
+    try ds.appendRow(&.{ .{ .num = 4 }, Value.specialMissing('A') });
+    const physical_ids = [_]usize{ 10, 20, 30, 40 };
+    const view = try View.init(a, .{ .ds = &ds, .srcobs = &physical_ids }, .{ .analysis = &.{ 0, 1 } });
+    const pairwise = try view.select(a, .{ .missing_columns = &.{0} }); // Nxx: available x
+    const listwise = try view.select(a, .{ .missing_columns = &.{ 0, 1 } }); // Nxy: available x and y
+    try std.testing.expectEqual(@as(usize, 4), pairwise.observations.len);
+    try std.testing.expectEqual(@as(usize, 3), listwise.observations.len);
+    try std.testing.expectEqual(@as(usize, 10), listwise.observations[0].source_number);
+    try std.testing.expectEqual(@as(usize, 20), listwise.observations[1].source_number);
+    try std.testing.expectEqual(@as(usize, 30), listwise.observations[2].source_number);
+    try std.testing.expectEqual(@as(usize, 40), pairwise.observations[3].source_number);
+    try std.testing.expectEqual(@as(usize, 4), ds.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 4), view.observations.len);
 }

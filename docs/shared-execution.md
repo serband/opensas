@@ -1,8 +1,9 @@
 # Shared batch execution
 
 With MEMSIZE set, the CLI first checks which steps can operate on files
-directly. Eligible DATA steps, SORT, SUMMARY, MEANS and SQL use the same
-`batch.Scan` and `Budget`. Each step releases its resources before the
+directly. Eligible SET steps, SORT, SUMMARY, MEANS and SQL share a batch
+scanner. External INPUT uses a sequential record reader. Both routes use
+the same memory budget. Each step releases its resources before the
 next one runs. Permanent files remain usable by later programs. Eligible
 WORK tables can stay on disk between steps in the same session.
 
@@ -24,7 +25,7 @@ native file, XPORT (SORT), WORK file or table in RAM
           output consumer
 ```
 
-The DATA step reads all SET columns. It borrows observations from the
+A DATA step driven by SET reads all incoming columns. It borrows observations from the
 current batch in order. WHERE runs before the iteration counter advances.
 The existing evaluator controls RETAIN, DELETE, assignments and OUTPUT.
 A single qualifying observation of lookahead lets BY and END= work across
@@ -45,6 +46,121 @@ For SUMMARY and MEANS the procedure layer binds names, decides whether
 missing keys participate and asks the existing MEANS code to produce an
 empty output descriptor. The engine receives column positions, a filter
 and an output consumer.
+
+## External text files
+
+An eligible DATA step opens the file only after the executor has checked
+its output schema. A path or a FILENAME reference can supply the records.
+This example runs from the checkout root.
+
+```sas
+options memsize=256k;
+filename raw "tests/corpus/infile_dsd.dat";
+data imported;
+  infile raw dsd firstobs=2 truncover end=done length=n;
+  input name $ note :$9.;
+  last=done;
+  bytes=n;
+run;
+data _null_;
+  set imported;
+  put name= note= bytes= last=;
+run;
+```
+
+The [reader](../src/engine/text_input.zig) uses a 16 KiB transport buffer
+and one reusable record, capped by LRECL and any smaller LINESIZE.
+It counts bytes across refills and discards excess bytes as it reads.
+The executor still interprets the INPUT list, column ranges, informats,
+delimiters and quotes. FLOWOVER saves any character fields that borrow
+the current record before replacing it. END= looks ahead by one byte.
+FIRSTOBS= skips records and OBS= names the absolute last record.
+A failure after reading starts discards staged WORK rows without replay.
+
+The plan needs one external INFILE and one unconditional top-level INPUT.
+It supports FLOWOVER, MISSOVER, TRUNCOVER and STOPOVER. Held records,
+record pointers, multiple INPUT statements, arrays, PAD and mixed SET
+and INPUT steps stay on the ordinary route. The strict switch below can
+reject those steps before opening the input. A record buffer too large
+for MEMSIZE raises an error. Session metadata, listings and diagnostic
+logs can use additional memory.
+
+With `OPENSAS_PLAN=1` the log shows `scan=infile`. The `rows` counter
+counts physical records within the selected window. `selected` counts
+completed INPUT statements, so a FLOWOVER read may use several rows
+for one observation. This source uses no input batches. WORK output
+uses the same staged writer as SET.
+
+### Follow-up for external sources
+
+[Issue 137](https://github.com/kirha-ai/opensas/issues/137) combines
+downloads, ZIP members, CSV records and workbook import. The record
+reader accepts a buffered byte stream. The remaining adapters belong
+alongside the compatibility changes in
+[PR 148](https://github.com/kirha-ai/opensas/pull/148).
+
+1. **HTTP.** Stage the raw response in a temporary file beside the
+   destination. Check the transfer and any declared length before
+   renaming it into place. Keep redirect rules, headers and status
+   reporting in the HTTP layer. A loopback server that disconnects
+   early must leave an existing destination unchanged.
+2. **ZIP.** Seek to the central directory, iterate entries in archive
+   order and read only the requested member. Feed stored or deflated
+   bytes through a bounded reader. Validate the full decoded length and
+   CRC before publishing WORK, even when OBS= ends the parse early.
+   Test a damaged final block after earlier records have spilled.
+3. **Excel.** Reuse the ZIP reader for individual XML parts. Keep
+   shared strings in a budgeted index that can spill. Check sheet and
+   range selection, empty rows and types against the upstream fixtures.
+4. **Encoding.** Apply byte order mark and encoding rules exactly
+   once at the raw input boundary. Test a multibyte character split
+   across transport buffers and verify LENGTH= and COLUMN= positions.
+
+## When a step can switch execution paths
+
+1. **Bind.** Read descriptors, resolve names and check expressions. DATA,
+   SUMMARY, MEANS and SQL use the same input binding for native files
+   and WORK. A reader can inspect file metadata at this stage.
+2. **Admit.** The DATA executor prepares the output columns and their
+   original names before the first SET or INPUT. A missing width, an empty output
+   schema or a guessed type that an assignment might change can decline
+   the plan here. A discard target needs no stored column widths.
+3. **Run.** After acceptance, a read, allocation or write failure ends
+   the plan. The ordinary interpreter cannot retry a consumed input or
+   repeat a PUT. An operator can still make planned passes over a
+   rewindable source, for example when grouping spills to disk.
+4. **Publish.** Finish the staged rows before replacing a WORK member.
+   An empty result still publishes its descriptor. A failed row pack
+   discards the staged replacement, including previously spilled rows.
+5. **Release.** The step releases scan buffers, queues and uncommitted
+   outputs on every exit. A published WORK file belongs to the member.
+   Each OPEN pins its member, including when TYPE= overrides the type
+   for that handle. CLOSE releases that reader's row buffers.
+
+The [scalar rules](../src/engine/expression_rules.zig) distinguish ordered
+DATA code, WHERE, RETAIN initialization, SQL rows and grouped SQL expressions.
+LAG and DIF run only in ordered DATA code. Each occurrence keeps its own
+queue and advances only if that call executes. A character SQL scalar needs
+a character first argument. SQL binds CASE and aggregate syntax separately.
+An unlisted scalar stays on the ordinary path.
+
+### Requiring the shared engine
+
+For tests or large jobs, set `OPENSAS_REQUIRE_ENGINE=1` in the CLI
+environment. While a finite MEMSIZE is active, the CLI rejects a DATA or
+PROC step that would need the ordinary dispatcher. The log names the
+reason, such as `output_schema` or `unsupported_procedure`. By default
+eligible steps stream and other steps can still run in the interpreter.
+
+```sh
+OPENSAS_REQUIRE_ENGINE=1 OPENSAS_PLAN=1 zig-out/bin/opensas example.sas
+```
+
+Create small input fixtures before setting MEMSIZE, as in the example
+below. Use `options memsize=max;` before an ordinary reporting step
+such as PRINT. The switch checks the execution route. MEMSIZE covers
+operator allocations, while the process also holds metadata, session
+state and any buffered log or listing.
 
 ## Try it
 
@@ -111,7 +227,7 @@ two totals stay in memory. East sums to 250,000 and West to 245,000.
   with a minimum of one row that must fit. A full buffer stays in memory.
   Only the next observation starts the file. Further writes reuse the
   buffer. The descriptor, including names, lengths and formats, stays in RAM.
-- Supported producers include a single plain SET, eligible SORT, and the
+- Supported producers include a single plain SET, external INPUT, eligible SORT and the
   grouped plans below. A single simple WORK output generated by DO loops
   or input cards can also use the same storage when the schema has fixed
   widths. That interpreter path budgets the output buffer only. Multiple
@@ -356,10 +472,13 @@ quit;
 - A simple correlation such as `b.region=a.region` becomes an indexed
   lookup. A correlated scalar summary can group the inner input by the
   lookup keys once. A missing lookup returns zero for COUNT, N and NMISS.
-- COUNT, SUM and AVG with DISTINCT share a sort for the same column.
-  Sorting by group and argument eliminates duplicate pairs without an
-  unbounded set. Missing numbers and blank strings do not count. Mixed
-  summaries also run the regular reducer. A global aggregate on empty
+- COUNT, N, FREQ, SUM, AVG, STD, VAR, STDERR, CSS, CV and T with
+  DISTINCT or UNIQUE share a sort for the same column. Sorting by group
+  and argument eliminates duplicate pairs without an unbounded set.
+  Missing numbers and blank strings do not count. Numeric dispersion
+  uses the same centered moments as CLASS. A mixed summary stores only
+  the required count, sum and corrected sum of squares (8, 16 or 24
+  bytes per group and distinct argument). A global aggregate on empty
   input yields one row with zero counts and missing measures.
 - When SELECT or HAVING needs detail values, the engine saves one summary
   record per group and replays the filtered rows. A stable grouping sort
@@ -408,6 +527,11 @@ inner input for every outer row.
 Simple and searched CASE expressions support numeric and character
 results of known type, including conditional aggregates. CALCULATED
 can reference earlier projected expressions and filter detail rows.
+A forward reference raises an error. Detail HAVING evaluates after WHERE
+using the projected aliases. A compound GROUP BY expression expands
+each input alias in parentheses before the scan. Grouping by a function
+of a value can combine different values, so projecting that value can
+require remerging the counts with the original rows.
 `src/sql_set.zig` aligns compatible columns by position or name (CORR).
 UNION ALL and OUTER UNION can concatenate directly. UNION, INTERSECT and
 EXCEPT use a stable sort and two counts per equal row to implement
@@ -449,8 +573,8 @@ engine prepares the readers once and reuses fixed results. A correlated
 arm with a large result can still spill on each invocation.
 
 Each query in a simple chain finishes before the next one binds its
-inputs. A fallback only re-executes the current statement through the
-ordinary interpreter. A standalone SELECT uses a private WORK buffer.
+inputs. If binding declines, the ordinary interpreter runs only that
+statement. Earlier statements are never replayed. A standalone SELECT uses a private WORK buffer.
 The first pass measures column widths and the second formats rows.
 The CLI still buffers the final listing text, so use CREATE TABLE or
 NOPRINT for large results. The trace uses `sink=listing`.

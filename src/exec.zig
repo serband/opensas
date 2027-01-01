@@ -32,6 +32,7 @@ const missingOf = pdv_mod.missingOf;
 const Dataset = @import("dataset.zig").Dataset;
 const eval = @import("eval.zig");
 const io = @import("io.zig");
+const text_input = @import("engine/text_input.zig");
 const format = @import("format.zig");
 const lex = @import("lexer.zig");
 const dsfns = @import("dsfns.zig"); // SCL dataset access, for CALL LABEL
@@ -1039,22 +1040,29 @@ const LineSource = struct {
     trunc_next: bool = false,
 };
 
-/// A validated single SET can borrow one row until the next read. The
-/// output callback consumes the PDV synchronously, before scratch resets.
+/// Admission sees the compiled descriptor exactly once, before the first
+/// SET or row effect. Only a refusal here permits ordinary execution.
+/// After acceptance, input rows are borrowed until the next read and
+/// append consumes the PDV synchronously, before scratch resets.
 pub const RowStream = struct {
+    records_read: usize = 0,
+    inputs: usize = 0,
     following: ?[]const Value = null,
     primed: bool = false,
     first_level: usize = 0,
     unsorted: bool = false,
     scratch: std.mem.Allocator,
     context: *anyopaque,
+    admit: *const fn (*anyopaque, *const Dataset, *const Pdv) Error!bool,
+    declined: bool = false,
     next: *const fn (*anyopaque, ?*const ast.Expr) Error!?[]const Value,
     append: *const fn (*anyopaque, *const Dataset, *const Pdv, []const []const u8) Error!void,
-    names: ?[]const []const u8 = null,
+    names: []const []const u8 = &.{},
 };
 
 pub const Executor = struct {
     stream: ?RowStream = null,
+    text_cursor: ?*text_input.Cursor = null,
     /// Capture a generated, single WORK output without changing how the
     /// interpreter evaluates loops, input cards or individual statements.
     work_output: ?*@import("engine/work.zig").Capture = null,
@@ -1624,7 +1632,12 @@ pub const Executor = struct {
             var dl_dev: ?usize = null; // sources index of the shared datalines device
             for (self.infile_specs.items, 0..) |*sp, i| {
                 if (sp.stmt) |st| try self.src_of_stmt.put(self.arena, st, i);
-                if (sp.spec.inline_data and dl_dev != null) {
+                if (self.stream != null) {
+                    // Register the source for compilation. A one-shot reader
+                    // must wait until the schema and writer have been admitted.
+                    std.debug.assert(self.infile_specs.items.len == 1 and !sp.spec.inline_data);
+                    try self.sources.append(self.arena, .{ .spec = sp.spec });
+                } else if (sp.spec.inline_data and dl_dev != null) {
                     sp.src = dl_dev.?;
                 } else {
                     const lines = try self.readInfileLines(sp.spec);
@@ -1717,6 +1730,35 @@ pub const Executor = struct {
             }
             try self.pdv.set(nv, .{ .num = @floatFromInt(n) });
         }
+
+        if (self.stream) |*stream| {
+            // The output names can change, but pack must read the original
+            // PDV slots. Freeze both before a one-shot source can advance.
+            try self.seedSchema(out);
+            const names = try self.arena.alloc([]const u8, out.columns.items.len);
+            for (out.columns.items, names) |c, *name| name.* = c.name;
+            stream.names = names;
+            try self.renameOutputs(out);
+            if (self.diags.hasStepErrors()) return;
+            if (!try stream.admit(stream.context, out, self.pdv)) {
+                stream.declined = true;
+                return;
+            }
+        }
+
+        var text: text_input.File = undefined;
+        if (self.stream) |stream| if (self.infile) |inf| {
+            const width = try self.externalWidth(inf);
+            const window = recordWindow(inf);
+            try text.open(self.io.?, stream.scratch, self.diags, inf.path, @min(width, inf.linesize orelse width), window.skip, window.take, inf.overflow == .flowover);
+            self.text_cursor = &text.cursor;
+        };
+        defer if (self.text_cursor) |c| {
+            self.stream.?.records_read = c.rows;
+            self.text_cursor = null;
+            self.li = .{};
+            text.close();
+        };
 
         // Per-iteration scratch (BUG-datastepoom): eval temporaries (every
         // upcase/strip/put/… result) went into the run arena and were never
@@ -1903,9 +1945,8 @@ pub const Executor = struct {
         if (out.columns.items.len == 0) try self.seedSchema(out);
         for (self.extra_outs) |x| if (x.columns.items.len == 0) try self.seedSchema(x);
 
-        // A streaming writer needs the final descriptor before its first
-        // row. Empty steps still take the ordinary finalization path.
-        if (self.stream == null or self.stream.?.names == null) try self.renameOutputs(out);
+        // Streams already bound the renamed descriptor, including empty steps.
+        if (self.stream == null) try self.renameOutputs(out);
 
         self.noteTruncated();
         try self.releasePutHold(); // GAP-puttrailingat: the step ends a held line
@@ -2997,7 +3038,9 @@ pub const Executor = struct {
         for (self.in_items orelse return null) |it| {
             if (it.name.len == 0 or !eqi(it.name, name)) continue;
             if (it.type != .char) return null;
-            const inf = it.informat orelse return null; // the first INPUT reference decides
+            // Stream admission precedes the first read. A bare list $
+            // will receive this width in io.listCharValue on the first row.
+            const inf = it.informat orelse return if (self.stream != null) io.default_list_width else null;
             if (inf.len > 1 and inf[0] == '@') {
                 const dash = std.mem.indexOfScalar(u8, inf, '-') orelse return null;
                 const st = std.fmt.parseInt(usize, inf[1..dash], 10) catch return null;
@@ -3658,7 +3701,7 @@ pub const Executor = struct {
             if (it.informat != null or it.name.len == 0) continue;
             for (self.attrs.items) |a| {
                 if (a.fmt.len > 1 and a.fmt[0] == 1 and eqi(a.name, it.name)) {
-                    if (patched == null) patched = try self.arena.dupe(ast.InputItem, items);
+                    if (patched == null) patched = try (self.pdv.value_arena orelse self.arena).dupe(ast.InputItem, items);
                     patched.?[idx].informat = a.fmt[1..];
                     // BUG-informatlistinput: SAS's INFORMAT-statement spec behaves
                     // like the `:` modifier (modified LIST input — a whitespace
@@ -3724,6 +3767,13 @@ pub const Executor = struct {
     /// across statements can misalign — list/formatted input composes cleanly.
     fn execInput(self: *Executor, items: []const ast.InputItem) Error!Flow {
         self.read_ran = true;
+        if (self.text_cursor) |c| {
+            if (!try c.next()) {
+                self.li.eof = true;
+                return .stop;
+            }
+            self.li = .{ .lines = &c.lines };
+        }
         const full = self.li.lines;
         if (full.len == 0) {
             // BUG-inputnosourcefabricates: NO INFILE and NO DATALINES at all —
@@ -3802,7 +3852,7 @@ pub const Executor = struct {
                 self.diags.report(.err, 0, "INPUT statement reached past the end of a record (STOPOVER)", .{}) catch {};
                 return error.ExecError;
             }
-            const r = try io.readList(self.pdv, patched, lines, self.li.cur, dlm, dsd, mode == .missover, &pos);
+            const r = try io.readWindow(self.pdv, patched, lines, self.li.cur, dlm, dsd, mode == .missover, &pos, self.text_cursor);
             // GAP-inputeofdegrade: the read wanted a record past the end. Under
             // FLOWOVER — which was handed the WHOLE file, so "no next record"
             // really is end-of-file — SAS ends the step here. Statements ref
@@ -3913,6 +3963,10 @@ pub const Executor = struct {
         // value) — not the iteration-top guess, which went stale the moment
         // this INPUT consumed more than one record (BUG-infileendmultirec).
         try self.setInfileEnd(last);
+        if (self.text_cursor) |c| {
+            c.consumed();
+            self.stream.?.inputs += 1;
+        }
         if (hold.single or hold.across) {
             self.li.cur = last; // keep the record for the next INPUT
             self.li.pos = pos;
@@ -4432,6 +4486,19 @@ pub const Executor = struct {
         return null;
     }
 
+    fn externalWidth(self: *Executor, inf: ast.Infile) Error!usize {
+        const lrecl = inf.lrecl orelse io.global_lrecl;
+        if (self.refs_infile and lrecl > io.default_lrecl)
+            return self.diags.fail(error.ExecError, 0, "The LRECL / LINESIZE for infile \"{s}\" exceeds the maximum allowable length for an _INFILE_ or _INFILE_= variable (32,767). The DATA STEP will not be executed.", .{inf.path});
+        return lrecl;
+    }
+
+    fn recordWindow(inf: ast.Infile) struct { skip: usize, take: usize } {
+        const first = if (inf.firstobs > 1) inf.firstobs else io.global_firstobs;
+        const skip = first -| 1;
+        return .{ .skip = skip, .take = (inf.obs orelse io.global_obs) -| skip };
+    }
+
     /// Read one INFILE source's records (BUG-multiinfilelastwins — factored
     /// out of run()'s single-file reader, which wrote the one shared dl_lines).
     /// INFILE DATALINES/CARDS reads the embedded block; an external path
@@ -4459,9 +4526,7 @@ pub const Executor = struct {
             // or more lines were truncated." The `_INFILE_` buffer holds at
             // most 32767 bytes, so a larger LRECL is an error when the step
             // uses it (SAS does not run the step).
-            const lrecl = inf.lrecl orelse io.global_lrecl;
-            if (self.refs_infile and lrecl > io.default_lrecl)
-                return self.diags.fail(error.ExecError, 0, "The LRECL / LINESIZE for infile \"{s}\" exceeds the maximum allowable length for an _INFILE_ or _INFILE_= variable (32,767). The DATA STEP will not be executed.", .{inf.path});
+            const lrecl = try self.externalWidth(inf);
             const opened: ?Io.File = Io.Dir.cwd().openFile(io_, inf.path, .{}) catch null;
             if (opened) |file| {
                 defer file.close(io_);
@@ -4579,26 +4644,22 @@ pub const Executor = struct {
         // rare shape (`options firstobs=5; infile f firstobs=1;`) and it is
         // strictly less wrong than ignoring the option outright, which is what
         // happens today. `obs` is already optional and has no such gap.
-        const eff_firstobs = if (inf.firstobs > 1) inf.firstobs else io.global_firstobs;
-        const eff_obs: ?usize = inf.obs orelse
-            (if (io.global_obs != std.math.maxInt(usize)) io.global_obs else null);
-        const skip = if (eff_firstobs > 0) eff_firstobs - 1 else 0;
+        const window = recordWindow(inf);
+        const skip = window.skip;
         if (trunc.len != lines.len) { // instream data: no LRECL cut
             trunc = try self.arena.alloc(bool, lines.len);
             @memset(trunc, false);
         }
         lines = if (skip < lines.len) lines[skip..] else &.{};
         trunc = if (skip < trunc.len) trunc[skip..] else &.{};
-        if (eff_obs) |ob| {
-            const take = if (ob > skip) ob - skip else 0;
-            if (take < lines.len) {
-                // Hitting the OBS= limit still fetches the next record, so its
-                // truncation counts once the step reads to the end (SAS 9.4).
-                self.read_trunc_next = trunc[take] or
-                    (if (inf.linesize) |ls| !inf.inline_data and lines[take].len > ls else false);
-                lines = lines[0..take];
-                trunc = trunc[0..take];
-            }
+        const take = window.take;
+        if (take < lines.len) {
+            // Hitting the OBS= limit still fetches the next record, so its
+            // truncation counts once the step reads to the end (SAS 9.4).
+            self.read_trunc_next = trunc[take] or
+                (if (inf.linesize) |ls| !inf.inline_data and lines[take].len > ls else false);
+            lines = lines[0..take];
+            trunc = trunc[0..take];
         }
         if (inf.linesize) |ls| if (!inf.inline_data) {
             // LINESIZE= cuts an external record like LRECL= does — same NOTE.
@@ -4625,6 +4686,10 @@ pub const Executor = struct {
     /// so a STOP placed before the INPUT of the iteration that would hit the
     /// OBS= end still counts the record past the window.
     fn noteTruncated(self: *Executor) void {
+        if (self.text_cursor) |c| {
+            if (c.truncated) self.diags.report(.note, 0, "One or more lines were truncated.", .{}) catch {};
+            return;
+        }
         for (self.sources.items, 0..) |src, i| {
             const li = if (self.cur_src != null and self.cur_src.? == i) self.li else src.li;
             const held = li.hold_iter or li.hold_across;
@@ -4966,7 +5031,7 @@ pub const Executor = struct {
     /// entirely, in which case it stays 0 forever (infileEndRestricted).
     fn setInfileEnd(self: *Executor, last_rec: usize) Error!void {
         const ev = self.infile_end_var orelse return;
-        const is_last = last_rec + 1 >= self.li.lines.len and !self.infileEndRestricted();
+        const is_last = if (self.text_cursor) |c| try c.last() else last_rec + 1 >= self.li.lines.len and !self.infileEndRestricted();
         try self.pdv.set(ev, .{ .num = if (is_last) 1 else 0 });
     }
 
@@ -9790,16 +9855,9 @@ pub const Executor = struct {
     }
 
     fn output(self: *Executor, out: *Dataset) Error!void {
+        if (self.stream) |*stream|
+            return stream.append(stream.context, out, self.pdv, stream.names);
         if (out.columns.items.len == 0) try self.seedSchema(out);
-        if (self.stream) |*stream| {
-            if (stream.names == null) {
-                const names = try self.arena.alloc([]const u8, out.columns.items.len);
-                for (out.columns.items, names) |c, *name| name.* = c.name;
-                stream.names = names;
-                try self.renameOutputs(out);
-            }
-            return stream.append(stream.context, out, self.pdv, stream.names.?);
-        }
         if (self.work_output) |capture| {
             if (capture.append(out, self.pdv) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -11742,6 +11800,53 @@ const Fixture = struct {
 
 fn fixture() Fixture {
     return .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+}
+
+test "a declined stream cannot consume its one-shot input or overwrite a member" {
+    const OneShot = struct {
+        offered: usize = 0,
+        reads: usize = 0,
+        writes: usize = 0,
+
+        fn admit(ctx: *anyopaque, ds: *const Dataset, _: *const Pdv) Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.offered += 1;
+            if (ds.indexOf("x") == null) return error.ExecError;
+            return false;
+        }
+
+        fn next(ctx: *anyopaque, _: ?*const ast.Expr) Error!?[]const Value {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.reads += 1;
+            if (self.reads > 1) return error.ExecError;
+            return &.{.{ .num = 42 }};
+        }
+
+        fn append(ctx: *anyopaque, _: *const Dataset, _: *const Pdv, _: []const []const u8) Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.writes += 1;
+        }
+    };
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    const input = f.newDs("src");
+    _ = try input.addColumn("x", .num);
+    try f.lib.putInput("src", input);
+    const old = f.newDs("dest");
+    _ = try old.addColumn("x", .num);
+    try old.appendRow(&.{.{ .num = 17 }});
+    try f.lib.putInput("dest", old);
+    var pipe = OneShot{};
+    var x = f.exec();
+    x.stream = .{ .scratch = t.allocator, .context = &pipe, .admit = OneShot.admit, .next = OneShot.next, .append = OneShot.append };
+    const names = [_][]const u8{"src"};
+    try x.run(&.{.{ .set = &names }}, f.newDs("dest"));
+    try t.expect(x.stream.?.declined);
+    try t.expectEqual(1, pipe.offered);
+    try t.expectEqual(0, pipe.reads);
+    try t.expectEqual(0, pipe.writes);
+    try t.expectEqual(17, f.lib.find("dest").?.row(0)[0].num);
 }
 
 test "Library index: find/replace O(1), stays correct across proc-style rename + delete (PERF-libscan)" {

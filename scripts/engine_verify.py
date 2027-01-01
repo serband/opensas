@@ -157,11 +157,12 @@ def check_plan(log, sql, kib, count):
         scans = ("set",)
         # All WHERE, GROUP BY and JOIN clauses belong to the arms.
         sql = "order by " if "order by " in sql else ""
-    grouped = "group by" in sql or bool(re.search(r"\b(count|sum|min|max|avg)\(", sql))
+    aggregates = r"\b(?:count|sum|min|max|avg|n|freq|std|var|stderr|css|cv|t)\("
+    grouped = "group by" in sql or bool(re.search(aggregates, sql))
     if (plan["scan"] not in scans or plan["sink"] != "native"
             or int(plan.get("subqueries", 0)) != blocks
             or int(plan.get("sets", 0)) != sets
-            or (int(plan.get("count_distinct", 0)) > 0) != bool(re.search(r"\b(count|sum|avg)\(distinct ", sql))
+            or (int(plan.get("count_distinct", 0)) > 0) != bool(re.search(aggregates + r"(?:distinct|unique) ", sql))
             or int(plan["output"]) != count or int(plan["limit"]) != kib * 1024
             or not 0 < int(plan["peak"]) <= kib * 1024
             or int(plan.get("joins", 0)) != sql.count(" join ")
@@ -174,7 +175,7 @@ def check_plan(log, sql, kib, count):
     return plan
 
 
-def verify(folder, exe, case, kib, answer):
+def verify(folder, exe, case, kib, answer, *, tolerance=0):
     fields, expected = answer
     options = f"options memsize={kib}k;" if kib else ""
     program = f"""libname o '..'; libname dest '.'; {options}
@@ -193,6 +194,10 @@ proc sql; create table dest.result as {case.sql}; quit;
             data = native_rows(Path(tmp) / "result.sas7bdat", fields, case.strings, len(expected))
             for pos, (got, want) in enumerate(zip(data, expected, strict=True), 1):
                 if got != want:
+                    if tolerance and all(a == b or (a is not None and b is not None and
+                            math.isclose(a, b, rel_tol=tolerance, abs_tol=tolerance))
+                            for a, b in zip(got, want, strict=True)):
+                        continue
                     raise ValueError(f"row {pos} expected {want}, got {got}")
     except Exception as exc:
         raise RuntimeError(f"{case.name} at {kib or 'ordinary'}\n{program}{exc}") from exc

@@ -1,5 +1,5 @@
 //! The SCL dataset-access engine — the OPEN/FETCH/GETVAR family of functions that
-//! read an in-memory Dataset through an integer data-set id (`dsid`).
+//! read a memory or disk-backed WORK dataset through an integer data-set id (`dsid`).
 //!
 //! OPEN(member) looks the table up in the bound Library and returns a dsid into a
 //! module-global table of open datasets; each open dataset carries a 1-based
@@ -7,7 +7,7 @@
 //!
 //! The executor binds the live Library once via `bind()`; until then OPEN/EXIST
 //! find nothing (they return 0). ponytail: no update/where/by clauses, no engine
-//! options — read-only sequential/positional access over the in-memory tables.
+//! options — read-only sequential/positional access.
 
 const std = @import("std");
 const exec = @import("exec.zig");
@@ -17,26 +17,33 @@ const Value = @import("value.zig").Value;
 const sio = @import("io.zig");
 
 const OpenDs = struct {
-    ds: *Dataset,
-    /// When `ds` is a shallow wrapper (e.g. `OPEN('m(TYPE=...)')`), points to
-    /// the backing library dataset whose arena owns its rows and column slices.
-    origin: ?*const Dataset = null,
+    // The library pins this exact member until its last cursor closes.
+    // TYPE= belongs to the cursor and never duplicates file ownership.
+    ds: *const Dataset,
+    type_override: ?[]const u8 = null,
     open: bool = true,
     cur: usize = 0, // 1-based current observation; 0 = none fetched yet
     row: ?[]const Value = null,
     raw: []u8 = &.{},
     cells: []Value = &.{},
 
-    fn dataset(self: *const OpenDs) *const Dataset {
-        return self.origin orelse self.ds;
+    const bufferAllocator = @import("engine/dataset_sort.zig").engineAllocator;
+
+    fn release(self: *OpenDs) void {
+        self.open = false;
+        self.row = null;
+        bufferAllocator().free(self.raw);
+        bufferAllocator().free(self.cells);
+        self.raw = &.{};
+        self.cells = &.{};
     }
 
     fn position(self: *OpenDs, i: usize) f64 {
-        const source = self.dataset();
+        const source = self.ds;
         self.row = null;
         if (source.work_file) |file| {
-            if (self.raw.len == 0) self.raw = arena().alloc(u8, file.width) catch return -1;
-            if (self.cells.len == 0) self.cells = arena().alloc(Value, source.columns.items.len) catch return -1;
+            if (self.raw.len == 0) self.raw = bufferAllocator().alloc(u8, file.width) catch return -1;
+            if (self.cells.len == 0) self.cells = bufferAllocator().alloc(Value, source.columns.items.len) catch return -1;
             file.read(i, self.raw) catch |err| {
                 if (bound) |lib| if (lib.diags) |d| d.report(.err, 0, "Cannot fetch WORK observation ({t})", .{err}) catch {};
                 return -1;
@@ -56,6 +63,7 @@ var bound: ?*Library = null;
 /// Drop all handles from a prior run (taste #12) — open dsids point at that
 /// run's (now-freed) Library, the disk-load cache at this module's arena.
 pub fn resetPerRun() void {
+    for (opens.items) |*o| if (o.open) o.release();
     if (g_arena) |*ar| ar.deinit();
     g_arena = null;
     opens = .empty;
@@ -78,7 +86,7 @@ pub fn bind(lib: *Library) void {
 /// True if any open SCL cursor (`OPEN(...)`) currently references `ds`.
 /// Used by `Library.releaseDataset` to defer freeing until session end.
 pub fn isOpen(ds: *const Dataset) bool {
-    for (opens.items) |o| if (o.open and (o.ds == ds or o.origin == ds)) return true;
+    for (opens.items) |o| if (o.open and o.ds == ds) return true;
     return false;
 }
 
@@ -266,22 +274,15 @@ pub fn encryptedOnDisk(name: []const u8) bool {
 /// a within-run DELETE then re-OPEN of the same disk member serves the cached
 /// rows — evict on delete if a real program ever does that.
 pub fn open(name: []const u8) f64 {
-    // STAT-DATASET-001: OPEN('member(TYPE=name)') — the TYPE= override is the
-    // only data set option honoured here (SAS 9.4 run: ATTRC TYPE then reads
-    // COV); the dsid sees a shallow copy whose type is the override.
-    if (typeOverride(name)) |ov| {
-        if (bound) |lib| if (lib.encryptedMember(ov.member) != null) return 0;
-        const src = find(ov.member) orelse loadFromDisk(ov.member) orelse return 0;
-        const copy = arena().create(Dataset) catch return 0;
-        copy.* = src.*;
-        copy.ds_type = std.ascii.allocUpperString(arena(), ov.type_name) catch return 0;
-        opens.append(arena(), .{ .ds = copy, .origin = src }) catch return 0;
-        return @floatFromInt(opens.items.len);
-    }
+    // STAT-DATASET-001: OPEN('member(TYPE=name)') changes ATTRC TYPE
+    // only for this cursor. Both forms pin the original dataset.
+    const override = typeOverride(name);
+    const member = if (override) |ov| ov.member else name;
     // OPEN has no authenticated credential here, even after a keyed SET.
-    if (bound) |lib| if (lib.encryptedMember(name) != null) return 0;
-    const ds = find(name) orelse loadFromDisk(name) orelse return 0;
-    opens.append(arena(), .{ .ds = ds }) catch return 0;
+    if (bound) |lib| if (lib.encryptedMember(member) != null) return 0;
+    const ds = find(member) orelse loadFromDisk(member) orelse return 0;
+    const kind = if (override) |ov| std.ascii.allocUpperString(arena(), ov.type_name) catch return 0 else null;
+    opens.append(arena(), .{ .ds = ds, .type_override = kind }) catch return 0;
     return @floatFromInt(opens.items.len);
 }
 
@@ -324,8 +325,7 @@ fn typeOverride(name: []const u8) ?TypeOverride {
 /// CLOSE(dsid): 0 on success (the id is retired), a non-zero SAS-ish error else.
 pub fn close(dsid: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    o.open = false;
-    o.row = null;
+    o.release();
     return 0;
 }
 
@@ -333,9 +333,9 @@ pub fn close(dsid: f64) f64 {
 /// (variables), ANY (1 when the set has rows/vars). Missing for the unknown.
 pub fn attrn(dsid: f64, attr: []const u8) f64 {
     const o = entry(dsid) orelse return miss;
-    if (eqi(attr, "NOBS") or eqi(attr, "NLOBS")) return @floatFromInt(o.dataset().rowCount());
+    if (eqi(attr, "NOBS") or eqi(attr, "NLOBS")) return @floatFromInt(o.ds.rowCount());
     if (eqi(attr, "NVARS")) return @floatFromInt(o.ds.columns.items.len);
-    if (eqi(attr, "ANY")) return if (o.dataset().rowCount() > 0 and o.ds.columns.items.len > 0) 1 else 0;
+    if (eqi(attr, "ANY")) return if (o.ds.rowCount() > 0 and o.ds.columns.items.len > 0) 1 else 0;
     return miss;
 }
 
@@ -344,7 +344,7 @@ pub fn attrc(dsid: f64, attr: []const u8) []const u8 {
     const o = entry(dsid) orelse return "";
     if (eqi(attr, "MEMNAME")) return o.ds.name;
     // STAT-DATASET-001: the data set TYPE= attribute, blank for an ordinary set (SAS).
-    if (eqi(attr, "TYPE")) return o.ds.ds_type orelse "";
+    if (eqi(attr, "TYPE")) return o.type_override orelse o.ds.ds_type orelse "";
     // STAT-DATASET-003: the data set label (S154 Figure A.2), blank when unset.
     if (eqi(attr, "LABEL")) return o.ds.label orelse "";
     return "";
@@ -399,7 +399,7 @@ pub fn copyLinked(dsid: f64, pdv: *Pdv, links: []const SetLink) !void {
 /// -1 at end of file.
 pub fn fetch(dsid: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    if (o.cur >= o.dataset().rowCount()) {
+    if (o.cur >= o.ds.rowCount()) {
         o.row = null;
         return -1;
     }
@@ -410,7 +410,7 @@ pub fn fetch(dsid: f64) f64 {
 /// the observation number is out of range.
 pub fn fetchobs(dsid: f64, n: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    const i = idx(n, o.dataset().rowCount()) orelse return -1;
+    const i = idx(n, o.ds.rowCount()) orelse return -1;
     return o.position(i);
 }
 
@@ -524,7 +524,7 @@ pub fn note(dsid: f64) f64 {
 /// 0 on success, -1 if the marker is out of range.
 pub fn point(dsid: f64, marker: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    const i = idx(marker, o.dataset().rowCount()) orelse return -1;
+    const i = idx(marker, o.ds.rowCount()) orelse return -1;
     o.cur = i; // = n-1; next fetch increments back to n
     o.row = null;
     return 0;

@@ -251,6 +251,7 @@ const Query = struct {
     joins: []const JoinStep = &.{}, // subsequent tables (inner/left/cross)
     where: ?[]const Token = null,
     group_exprs: []const []const Token = &.{}, // GROUP BY terms (a column or an expression)
+    bound_groups: ?[]const []const Token = null,
     having: ?[]const Token = null, // HAVING <cond> — filter groups after aggregation
     order: []const Order = &.{},
     order_agg: ?Token = null, // first token of a summary call inside ORDER BY — SAS rejects it (BUG-orderbyagg)
@@ -2675,6 +2676,7 @@ pub const StreamSelect = struct {
     pub const quantified = quantPattern;
     pub const Compound = struct { arms: [2]*StreamSelect, op: SetOp };
     compound: ?Compound = null,
+    row_having: ?[]const Token = null,
     output: []const u8,
     q: Query,
 
@@ -2754,6 +2756,17 @@ pub const StreamSelect = struct {
     /// slots. Only summaries in this scope affect the grouping decision.
     pub fn normalize(self: *StreamSelect, a: std.mem.Allocator) !void {
         const q = &self.q;
+        // Detail HAVING needs the projected values, even without a reducer.
+        if (q.having) |h| {
+            if (hasCalc(h) and !exprHasAgg(h)) {
+                for (q.items) |it| {
+                    if (it.agg != null or (it.expr_toks != null and exprHasAgg(it.expr_toks.?))) break;
+                } else {
+                    self.row_having = h;
+                    q.having = null;
+                }
+            }
+        }
         if (q.having == null and q.group_exprs.len != 0 and !q.distinct) {
             for (q.items) |it| {
                 if (it.agg != null or (it.expr_toks != null and exprHasAgg(it.expr_toks.?))) break;
@@ -2771,31 +2784,7 @@ pub const StreamSelect = struct {
         }
         const where = q.where orelse return;
         if (!self.grouped() or !hasCalc(where)) return;
-        // WHERE precedes grouping. Only aliases computed from the
-        // current input can be substituted here, never summaries.
-        var result: std.ArrayList(Token) = .empty;
-        var i: usize = 0;
-        while (i < where.len) : (i += 1) {
-            if (!tkKw(where[i], "calculated")) {
-                try result.append(a, where[i]);
-                continue;
-            }
-            i += 1;
-            if (!atTag(where, i, .name)) return error.Ineligible;
-            for (q.items) |it| {
-                const alias = it.alias orelse continue;
-                if (!tkKw(where[i], alias)) continue;
-                if (it.agg != null) return error.Ineligible;
-                const expr = groupItemToks(a, it) orelse return error.Ineligible;
-                if (hasCalc(expr) or exprHasAgg(expr)) return error.Ineligible;
-                for (expr) |tk| if (std.mem.startsWith(u8, tk.text, "\x01sub")) return error.Ineligible;
-                try result.append(a, synTok(.lparen, "("));
-                try result.appendSlice(a, expr);
-                try result.append(a, synTok(.rparen, ")"));
-                break;
-            } else return error.Ineligible;
-        }
-        q.where = result.items;
+        q.where = try expandInputAliases(a, q.items, where) orelse return error.Ineligible;
     }
 
     pub fn grouped(self: StreamSelect) bool {
@@ -2868,7 +2857,10 @@ pub const StreamSelect = struct {
                 if (item.agg != null and tkKw(part[0], alias)) return error.Ineligible;
             };
         }
-        return resolveGroupAliases(a, self.q);
+        return resolveGroupAliases(a, self.q) catch |err| switch (err) {
+            error.ParseError => error.Ineligible,
+            else => err,
+        };
     }
 
     /// Reuse SELECT's aggregate classification for HAVING, including the
@@ -3495,6 +3487,18 @@ fn hasDetailCol(arena: std.mem.Allocator, q: Query, ds: *Dataset) !bool {
     const gexprs = try resolveGroupAliases(arena, q);
     for (q.items) |it| {
         if (it.agg != null) continue; // a pure aggregate item is summarized
+        // Grouping by a function of an alias (e.g. mod(calculated f,2))
+        // does not make f constant. Preserve detail unless f is itself a key.
+        if (it.alias) |alias| {
+            var compound = false;
+            for (q.group_exprs) |term| {
+                if ((term.len == 1 and tkKw(term[0], alias)) or
+                    (term.len == 2 and tkKw(term[0], "calculated") and tkKw(term[1], alias))) break;
+                for (term, 0..) |tk, i| {
+                    if (tkKw(tk, "calculated") and atKw(term, i + 1, alias)) compound = true;
+                }
+            } else if (compound) return true;
+        }
         if (it.expr_toks) |et| {
             if (exprHasDetailCol(et, gexprs, ds)) return true;
         } else if (it.case_toks) |ct| {
@@ -4457,11 +4461,19 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
     if (q.where) |wtoks| if (exprHasAgg(wtoks))
         return diags.fail(error.ParseError, if (wtoks.len > 0) wtoks[0].line else 0, "PROC SQL: Summary functions are not allowed in the WHERE clause.", .{});
 
+    // Group keys need the original expressions, before SELECT references
+    // become PDV slots. Preserve the original terms for remerge decisions.
+    if (q.group_exprs.len != 0) {
+        q.bound_groups = resolveGroupAliases(arena, q) catch |err| switch (err) {
+            error.ParseError => return diags.fail(error.ParseError, 0, "PROC SQL: Cannot resolve CALCULATED column in GROUP BY to an input expression.", .{}),
+            else => return err,
+        };
+    }
     // Resolve CALCULATED once, while the input descriptor is available.
     // An output alias can have exactly the same spelling as an input.
-    for (q.items) |*it| {
-        if (it.expr_toks) |span| it.expr_toks = try selectTokens(arena, ds, span);
-        if (it.case_toks) |span| it.case_toks = try selectTokens(arena, ds, span);
+    for (q.items, 0..) |*it, pos| {
+        if (it.expr_toks) |span| it.expr_toks = try selectTokens(arena, diags, ds, q.items[0..pos], span);
+        if (it.case_toks) |span| it.case_toks = try selectTokens(arena, diags, ds, q.items[0..pos], span);
     }
 
     // WHERE filter → the surviving row indices
@@ -4480,9 +4492,12 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
             // evaluate (BUG-sqlexists, BUG-sqlcorrscalar).
             var pdv = Pdv.init(arena);
             var ev: eval.Evaluator = .{ .arena = arena, .pdv = &pdv, .diags = diags, .call_fn = &sqlDispatch };
+            const predicate = try selectTokens(arena, diags, ds, q.items, q.where.?);
+            const names = if (hasCalc(q.where.?)) try itemNames(arena, q) else &.{};
             for (ds.rows.items, 0..) |_, ri| {
                 try loadForEvalAlias(&pdv, ds, ds.row(ri), q.alias);
-                const e = try substituteExists(arena, lib, diags, q.where.?, ds, ri, q.table, q.alias);
+                if (names.len != 0) try bindComputed(arena, lib, diags, &ev, q, names, .{ .ds = ds, .ri = ri, .table = q.table, .alias = q.alias });
+                const e = try substituteExists(arena, lib, diags, predicate, ds, ri, q.table, q.alias);
                 const s0 = try desugarPredicates(arena, diags, try substituteSubqueries(arena, lib, diags, e, .{ .ds = ds, .ri = ri, .table = q.table, .alias = q.alias }));
                 const s = try substituteCase(arena, diags, &ev, s0);
                 const cond = (try parseWholeSpan(arena, diags, s, "WHERE")) orelse return null;
@@ -4496,7 +4511,7 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
         // a CALCULATED reference names a computed SELECT column; strip the keyword and
         // bind those columns into the PDV per row before evaluating (BUG-calcwhere).
         const uses_calc = hasCalc(subst0);
-        const subst = try selectTokens(arena, ds, subst0);
+        const subst = try selectTokens(arena, diags, ds, q.items, subst0);
         const names = if (uses_calc) try itemNames(arena, q) else &.{};
         var pdv = Pdv.init(arena);
         var ev: eval.Evaluator = .{ .arena = arena, .pdv = &pdv, .diags = diags, .call_fn = &sqlDispatch };
@@ -6470,11 +6485,18 @@ fn execRowWise(arena: std.mem.Allocator, lib: *Library, ds: *Dataset, diags: *di
     // ponytail: fresh PDV per row inside evalHaving — same cost class as the
     // star+having path; hoist only if a big-table no-agg HAVING profiles hot.
     var kept = kept_in;
+    var projected_having: ?[]const Token = null;
+    var filtered: std.ArrayList(usize) = .empty;
     if (q.having) |htoks| {
-        var f: std.ArrayList(usize) = .empty;
-        for (kept_in) |ri|
-            if (try evalHaving(arena, lib, diags, ds, htoks, kept_in, ri, &.{}, &.{})) try f.append(arena, ri);
-        kept = f.items;
+        if (hasCalc(htoks)) {
+            const resolved = try selectTokens(arena, diags, ds, q.items, htoks);
+            projected_having = try havingPrepare(arena, lib, diags, ds, resolved, kept_in);
+        } else {
+            var f: std.ArrayList(usize) = .empty;
+            for (kept_in) |ri|
+                if (try evalHaving(arena, lib, diags, ds, htoks, kept_in, ri, &.{}, &.{})) try f.append(arena, ri);
+            kept = f.items;
+        }
     }
     var cols: std.ArrayList(OutCol) = .empty;
     if (q.star) {
@@ -6569,8 +6591,15 @@ fn execRowWise(arena: std.mem.Allocator, lib: *Library, ds: *Dataset, diags: *di
             // under the SAME width its output column will carry (BUG-sqlcolwidthloss)
             try bindSelected(&pdv, ds, names[k], ilens[k], cells[k]);
         }
+        if (projected_having) |pre| {
+            const resolved = try substituteCase(arena, diags, &ev, pre);
+            const cond = (try parseWholeSpan(arena, diags, resolved, "HAVING")) orelse return error.ParseError;
+            if (!(try ev.eval(cond)).truthy()) continue;
+            try filtered.append(arena, ri);
+        }
         try rows.append(arena, cells);
     }
+    if (projected_having != null) kept = filtered.items;
 
     // column types: a plain column follows its source; a computed column follows
     // its first row's value (a CASE falls back to its first THEN literal).
@@ -6839,7 +6868,7 @@ fn bindSelected(pdv: *Pdv, ds: *Dataset, name: []const u8, len: ?usize, v: Value
     try bindCol(pdv, slot, if (v == .num) .num else .char, len, v);
 }
 
-fn selectTokens(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token) ![]const Token {
+fn selectTokens(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, visible: []const Item, toks: []const Token) ![]const Token {
     if (!hasCalc(toks)) return toks;
     var out: std.ArrayList(Token) = .empty;
     var i: usize = 0;
@@ -6853,6 +6882,12 @@ fn selectTokens(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token) ![]
         } else if (tkKw(toks[i], "calculated") and atTag(toks, i + 1, .name)) {
             i += 1;
             var operand = toks[i];
+            // The PDV is reused. Reading a later field here would expose
+            // the previous observation, even if the first row was missing.
+            for (visible) |it| {
+                const name = it.alias orelse if (it.col) |c| unqualify(c) else continue;
+                if (eqi(name, operand.text)) break;
+            } else return diags.fail(error.ParseError, operand.line, "PROC SQL: CALCULATED column {s} is not yet defined.", .{operand.text});
             if (resolveCol(ds, operand.text) != null)
                 operand.text = try std.fmt.allocPrint(arena, "\x00{s}", .{operand.text});
             try out.append(arena, operand);
@@ -7172,6 +7207,11 @@ fn itemNames(arena: std.mem.Allocator, q: Query) ![]const []const u8 {
 /// filtered against a fabricated value (BUG-sqlcasesubquery).
 fn bindComputed(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, ev: *eval.Evaluator, q: Query, names: []const []const u8, corr: RowCtx) diag.Error!void {
     for (q.items, 0..) |it, k| {
+        if (it.agg == null and it.col != null and it.alias != null) {
+            const j = resolveCol(corr.ds, it.col.?) orelse return colNotFound(diags, it.col.?);
+            try bindSelected(ev.pdv, corr.ds, names[k], it.length orelse corr.ds.columns.items[j].len, corr.ds.row(corr.ri)[j]);
+            continue;
+        }
         const v = if (it.case_toks) |ct|
             try evalCase(arena, lib, diags, ev, ct, corr)
         else if (it.expr_toks) |et|
@@ -7951,6 +7991,11 @@ fn orderRows(arena: std.mem.Allocator, diags: *diag.Diagnostics, res: *Result, o
         // missing key and emit that order ahead of the diagnostic. orderRows has no
         // Library, so this stays evalCase's loud rc-2 gap (TODO-sqlcasesubqorder).
         for (order) |o| if (o.case_toks) |ct| if (hasSubquery(ct)) return caseSubqGap(diags, ct);
+        // ORDER BY already sees the output columns under their aliases.
+        const keys = try arena.dupe(Order, order);
+        for (keys) |*o| if (o.case_toks) |ct| {
+            o.case_toks = try removeCalculated(arena, ct);
+        };
         // one PDV for all rows, not one per row (BUG-sqlrowwiseoom)
         var pdv = Pdv.init(arena);
         var ev: eval.Evaluator = .{ .arena = arena, .pdv = &pdv, .diags = diags, .call_fn = &sqlDispatch };
@@ -7960,7 +8005,7 @@ fn orderRows(arena: std.mem.Allocator, diags: *diag.Diagnostics, res: *Result, o
                 for (res.cols, row) |c, v| try bindCol(&pdv, c.name, c.type, c.len, v);
                 if (src) |s| try s.load(&pdv, ri, res.cols);
             }
-            for (order, 0..) |o, oi| {
+            for (keys, 0..) |o, oi| {
                 kv[ri][oi] = if (o.case_toks) |ct|
                     (evalCase(arena, null, diags, &ev, ct, null) catch Value.missing) // subquery-free: guarded above
                 else if (o.expr_toks) |et|
@@ -8202,29 +8247,77 @@ fn groupItemToks(arena: std.mem.Allocator, it: Item) ?[]const Token {
     return null;
 }
 
+/// WHERE and GROUP BY run before summaries exist. Parenthesize substituted
+/// expressions so e.g. twice an alias for x+1 means 2*(x+1).
+fn expandInputAliases(a: std.mem.Allocator, items: []const Item, span: []const Token) !?[]const Token {
+    var result: std.ArrayList(Token) = .empty;
+    if (!try appendInputAliases(a, &result, items, span, 0)) return null;
+    return result.items;
+}
+
+fn appendInputAliases(a: std.mem.Allocator, result: *std.ArrayList(Token), items: []const Item, span: []const Token, depth: usize) !bool {
+    // Each expansion sees only earlier aliases. Bound repeated references
+    // too, since an expression using its predecessor twice grows rapidly.
+    if (depth > 64) return false;
+    var i: usize = 0;
+    while (i < span.len) : (i += 1) {
+        if (result.items.len >= 65536) return false;
+        if (!tkKw(span[i], "calculated")) {
+            try result.append(a, span[i]);
+            continue;
+        }
+        i += 1;
+        if (!atTag(span, i, .name)) return false;
+        for (items, 0..) |it, pos| {
+            const alias = it.alias orelse continue;
+            if (!tkKw(span[i], alias)) continue;
+            if (it.agg != null) return false;
+            const expr = groupItemToks(a, it) orelse return false;
+            if (exprHasAgg(expr) or hasSubquery(expr)) return false;
+            for (expr) |tk| if (std.mem.startsWith(u8, tk.text, "\x01sub")) return false;
+            try result.append(a, synTok(.lparen, "("));
+            if (!try appendInputAliases(a, result, items[0..pos], expr, depth + 1)) return false;
+            try result.append(a, synTok(.rparen, ")"));
+            break;
+        } else return false;
+    }
+    return true;
+}
+
 /// Resolve each GROUP BY term that is a bare SELECT-list alias (optionally
 /// `calculated alias`) or a 1-based positional (`group by 1`) to that item's real
 /// expression tokens — otherwise the alias is not a dataset column and evaluates to
 /// missing for every row, collapsing all rows into one group (BUG-sqlgroupbyalias).
 fn resolveGroupAliases(arena: std.mem.Allocator, q: Query) ![]const []const Token {
+    if (q.bound_groups) |terms| return terms;
     const out = try arena.alloc([]const Token, q.group_exprs.len);
     for (q.group_exprs, 0..) |term, gi| {
         out[gi] = term;
-        var tm = term;
-        if (tm.len >= 1 and tkKw(tm[0], "calculated")) tm = tm[1..];
-        if (tm.len == 1 and tm[0].tag == .number) {
-            const n = std.fmt.parseInt(usize, tm[0].text, 10) catch continue;
-            if (n >= 1 and n <= q.items.len) if (groupItemToks(arena, q.items[n - 1])) |gt| {
-                out[gi] = gt;
-            };
-        } else if (tm.len == 1 and tm[0].tag == .name) {
-            for (q.items) |it| if (it.alias) |al| {
-                if (eqi(al, tm[0].text)) {
-                    if (groupItemToks(arena, it)) |gt| out[gi] = gt;
-                    break;
-                }
-            };
+        if (term.len > 2 and hasCalc(term)) {
+            out[gi] = try expandInputAliases(arena, q.items, term) orelse return error.ParseError;
+            continue;
         }
+        const explicit = term.len == 2 and tkKw(term[0], "calculated");
+        const tm = if (explicit) term[1..] else term;
+        if (tm.len != 1) continue;
+        const pos = if (tm[0].tag == .number) blk: {
+            const n = std.fmt.parseInt(usize, tm[0].text, 10) catch continue;
+            if (n == 0 or n > q.items.len) continue;
+            break :blk n - 1;
+        } else if (tm[0].tag == .name) blk: {
+            for (q.items, 0..) |it, k| {
+                if (it.alias) |alias| if (eqi(alias, tm[0].text)) break :blk k;
+            }
+            if (explicit) return error.ParseError;
+            continue;
+        } else continue;
+        const it = q.items[pos];
+        if (it.agg != null and explicit) return error.ParseError;
+        const expr = groupItemToks(arena, it) orelse continue;
+        out[gi] = if (hasCalc(expr))
+            try expandInputAliases(arena, q.items[0..pos], expr) orelse return error.ParseError
+        else
+            expr;
     }
     return out;
 }

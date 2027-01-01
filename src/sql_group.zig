@@ -3,6 +3,7 @@
 //! summaries unless a detail reference explicitly requests remerging.
 const std = @import("std");
 const sas = @import("sas");
+const rules = @import("engine/expression_rules.zig");
 const query = @import("sql_plan.zig");
 const agg = sas.engine.aggregate;
 const ct = sas.engine.column_table;
@@ -40,7 +41,7 @@ fn spec(c: Column) ct.ColSpec {
 const Binding = union(enum) {
     key: usize,
     detail: usize,
-    unique: struct { index: usize, stat: agg.Stat },
+    unique: struct { index: usize, stat: DistinctStat },
     computed: []const Token,
     constant: struct { slot: usize, column: Column },
     summary: struct { measure: usize, stat: agg.Stat },
@@ -143,10 +144,16 @@ pub const Group = struct {
             return .{ .summary = .{ .measure = 0, .stat = .frequency } };
         }
         if (item.agg_distinct and f != .min and f != .max) {
-            const distinct_stat: agg.Stat = switch (f) {
-                .count => .n,
+            const distinct_stat: DistinctStat = switch (f) {
+                .count, .n => .n,
                 .sum => .sum,
                 .avg => .mean,
+                .std => .stddev,
+                .variance => .variance,
+                .stderr => .stderr,
+                .css => .css,
+                .cv => .cv,
+                .t => .t,
                 else => return error.Ineligible,
             };
             const expr = if (item.col) |name| blk: {
@@ -211,9 +218,8 @@ pub const Group = struct {
                 try self.checkHaving(plan, b.rhs);
             },
             .call => |call| {
-                for ([_][]const u8{ Select.case_name, "abs", "ceil", "floor", "int", "missing", "mod", "round", "sqrt", "length", "index", "like", "upcase", "lowcase", "strip", "trim" }) |name| {
-                    if (eq(name, call.name)) break;
-                } else return error.Ineligible;
+                if (!eq(call.name, Select.case_name) and rules.lookup(call.name, .sql_group) == null)
+                    return error.Ineligible;
                 for (call.args) |*arg| try self.checkHaving(plan, arg);
             },
             else => return error.Ineligible,
@@ -370,7 +376,7 @@ pub const Group = struct {
         return switch (expr.*) {
             .num, .missing, .unary => true,
             .binary => |b| b.op != .concat,
-            .call => |c| !eq(c.name, Select.case_name) and !eq(c.name, "upcase") and !eq(c.name, "lowcase") and !eq(c.name, "strip") and !eq(c.name, "trim"),
+            .call => |c| if (rules.lookup(c.name, .sql_group)) |rule| rule.result == .numeric else false,
             else => false,
         };
     }
@@ -527,12 +533,11 @@ const GroupSink = struct {
         // product between two different DISTINCT expressions.
         for (self.counts, g.unique.items, 0..) |*c, *field, i| {
             const last = direct and i + 1 == self.counts.len;
-            if (!last) {
-                const wide = for (g.bindings.items) |b| {
-                    if (b == .unique and b.unique.index == i and b.unique.stat != .n) break true;
-                } else false;
-                try c.spool.init(budget, io, if (wide) 16 else 8);
+            var width: usize = 8;
+            for (g.bindings.items) |b| {
+                if (b == .unique and b.unique.index == i) width = @max(width, b.unique.stat.width());
             }
+            if (!last) try c.spool.init(budget, io, width);
             const cols = try a.alloc(ct.ColSpec, keys.len + 1);
             defer a.free(cols);
             @memcpy(cols[0..keys.len], keys);
@@ -543,7 +548,7 @@ const GroupSink = struct {
             by[keys.len] = .{ .col = keys.len };
             const key = try a.alloc(u8, key_width);
             defer a.free(key);
-            var counter = UniqueSink{ .keys = keys, .key = key, .result = &c.spool, .direct = if (last) self else null, .character = field.column.type == .char };
+            var counter = UniqueSink{ .width = width, .keys = keys, .key = key, .result = &c.spool, .direct = if (last) self else null, .character = field.column.type == .char };
             rows.extra = g.unique.items[i..][0..1];
             const sorted = try sas.engine.order.executeRows(budget, io, cols, count, rows, &counter, .{ .keys = by, .nodupkey = true });
             try counter.flush();
@@ -614,10 +619,11 @@ const GroupSink = struct {
     pub fn emit(self: *GroupSink, key: []const u8, state: []const agg.Accumulator) !void {
         for (self.counts) |*c| {
             const reader = if (c.reader) |*r| r else continue;
-            var raw: [16]u8 = undefined;
+            var raw: [24]u8 = undefined;
             if (!try reader.nextRawInto(raw[0..c.spool.width])) return error.IncompleteRead;
             c.state.n = std.mem.readInt(usize, raw[0..@sizeOf(usize)], .little);
-            if (c.spool.width == 16) c.state.sum = ct.readF64(raw[8..]);
+            if (c.spool.width >= 16) c.state.sum = ct.readF64(raw[8..]);
+            if (c.spool.width == 24) c.state.css = ct.readF64(raw[16..]);
         }
         try self.bindSummary(key, state);
         if (self.group.details.items.len == 0) return self.output();
@@ -680,13 +686,65 @@ pub fn sameKey(keys: []const ct.ColSpec, left: []const u8, right: []const u8) bo
     return true;
 }
 
+// Sorted unique observations use the same centered moments as CLASS.
+// Only the final statistics cross the spool boundary, never the running state.
+const DistinctStat = enum {
+    n,
+    sum,
+    mean,
+    stddev,
+    variance,
+    stderr,
+    css,
+    cv,
+    t,
+
+    fn width(self: DistinctStat) usize {
+        return switch (self) {
+            .n => 8,
+            .sum, .mean => 16,
+            else => 24,
+        };
+    }
+};
+
+const DistinctState = struct {
+    n: usize = 0,
+    sum: f64 = 0,
+    css: f64 = 0,
+
+    fn sqlValue(self: DistinctState, stat: DistinctStat) f64 {
+        const n: f64 = @floatFromInt(self.n);
+        if (stat == .n) return n;
+        if (self.n == 0) return Value.missing.num;
+        const mean = self.sum / n;
+        const variance = if (self.n > 1) self.css / (n - 1) else std.math.nan(f64);
+        const sd = @sqrt(variance);
+        const se = sd / @sqrt(n);
+        const result = switch (stat) {
+            .n => unreachable,
+            .sum => self.sum,
+            .mean => mean,
+            .css => self.css,
+            .variance => variance,
+            .stddev => sd,
+            .stderr => se,
+            .cv => if (mean != 0) 100 * sd / mean else return Value.missing.num,
+            .t => if (se != 0) mean / se else return Value.missing.num,
+        };
+        return if (std.math.isFinite(result)) result else Value.missing.num;
+    }
+};
+
 const Count = struct {
     spool: work.Spool = .{},
     reader: ?work.SpoolRows = null,
-    state: agg.Accumulator = .{},
+    state: DistinctState = .{},
 };
 
 const UniqueSink = struct {
+    width: usize,
+    moments: sas.stat_stream.aggregate.Moments = .{},
     keys: []const ct.ColSpec,
     key: []u8,
     result: *work.Spool,
@@ -694,7 +752,7 @@ const UniqueSink = struct {
     groups: usize = 0,
     character: bool,
     active: bool = false,
-    state: agg.Accumulator = .{},
+    state: DistinctState = .{},
 
     fn flush(self: *UniqueSink) !void {
         if (!self.active) return;
@@ -705,9 +763,11 @@ const UniqueSink = struct {
         } else {
             const raw = try self.result.reserve();
             std.mem.writeInt(usize, raw[0..@sizeOf(usize)], self.state.n, .little);
-            if (raw.len == 16) ct.writeF64(raw[8..], self.state.sum);
+            if (raw.len >= 16) ct.writeF64(raw[8..], self.state.sum);
+            if (raw.len == 24) ct.writeF64(raw[16..], self.state.css);
         }
         self.state = .{};
+        self.moments = .{};
     }
 
     pub fn appendRawRow(self: *UniqueSink, row: []const u8) !void {
@@ -721,7 +781,16 @@ const UniqueSink = struct {
         const data = row[self.key.len..];
         if (self.character) {
             if (ct.trimTrailingSpaces(data).len != 0) self.state.n += 1;
-        } else self.state.update(ct.readF64(data));
+            return;
+        }
+        const x = ct.readF64(data);
+        if (std.math.isNan(x)) return;
+        self.state.n += 1;
+        if (self.width >= 16) self.state.sum += x;
+        if (self.width == 24) {
+            try self.moments.update(x, 1, 1);
+            self.state.css = self.moments.css;
+        }
     }
 };
 

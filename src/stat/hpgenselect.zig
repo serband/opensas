@@ -32,6 +32,7 @@ const Dataset = @import("../dataset.zig").Dataset;
 const Value = @import("../value.zig").Value;
 const by = @import("by_groups.zig");
 const glm = @import("genmod_fit.zig");
+const poisson_fit = @import("poisson_fit.zig");
 const chiTail = @import("logistic_fit.zig").chiTail;
 const lgammaOf = @import("../functions.zig").lgammaOf;
 const A = std.mem.Allocator;
@@ -85,11 +86,11 @@ fn oneOf(name: []const u8, list: []const []const u8) bool {
 /// Documented PROC HPGENSELECT options (Table 59.1) whose effect is not
 /// implemented: output, optimization, tolerance and format options.
 const later_options = [_][]const u8{
-    "namelen",   "corr",      "cov",      "itdetails", "itselect",   "itsummary", "noclprint", "nostderr",
-    "absconv",   "abstol",    "absfconv", "absftol",   "absgconv",   "absgtol",   "fconv",     "ftol",
-    "gconv",     "gtol",      "inest",    "lassorho",  "lassosteps", "maxiter",   "maxfunc",   "maxfu",
-    "maxtime",   "miniter",   "minit",    "normalize", "outest",     "technique", "tech",      "xconv",
-    "xtol",      "lassotol",  "singchol", "singsweep", "singular",   "fmtlibxml",
+    "namelen", "corr",     "cov",      "itdetails", "itselect",   "itsummary", "noclprint", "nostderr",
+    "absconv", "abstol",   "absfconv", "absftol",   "absgconv",   "absgtol",   "fconv",     "ftol",
+    "gconv",   "gtol",     "inest",    "lassorho",  "lassosteps", "maxiter",   "maxfunc",   "maxfu",
+    "maxtime", "miniter",  "minit",    "normalize", "outest",     "technique", "tech",      "xconv",
+    "xtol",    "lassotol", "singchol", "singsweep", "singular",   "fmtlibxml",
 };
 /// Documented MODEL options other than DISTRIBUTION= and LINK=.
 const later_model_options = [_][]const u8{ "alpha", "cl", "dispersion", "phi", "initialphi", "noint", "offset", "samplefrac", "start", "include", "noinclude" };
@@ -455,24 +456,7 @@ fn aliasedColumns(a: A, x: []const f64, fw: []const f64, p: usize) ![]bool {
     }
     const out = try a.alloc(bool, p);
     const l = try a.alloc(f64, p * p);
-    @memset(l, 0);
-    for (0..p) |j| {
-        var d = g[j * p + j];
-        for (0..j) |k| if (!out[k]) {
-            d -= l[j * p + k] * l[j * p + k];
-        };
-        out[j] = !(g[j * p + j] > 0) or !(d > 1e-9 * g[j * p + j]);
-        if (out[j]) continue;
-        const root = @sqrt(d);
-        l[j * p + j] = root;
-        for (j + 1..p) |i| {
-            var v = g[i * p + j];
-            for (0..j) |k| if (!out[k]) {
-                v -= l[i * p + k] * l[j * p + k];
-            };
-            l[i * p + j] = v / root;
-        }
-    }
+    poisson_fit.aliases(g, l, out);
     return out;
 }
 
@@ -497,19 +481,12 @@ fn poisson(cx: proc.ProcCtx, x: []const f64, y: []const f64, fw: []const f64, p:
     const mu = try a.alloc(f64, y.len);
     var converged = false;
     var iter: usize = 0;
-    while (iter < 100) : (iter += 1) {
+    while (iter < poisson_fit.max_iterations) : (iter += 1) {
         @memset(h, 0);
         @memset(g, 0);
         for (y, fw, 0..) |v, w, r| {
             const xr = x[r * p ..][0..p];
-            var eta: f64 = 0;
-            for (keep.items, 0..) |j, k| eta += xr[j] * beta[k];
-            const m = @exp(eta);
-            mu[r] = m;
-            for (keep.items, 0..) |j, k| {
-                g[k] += w * (v - m) * xr[j];
-                for (keep.items, 0..) |jj, kk| h[k * q + kk] += w * m * xr[j] * xr[jj];
-            }
+            mu[r] = poisson_fit.accumulate(xr, v, w, keep.items, beta, g, h);
         }
         if (converged) break;
         if (!glm.cholesky(h, q)) return gap(cx, 0, "a singular or nonconvergent Poisson fit is not implemented", .{});
@@ -520,7 +497,7 @@ fn poisson(cx: proc.ProcCtx, x: []const f64, y: []const f64, fw: []const f64, p:
             big = @max(big, @abs(step) / @max(1, @abs(b.*)));
         }
         if (!std.math.isFinite(big)) break;
-        if (big < 1e-11) converged = true;
+        if (big < poisson_fit.tolerance) converged = true;
     }
     if (!converged) return gap(cx, 0, "the Poisson fit did not converge (separation or quasi-complete fit not implemented)", .{});
     // h now holds the information at the estimate (refreshed after the
@@ -687,8 +664,8 @@ fn render(cx: proc.ProcCtx, out: *Out, s: Spec, an: Analysis) !void {
     const x = criteria(an);
     try out.appendSlice(a, "              Fit Statistics\n\n");
     const stats = [_]struct { []const u8, f64 }{
-        .{ "-2 Log Likelihood", x.neg2ll },         .{ "AIC (smaller is better)", x.aic }, .{ "AICC (smaller is better)", x.aicc },
-        .{ "BIC (smaller is better)", x.bic },      .{ "Pearson Chi-Square", x.pearson },  .{ "Pearson Chi-Square/DF", x.pearson_df },
+        .{ "-2 Log Likelihood", x.neg2ll },    .{ "AIC (smaller is better)", x.aic }, .{ "AICC (smaller is better)", x.aicc },
+        .{ "BIC (smaller is better)", x.bic }, .{ "Pearson Chi-Square", x.pearson },  .{ "Pearson Chi-Square/DF", x.pearson_df },
     };
     for (stats) |line| {
         try left(a, out, line[0], 32);

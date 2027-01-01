@@ -3,6 +3,7 @@
 //! with permanent name slots and a recyclable arena for each candidate.
 const std = @import("std");
 const sas = @import("sas");
+const rules = @import("engine/expression_rules.zig");
 const batch = sas.engine.batch;
 const ct = sas.engine.column_table;
 const Budget = sas.engine.Budget;
@@ -215,6 +216,7 @@ pub const Plan = struct {
     joined: Dataset,
     calculated: std.ArrayList(struct { slot: usize, field: usize }) = .empty,
     calc_where: bool = false,
+    row_having: ?*const Expr = null,
 
     pub const SourceColumn = struct { side: usize, col: usize };
 
@@ -293,16 +295,16 @@ pub const Plan = struct {
                     const c = try self.describe(arg);
                     if (first == null) first = c;
                 }
-                for ([_][]const u8{ "upcase", "lowcase", "strip", "trim", "substr", "substrn" }) |fn_name| {
-                    if (eq(fn_name, call.name)) {
+                const rule = rules.lookup(call.name, .sql_row) orelse return error.Ineligible;
+                switch (rule.result) {
+                    .numeric => return num,
+                    .character => {
                         const c = first orelse return error.Ineligible;
                         if (c.type != .char) return error.Ineligible;
                         return .{ .name = "", .type = .char, .len = c.len };
-                    }
+                    },
+                    .like_argument => return error.Ineligible,
                 }
-                for ([_][]const u8{ "abs", "ceil", "floor", "int", "max", "mean", "min", "missing", "mod", "round", "sqrt", "sum", "length", "index", "like" }) |fn_name|
-                    if (eq(fn_name, call.name)) return num;
-                return error.Ineligible;
             },
         }
         return num;
@@ -470,6 +472,10 @@ pub const Plan = struct {
         if (plan.calc_where) {
             plan.predicate = try plan.resultExpr(q.where.?);
             _ = try plan.describe(plan.predicate.?);
+        }
+        if (request.row_having) |span| {
+            plan.row_having = try plan.resultExpr(span);
+            _ = try plan.describe(plan.row_having.?);
         }
         try plan.bindOrder(request);
         if (sides[0].cols.items.len == 0) _ = try sides[0].project(0);
@@ -993,6 +999,7 @@ pub const QueryRows = struct {
             if (self.plan.predicate) |where| if (!(try self.ev.eval(where)).whereTruthy()) continue;
             for (self.plan.probes) |*probe| if (!probe.filter and !probe.late and probe.on_side == null) try probe.apply(&self.ev);
             if (!self.plan.calc_where and self.plan.calculated.items.len != 0) try self.plan.evaluateAliases(&self.ev);
+            if (self.plan.row_having) |h| if (!(try self.ev.eval(h)).truthy()) continue;
             self.pending = true;
             return false;
         }

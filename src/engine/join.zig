@@ -44,18 +44,25 @@ pub const Index = struct {
         self.spool.deinit();
     }
 
-    pub fn build(budget: *Budget, io: std.Io, source: batch.Source, p: batch.Projection, keys: usize) !Index {
-        if (keys == 0 or keys > p.schema.len) return error.SchemaMismatch;
-        const count = source.count() orelse return error.UnknownCount;
-        const a = budget.allocator();
+    /// Sink for a known number of ordered rows from another operator.
+    /// Schema must outlive the index. Finish the spool before reading.
+    pub fn init(budget: *Budget, io: std.Io, schema: []const ct.ColSpec, keys: usize, count: usize) !Index {
+        if (keys == 0 or keys > schema.len) return error.SchemaMismatch;
         var index = Index{
-            .schema = p.schema,
+            .schema = schema,
             .keys = keys,
-            .key_bytes = ct.rowByteWidth(p.schema[0..keys]),
+            .key_bytes = ct.rowByteWidth(schema[0..keys]),
         };
-        try index.spool.init(budget, io, ct.rowByteWidth(p.schema));
+        try index.spool.init(budget, io, ct.rowByteWidth(schema));
         errdefer index.deinit();
-        if (count == 0) return index;
+        index.stats.rows = count;
+        try index.allocateSamples(budget);
+        return index;
+    }
+
+    fn allocateSamples(index: *Index, budget: *Budget) !void {
+        const count = index.stats.rows;
+        const a = budget.allocator();
         const capacity = index.spool.buf.len / index.spool.width;
         if (count > capacity) {
             // Sample only keys. A larger input increases the distance
@@ -65,12 +72,34 @@ pub const Index = struct {
             index.minimum = try a.alloc(u8, index.key_bytes);
             index.samples = try a.alloc(u8, try std.math.mul(usize, index.key_bytes, ceiling(count, index.stride)));
         }
+    }
+
+    /// A reduction only knows the distinct count after the final merge.
+    /// Index the existing sorted buffer without writing another copy.
+    pub fn indexSorted(self: *Index, budget: *Budget) !void {
+        self.stats.rows = self.spool.rows;
+        try self.allocateSamples(budget);
+        if (self.samples.len == 0) return;
+        self.sample(0, try self.row(0));
+        var end: usize = 0;
+        while (end < self.spool.rows) {
+            end = @min(end +| self.stride, self.spool.rows);
+            self.sample(end - 1, try self.row(end - 1));
+        }
+    }
+
+    pub fn build(budget: *Budget, io: std.Io, source: batch.Source, p: batch.Projection, keys: usize) !Index {
+        if (keys == 0 or keys > p.schema.len) return error.SchemaMismatch;
+        const count = source.count() orelse return error.UnknownCount;
+        const a = budget.allocator();
+        var index = try init(budget, io, p.schema, keys, count);
+        errdefer index.deinit();
+        if (count == 0) return index;
         const by = try a.alloc(SortKey, keys);
         defer a.free(by);
         for (by, 0..) |*key, i| key.* = .{ .col = i };
         var scan = try batch.Scan.open(budget, source, p, .all, 1024);
         defer scan.batch.deinit();
-        index.stats.rows = count;
         if (source == .work and index.samples.len > 0 and try index.reuseWork(a, &scan, by)) return index;
         const sorted = try order.execute(budget, io, &scan, &index, .{ .keys = by });
         if (scan.rows != count or index.spool.rows != count) return error.IncompleteRead;
@@ -131,16 +160,20 @@ pub const Index = struct {
 
     /// Once sealed, reuse the write buffer for reads. No second copy of
     /// the table is needed, including when it fits entirely in this buffer.
-    fn row(self: *Index, n: usize) ![]const u8 {
+    pub fn row(self: *Index, n: usize) ![]const u8 {
+        if (n >= self.spool.rows) return error.IncompleteRead;
         const width = self.spool.width;
         if (self.spool.file orelse self.borrowed) |file| {
             if (n < self.page_first or n >= self.page_first + self.page_rows) {
                 const per_page = @min(self.spool.buf.len / width, self.stride);
-                self.page_first = n / per_page * per_page;
-                self.page_rows = @min(per_page, self.spool.rows - self.page_first);
-                const buf = self.spool.buf[0 .. self.page_rows * width];
-                const offset = try std.math.mul(u64, self.page_first, width);
+                const first = n / per_page * per_page;
+                const rows = @min(per_page, self.spool.rows - first);
+                const buf = self.spool.buf[0 .. rows * width];
+                const offset = try std.math.mul(u64, first, width);
+                self.page_rows = 0;
                 if (try file.readPositionalAll(self.spool.io, buf, offset) != buf.len) return error.IncompleteRead;
+                self.page_first = first;
+                self.page_rows = rows;
                 self.stats.index_read += buf.len;
             }
         }
@@ -166,6 +199,14 @@ pub const Index = struct {
             pos += c.width;
         }
         return .eq;
+    }
+
+    /// First matching row number, without changing the sequential cursor.
+    pub fn find(self: *Index, key: []const Value) !?usize {
+        if (key.len != self.keys) return error.SchemaMismatch;
+        const n = try self.bound(key, false);
+        if (n == self.spool.rows or self.compare(try self.row(n), key) != .eq) return null;
+        return n;
     }
 
     pub fn seek(self: *Index, left: []const Value) !void {

@@ -1,0 +1,12 @@
+options memsize=256k;
+filename raw "tests/corpus/infile_dsd.dat";
+data imported;
+  infile raw dsd firstobs=2 truncover end=done length=n;
+  input name $ note :$9.;
+  last=done;
+  bytes=n;
+run;
+data _null_;
+  set imported;
+  put name= note= bytes= last=;
+run;

@@ -168,6 +168,9 @@ pub const Capture = struct {
             }
             try self.spool.init(&self.budget, self.io, width);
         }
+        // A failed pack can leave half a row in the reserved slot. Abort
+        // the entire staged replacement, including earlier spilled buffers.
+        errdefer self.spool.deinit();
         try pack(ds, pdv, null, try self.spool.reserve());
         return true;
     }
@@ -228,3 +231,25 @@ pub const SpoolRows = struct {
         return true;
     }
 };
+
+test "a failed WORK capture discards spilled rows and cannot install a prefix" {
+    const t = std.testing;
+    const Dataset = @import("../dataset.zig").Dataset;
+    const ds = try Dataset.createOwned(t.allocator, "work.stage");
+    defer ds.deinit();
+    _ = try ds.addColumn("name", .char);
+    ds.setLen("name", 4);
+    var pdv = Pdv.init(ds.arena);
+    try pdv.set("name", .{ .str = "ok" });
+    var capture = Capture{ .io = t.io, .budget = .{ .parent = t.allocator, .limit = 64 } };
+    defer capture.spool.deinit();
+    for (0..3) |_| try t.expect(try capture.append(ds, &pdv));
+    try t.expect(capture.spool.file != null);
+    try pdv.set("name", .{ .str = "overflow" });
+    try t.expectError(error.CharacterOverflow, capture.append(ds, &pdv));
+    try t.expectEqual(0, capture.spool.rows);
+    try t.expectEqual(0, capture.budget.used);
+    try t.expect(capture.spool.file == null);
+    try t.expectError(error.SchemaMismatch, capture.spool.install(ds));
+    try t.expectEqual(0, ds.rowCount());
+}

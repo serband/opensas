@@ -102,24 +102,107 @@ fn asFloat(x: usize) f64 {
     return @floatFromInt(x);
 }
 
-const Sum = struct {
+pub const Sum = struct {
     value: f64 = 0,
     correction: f64 = 0,
-    fn add(self: *Sum, x: f64) void {
+    pub fn add(self: *Sum, x: f64) void {
         const next = self.value + x;
         self.correction += if (@abs(self.value) >= @abs(x)) (self.value - next) + x else (x - next) + self.value;
         self.value = next;
     }
-    fn total(self: Sum) f64 {
+    pub fn total(self: Sum) f64 {
         return self.value + self.correction;
     }
 };
 
-fn dot(x: []const f64, y: []const f64) f64 {
+pub fn dot(x: []const f64, y: []const f64) f64 {
     var s: Sum = .{};
     for (x, y) |a, b| s.add(a * b);
     return s.total();
 }
+
+/// Ordered QR for both resident designs and triangular factors from
+/// streamed rotations. Allocate the entire workspace before reading rows.
+pub const Qr = struct {
+    q: []f64,
+    r: []f64,
+    v: []f64,
+    scales: []f64,
+    active: []usize,
+    qty: []f64,
+
+    /// The caller owns the scratch arena.
+    pub fn init(arena: std.mem.Allocator, n: usize, p: usize) diag.Error!Qr {
+        return .{
+            .q = try arena.alloc(f64, std.math.mul(usize, n, p) catch return error.ExecError),
+            .r = try arena.alloc(f64, std.math.mul(usize, p, p) catch return error.ExecError),
+            .v = try arena.alloc(f64, n),
+            .scales = try arena.alloc(f64, p),
+            .active = try arena.alloc(usize, p),
+            .qty = try arena.alloc(f64, p),
+        };
+    }
+
+    pub fn solve(self: Qr, x: []const f64, wy: []const f64, sqrt_w: []const f64, n_used: usize, beta: []f64, alias: []bool) diag.Error!usize {
+        const q = self.q;
+        const r = self.r;
+        const v = self.v;
+        const scales = self.scales;
+        const active = self.active;
+        const qty = self.qty;
+        const p = scales.len;
+        const n = v.len;
+        if (x.len != q.len or wy.len != n or sqrt_w.len != n or beta.len != p or alias.len != p) return error.ExecError;
+        @memset(r, 0);
+        @memset(beta, 0);
+        @memset(alias, true);
+        var rank: usize = 0;
+        for (0..p) |j| {
+            // Max scaling avoids squaring large raw predictor values.
+            var scale: f64 = 0;
+            for (0..n) |i| {
+                v[i] = sqrt_w[i] * x[i * p + j];
+                if (!std.math.isFinite(v[i])) return error.ExecError;
+                scale = @max(scale, @abs(v[i]));
+            }
+            scales[j] = if (scale > 0) scale else 1;
+            if (scale == 0) continue;
+            for (v) |*value| value.* /= scale;
+            const original_norm = @sqrt(dot(v, v));
+            // Reorthogonalization is essential for raw Year/YearSq and aliases.
+            for (0..2) |_| {
+                for (0..rank) |k| {
+                    const qk = q[k * n ..][0..n];
+                    const projection = dot(qk, v);
+                    r[k * p + j] += projection;
+                    for (v, qk) |*value, qvalue| value.* -= projection * qvalue;
+                }
+            }
+            const norm = @sqrt(@max(0, dot(v, v)));
+            if (rank >= n_used or norm <= 1e-12 * original_norm) continue;
+            alias[j] = false;
+            active[rank] = j;
+            r[rank * p + j] = norm;
+            const qk = q[rank * n ..][0..n];
+            for (v, qk) |value, *qvalue| qvalue.* = value / norm;
+            qty[rank] = dot(qk, wy);
+            rank += 1;
+        }
+        var k = rank;
+        while (k > 0) {
+            k -= 1;
+            const j = active[k];
+            var s: Sum = .{};
+            for (k + 1..rank) |h| s.add(r[k * p + active[h]] * beta[active[h]]);
+            beta[j] = (qty[k] - s.total()) / r[k * p + j];
+        }
+        for (beta, scales) |*b, scale| {
+            b.* /= scale;
+            if (!std.math.isFinite(b.*)) return error.ExecError;
+        }
+        return rank;
+    }
+};
 
 /// x is n*p row-major. All inputs must be finite; weights must be nonnegative.
 /// Zero-weight rows are excluded from DF/sums but retain fitted/residual values.
@@ -141,19 +224,15 @@ pub fn fit(a: std.mem.Allocator, x: []const f64, y: []const f64, n: usize, p: us
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const q = try tmp.alloc(f64, np); // contiguous orthonormal columns
-    const r = try tmp.alloc(f64, pp); // basis rows, original-column indices
-    @memset(r, 0);
-    const v = try tmp.alloc(f64, n);
+    const qr = try Qr.init(tmp, n, p);
+    const q = qr.q;
+    const r = qr.r;
+    const scales = qr.scales;
+    const active = qr.active;
     const wy = try tmp.alloc(f64, n);
     const sqrt_w = try tmp.alloc(f64, n);
-    const scales = try tmp.alloc(f64, p);
-    const active = try tmp.alloc(usize, p);
-    const qty = try tmp.alloc(f64, p);
     const beta = try tmp.alloc(f64, p);
-    @memset(beta, 0);
     const alias = try tmp.alloc(bool, p);
-    @memset(alias, true);
     const biased = try tmp.alloc(bool, p);
     @memset(biased, false);
     var n_used: usize = 0;
@@ -175,46 +254,8 @@ pub fn fit(a: std.mem.Allocator, x: []const f64, y: []const f64, n: usize, p: us
     const y_mean = anchor + sy.total() / sw.total();
     if (!std.math.isFinite(y_mean)) return error.ExecError;
 
-    var rank: usize = 0;
-    for (0..p) |j| {
-        // Max scaling avoids squaring large raw predictor values.
-        var scale: f64 = 0;
-        for (0..n) |i| {
-            v[i] = sqrt_w[i] * x[i * p + j];
-            if (!std.math.isFinite(v[i])) return error.ExecError;
-            scale = @max(scale, @abs(v[i]));
-        }
-        scales[j] = if (scale > 0) scale else 1;
-        if (scale == 0) continue;
-        for (v) |*value| value.* /= scale;
-        const original_norm = @sqrt(dot(v, v));
-        // Reorthogonalization is essential for raw Year/YearSq and aliases.
-        for (0..2) |_| {
-            for (0..rank) |k| {
-                const qk = q[k * n ..][0..n];
-                const projection = dot(qk, v);
-                r[k * p + j] += projection;
-                for (v, qk) |*value, qvalue| value.* -= projection * qvalue;
-            }
-        }
-        const norm = @sqrt(@max(0, dot(v, v)));
-        if (rank >= n_used or norm <= 1e-12 * original_norm) continue;
-        alias[j] = false;
-        active[rank] = j;
-        r[rank * p + j] = norm;
-        const qk = q[rank * n ..][0..n];
-        for (v, qk) |value, *qvalue| qvalue.* = value / norm;
-        qty[rank] = dot(qk, wy);
-        rank += 1;
-    }
-    var k = rank;
-    while (k > 0) {
-        k -= 1;
-        const j = active[k];
-        var s: Sum = .{};
-        for (k + 1..rank) |h| s.add(r[k * p + active[h]] * beta[active[h]]);
-        beta[j] = (qty[k] - s.total()) / r[k * p + j];
-    }
+    const rank = try qr.solve(x, wy, sqrt_w, n_used, beta, alias);
+    var k: usize = undefined;
     // Invert only the retained triangular factor; never invert normal equations.
     const inv = try tmp.alloc(f64, pp);
     @memset(inv, 0);
@@ -235,10 +276,6 @@ pub fn fit(a: std.mem.Allocator, x: []const f64, y: []const f64, n: usize, p: us
             for (h..rank) |c| s.add(inv[h * p + c] * r[c * p + j]);
             if (@abs(s.total()) > 1e-10) biased[active[h]] = true;
         }
-    }
-    for (beta, scales) |*b, scale| {
-        b.* /= scale;
-        if (!std.math.isFinite(b.*)) return error.ExecError;
     }
     const fitted = try tmp.alloc(f64, n);
     const residuals = try tmp.alloc(f64, n);

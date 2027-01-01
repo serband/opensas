@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const ast = @import("ast.zig");
+const Cursor = @import("engine/text_input.zig").Cursor;
 const lex = @import("lexer.zig");
 const diag = @import("diag.zig");
 const eval = @import("eval.zig");
@@ -65,6 +66,7 @@ pub var global_pagesize: usize = 0;
 /// `options lrecl=N;` — the default logical record length of an external
 /// file: INFILE truncates longer records to it, FILE wraps PUT lines at it.
 pub const default_lrecl: usize = 32767;
+pub const default_list_width: usize = 8;
 pub var global_lrecl: usize = default_lrecl;
 /// OPTIONS CENTER/NOCENTER (SAS default CENTER). Read only by listings that
 /// honour it (STAT-CONTENTS-001 Position table); other listings ignore it.
@@ -633,7 +635,7 @@ fn listCharValue(pdv: *Pdv, slot: usize, informat: ?[]const u8, tok: []const u8)
     // fails loud instead of copying the token verbatim (D-002).
     format.checkCharInformat(informatName(informat orelse ""));
     const w = format.parseSpec(informat orelse "").w;
-    if (vr.len == 0) vr.len = if (w > 0) w else 8; // BUG-inputlistlen default
+    if (vr.len == 0) vr.len = if (w > 0) w else default_list_width; // BUG-inputlistlen default
     // $w. (and a bare `$`) drops the leading blanks, which a delimited field
     // has when quoted or when the delimiter is not a blank; the named
     // informats ($CHARw. among them) keep them.
@@ -697,14 +699,32 @@ fn flowNote(pdv: *Pdv, lines: []const []const u8, li: usize) void {
 /// re-seats its OWN cursor, which is the part that genuinely differs — a
 /// tokenizer for whitespace, a byte offset for delimited.
 ///
-/// MISSOVER/TRUNCOVER need no flag here: exec hands those modes a ONE-RECORD
-/// window, so `li + 1 >= lines.len` is already true and no advance can happen.
-fn flowToNextRecord(pdv: *Pdv, lines: []const []const u8, li: *usize, hi: *usize) bool {
-    if (li.* + 1 >= lines.len) return false;
-    li.* += 1;
-    hi.* = @max(hi.*, li.*);
-    flowNote(pdv, lines, li.*); // Language Reference: Concepts p.171 / Statements p.171 flow-over NOTE
+/// Materialized INPUT advances a slice index. Streamed INPUT replaces
+/// slot zero after copying fields that still borrow its bytes. Short
+/// record modes have only one record available in either case.
+fn flowToNextRecord(pdv: *Pdv, lines: []const []const u8, li: *usize, hi: *usize, cursor: ?*Cursor) diag.Error!bool {
+    if (cursor) |c| {
+        if (!c.flowover) return false;
+        const start = @intFromPtr(c.dest.ptr);
+        for (pdv.vars.items) |*v| {
+            if (v.value != .str or v.value.str.len == 0) continue;
+            const ptr = @intFromPtr(v.value.str.ptr);
+            if (ptr >= start and ptr - start < c.dest.len)
+                v.value.str = try pdv.value_arena.?.dupe(u8, v.value.str);
+        }
+        if (!try c.next()) return false;
+        flowNote(pdv, lines, c.rows - 1);
+    } else {
+        if (li.* + 1 >= lines.len) return false;
+        li.* += 1;
+        hi.* = @max(hi.*, li.*);
+        flowNote(pdv, lines, li.*);
+    }
     return true;
+}
+
+fn inputLine(cursor: ?*Cursor, li: usize) usize {
+    return if (cursor) |c| c.rows else li + 1;
 }
 
 /// BUG-informatnotfoundcontinues (Language Reference: Concepts p.518, "How SAS Handles Invalid Data"):
@@ -777,8 +797,12 @@ fn noteInvalidNum(pdv: *Pdv, field: []const u8, suppress: u2, line: usize, colno
 pub const ListRead = struct { hi: usize, eof: bool = false };
 
 pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8, start: usize, dlm: ?[]const u8, dsd: bool, missover: bool, pos: ?*usize) diag.Error!ListRead {
+    return readWindow(pdv, items, lines, start, dlm, dsd, missover, pos, null);
+}
+
+pub fn readWindow(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8, start: usize, dlm: ?[]const u8, dsd: bool, missover: bool, pos: ?*usize, cursor: ?*Cursor) diag.Error!ListRead {
     try checkInputInformats(pdv, items);
-    if (dlm) |d| return readDelim(pdv, items, lines, start, d, dsd, missover, pos);
+    if (dlm) |d| return readDelim(pdv, items, lines, start, d, dsd, missover, pos, cursor);
     var eof = false;
     var li = start;
     // High-water record index: a BACKWARD `#n` leaves li < hi, and the caller
@@ -901,10 +925,7 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
             const rlast = if (rend >= rstart) rend else rstart;
             var raw: []const u8 = undefined;
             if (rlast > effLen(li, line) and rstart >= 1) {
-                if (li + 1 < lines.len) {
-                    li += 1;
-                    hi = @max(hi, li);
-                    flowNote(pdv, lines, li);
+                if (try flowToNextRecord(pdv, lines, &li, &hi, cursor)) {
                     line = lines[li];
                     fields = std.mem.tokenizeAny(u8, line, " \t");
                     col = 1;
@@ -934,7 +955,7 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
             } else {
                 _ = try pdv.define(item.name, .num);
                 const rval = if (partial) Value.missing else parseNum(val);
-                if (!partial and rval.isMissing()) try noteInvalidNum(pdv, val, item.suppress, li + 1, rstart);
+                if (!partial and rval.isMissing()) try noteInvalidNum(pdv, val, item.suppress, inputLine(cursor, li), rstart);
                 try pdv.set(item.name, rval);
             }
             continue;
@@ -985,11 +1006,9 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
                 // there even if that record is short too (SAS 9.4: `$10.` over
                 // `ab`/`cd`/`efghijklmnop` reads `cd`, then `efghijklmn`); only a
                 // short LAST record is a lost card.
-                const lost = s + w > effLen(li, line) and li + 1 >= lines.len;
-                if (s + w > effLen(li, line) and li + 1 < lines.len) {
-                    li += 1;
-                    hi = @max(hi, li);
-                    flowNote(pdv, lines, li);
+                const short = s + w > effLen(li, line);
+                const lost = short and !try flowToNextRecord(pdv, lines, &li, &hi, cursor);
+                if (short and !lost) {
                     line = lines[li];
                     fields = std.mem.tokenizeAny(u8, line, " \t");
                     col = 1;
@@ -1016,9 +1035,9 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
                     // BUG-bzstmtcolumn: BZ reads field blanks as zeros, so it must
                     // see the untrimmed field (`12  ` bz4. → 1200, all-blank → 0).
                     // readNumeric trims plain w.d itself, so only BZ needs the raw seg.
-                    const numf = if (eqi(informatName(item.informat orelse ""), "bz")) try cardPad(pdv.arena, seg, effLen(li, line), s, w) else std.mem.trim(u8, seg, " ");
+                    const numf = if (eqi(informatName(item.informat orelse ""), "bz")) try cardPad(pdv.value_arena orelse pdv.arena, seg, effLen(li, line), s, w) else std.mem.trim(u8, seg, " ");
                     const cval = if (partial) Value.missing else readNum(item.informat, numf);
-                    if (!partial and cval.isMissing()) try noteInvalidNum(pdv, numf, item.suppress, li + 1, s + 1);
+                    if (!partial and cval.isMissing()) try noteInvalidNum(pdv, numf, item.suppress, inputLine(cursor, li), s + 1);
                     try pdv.set(item.name, cval);
                 }
                 continue;
@@ -1040,11 +1059,9 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
                 // there even if that record is short too (SAS 9.4: `$10.` over
                 // `ab`/`cd`/`efghijklmnop` reads `cd`, then `efghijklmn`); only a
                 // short LAST record is a lost card.
-                const lost = s + w > effLen(li, line) and li + 1 >= lines.len;
-                if (s + w > effLen(li, line) and li + 1 < lines.len) {
-                    li += 1;
-                    hi = @max(hi, li);
-                    flowNote(pdv, lines, li);
+                const short = s + w > effLen(li, line);
+                const lost = short and !try flowToNextRecord(pdv, lines, &li, &hi, cursor);
+                if (short and !lost) {
                     line = lines[li];
                     fields = std.mem.tokenizeAny(u8, line, " \t");
                     s = 0;
@@ -1068,7 +1085,7 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
                 // quotes, $HEX decodes hex pairs; any other reads verbatim. Shared
                 // with the INPUT() function path (functions.zig).
                 const nm = informatName(item.informat orelse "");
-                const out = try format.charInformat(pdv.arena, nm, trimmed);
+                const out = try format.charInformat(pdv.value_arena orelse pdv.arena, nm, trimmed);
                 try pdv.set(item.name, .{ .str = out });
                 continue;
             }
@@ -1109,11 +1126,9 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
                 // there even if that record is short too (SAS 9.4: `$10.` over
                 // `ab`/`cd`/`efghijklmnop` reads `cd`, then `efghijklmn`); only a
                 // short LAST record is a lost card.
-                const lost = s + w > effLen(li, line) and li + 1 >= lines.len;
-                if (s + w > effLen(li, line) and li + 1 < lines.len) {
-                    li += 1;
-                    hi = @max(hi, li);
-                    flowNote(pdv, lines, li);
+                const short = s + w > effLen(li, line);
+                const lost = short and !try flowToNextRecord(pdv, lines, &li, &hi, cursor);
+                if (short and !lost) {
                     line = lines[li];
                     fields = std.mem.tokenizeAny(u8, line, " \t");
                     s = 0;
@@ -1136,18 +1151,18 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
                 const partial = missover and seg.len > 0 and s + w > effLen(li, line);
                 // BZ gets the raw field (blanks→zeros, see branch comment);
                 // everything else trims leading/trailing blanks.
-                const numf = if (eqi(numnm, "bz")) try cardPad(pdv.arena, seg, effLen(li, line), s, w) else std.mem.trim(u8, seg, " ");
+                const numf = if (eqi(numnm, "bz")) try cardPad(pdv.value_arena orelse pdv.arena, seg, effLen(li, line), s, w) else std.mem.trim(u8, seg, " ");
                 const nval = if (partial) Value.missing else readNum(item.informat, numf);
                 // NOTE-inputinvalidnote: the informat-nonconformance case too
                 // (`notadate!!` under mmddyy10.) — p.518's second definition.
-                if (!partial and nval.isMissing()) try noteInvalidNum(pdv, numf, item.suppress, li + 1, s + 1);
+                if (!partial and nval.isMissing()) try noteInvalidNum(pdv, numf, item.suppress, inputLine(cursor, li), s + 1);
                 try pdv.set(item.name, nval);
                 continue;
             }
         }
         // ── list mode: next whitespace token, spilling onto later lines ───────
         var tok = fields.next();
-        while (tok == null and flowToNextRecord(pdv, lines, &li, &hi)) {
+        while (tok == null and try flowToNextRecord(pdv, lines, &li, &hi, cursor)) {
             fields = std.mem.tokenizeAny(u8, lines[li], " \t");
             tok = fields.next();
         }
@@ -1169,7 +1184,7 @@ pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const 
             const v: Value = if (tok) |t| readNum(item.informat, t) else Value.missing;
             // NOTE-inputinvalidnote (p.518): invalid numeric token → NOTE + _ERROR_
             if (tok) |t| if (v.isMissing())
-                try noteInvalidNum(pdv, t, item.suppress, li + 1, fields.index - t.len + 1);
+                try noteInvalidNum(pdv, t, item.suppress, inputLine(cursor, li), fields.index - t.len + 1);
             try pdv.set(item.name, v);
         }
         // STAT-INPUT-001: after a list read SAS leaves the pointer one column
@@ -1239,7 +1254,7 @@ fn listReadsChar(pdv: *const Pdv, item: ast.InputItem) bool {
 /// ponytail: `@n`/`+n` land the cursor mid-record and the field scanner resumes
 ///   there — landing exactly ON a delimiter reads an empty field under DSD; SAS's
 ///   exact landing semantics for that edge are unpinned (no oracle).
-fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8, start: usize, d: []const u8, dsd: bool, missover: bool, pos: ?*usize) !ListRead {
+fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8, start: usize, d: []const u8, dsd: bool, missover: bool, pos: ?*usize, cursor: ?*Cursor) !ListRead {
     var eof = false;
     var li = start;
     var hi = start; // high-water mark — a backward #n leaves li < hi (BUG-inputlinehighwater)
@@ -1332,7 +1347,7 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
             } else {
                 _ = try pdv.define(item.name, .num);
                 const cv = parseNum(val);
-                if (cv.isMissing() and val.len > 0) try noteInvalidNum(pdv, val, item.suppress, li + 1, fpos + 1);
+                if (cv.isMissing() and val.len > 0) try noteInvalidNum(pdv, val, item.suppress, inputLine(cursor, li), fpos + 1);
                 try pdv.set(item.name, cv);
             }
             continue;
@@ -1346,10 +1361,7 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
                 // past its end flows for an EXTERNAL file (`1,2,AB` / `3,4,ABCDE`
                 // → `3,4,A`, one observation) but reads short on DATALINES (→
                 // `AB`, two observations).
-                if (fpos < line.len and fpos + w > line.len and li + 1 < lines.len and !card_image) {
-                    li += 1;
-                    hi = @max(hi, li);
-                    flowNote(pdv, lines, li);
+                if (fpos < line.len and fpos + w > line.len and !card_image and try flowToNextRecord(pdv, lines, &li, &hi, cursor)) {
                     line = lines[li];
                     fpos = 0;
                 } else if (fpos < line.len and fpos + w > line.len and !card_image) {
@@ -1357,10 +1369,7 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
                     // 0 observations); only FLOWOVER acts on eof.
                     eof = true;
                 }
-                while (fpos >= line.len and li + 1 < lines.len) {
-                    li += 1;
-                    hi = @max(hi, li);
-                    flowNote(pdv, lines, li);
+                while (fpos >= line.len and try flowToNextRecord(pdv, lines, &li, &hi, cursor)) {
                     line = lines[li];
                     fpos = 0;
                 }
@@ -1388,25 +1397,25 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
                 if (item.type == .char) {
                     _ = try pdv.define(item.name, .char);
                     format.checkCharInformat(informatName(inf));
-                    const out = try format.charInformat(pdv.arena, informatName(inf), charField(item.informat, seg, " \t"));
+                    const out = try format.charInformat(pdv.value_arena orelse pdv.arena, informatName(inf), charField(item.informat, seg, " \t"));
                     try pdv.set(item.name, .{ .str = out });
                 } else {
                     _ = try pdv.define(item.name, .num);
                     const numf = if (eqi(informatName(inf), "bz")) seg else std.mem.trim(u8, seg, " ");
                     const nv = readNum(item.informat, numf);
-                    if (nv.isMissing()) try noteInvalidNum(pdv, numf, item.suppress, li + 1, s + 1);
+                    if (nv.isMissing()) try noteInvalidNum(pdv, numf, item.suppress, inputLine(cursor, li), s + 1);
                     try pdv.set(item.name, nv);
                 }
                 continue;
             }
         };
-        while (fpos > line.len and flowToNextRecord(pdv, lines, &li, &hi)) {
+        while (fpos > line.len and try flowToNextRecord(pdv, lines, &li, &hi, cursor)) {
             line = lines[li];
             fpos = 0;
         }
         if (fpos > line.len) eof = true; // no record left — caller ends the step (p.178)
         const fstart = fpos;
-        const field = try nextDelimField(pdv.arena, line, &fpos, d, dsd);
+        const field = try nextDelimField(pdv.value_arena orelse pdv.arena, line, &fpos, d, dsd);
         if (listReadsChar(pdv, item)) {
             const slot = try pdv.define(item.name, .char);
             const val = listCharValue(pdv, slot, item.informat, field); // BUG-inputlistlen / BUG-coloninformatwidth
@@ -1414,7 +1423,7 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
         } else {
             _ = try pdv.define(item.name, .num);
             const dv = if (field.len > 0) readNum(item.informat, field) else Value.missing;
-            if (field.len > 0 and dv.isMissing()) try noteInvalidNum(pdv, field, item.suppress, li + 1, fstart + 1);
+            if (field.len > 0 and dv.isMissing()) try noteInvalidNum(pdv, field, item.suppress, inputLine(cursor, li), fstart + 1);
             try pdv.set(item.name, dv);
         }
     }

@@ -10,12 +10,13 @@ import random
 import shutil
 import sqlite3
 import subprocess
-from statistics import median
+from statistics import median, stdev, variance
 import sys
 import tempfile
 
 import check_group_query
-from engine_queries import (COMPLEX, COMPLEX_PERF, ENGINE_ONLY, FIXED, NESTED,
+import check_infile
+from engine_queries import (Case, Remerge, COMPLEX, COMPLEX_PERF, ENGINE_ONLY, FIXED, NESTED,
                             NESTED_PERF, RANGE_CASES, RANGE_PERF, SCALE, generated, generated_range, setup)
 from engine_verify import dataset, reference, verify
 
@@ -65,6 +66,175 @@ def check_complex(exe, seed):
                 verify(folder, exe, case, kib, answer)
             count += 1
     print(f"{count} compound, correlated and expression queries matched")
+
+
+def check_calculated(exe, seed):
+    """Compare SAS-only clauses with independent SQL or Python equivalents."""
+    rng = random.Random(f"{seed}/calculated")
+    factor = rng.choice([2, 3, 7])
+    offset = rng.randint(1, 5)
+    divisor = rng.choice([3, 5, 7])
+    expr = f"qty*{factor}+{offset}"
+    cases = [
+        (Case("case_alias", f"""select id,{expr} as f,
+            case when calculated f>15 then 1 else 0 end as g from o.lines order by id"""),
+         f"select id,{expr},case when {expr}>15 then 1 else 0 end from o.lines order by id"),
+        (Case("row_having", f"""select id,{expr} as qty from o.lines
+            where flag=1 having calculated qty>15 and qty<11 order by id"""),
+         f"select id,{expr} from o.lines where flag=1 and {expr}>15 and qty<11 order by id"),
+        (Case("rename", "select id,qty as f from o.lines where calculated f=3 order by id"),
+         "select id,qty from o.lines where qty=3 order by id"),
+        (Case("order_case", f"""select id,{expr} as f from o.lines
+            order by case when calculated f>15 then 0 else 1 end,id"""),
+         f"select id,{expr} from o.lines order by case when {expr}>15 then 0 else 1 end,id"),
+        (Case("summary_shadow", """select k,sum(qty) as qty,calculated qty+1 as g
+            from o.lines group by k order by k"""),
+         "select k,sum(qty),sum(qty)+1 from o.lines group by k order by k"),
+    ]
+    for term in ["calculated f+0", f"mod(2*calculated f,{divisor})"]:
+        expected = term.replace("calculated f", f"({expr})")
+        case = Remerge("compound_key", f"""select {expr} as f,count(*) as n
+            from o.lines group by {term} order by f""",
+            reference_sql=f"select {expr} as f,count(*) over(partition by {expected}) from o.lines order by f")
+        cases.append((case, case.reference_sql))
+    chained = Remerge("chained_key", f"""select id,{expr} as f,calculated f*2 as g,count(*) as n
+        from o.lines group by mod(calculated g,{divisor}) order by id""",
+        reference_sql=f"""select id,{expr},({expr})*2,
+            count(*) over(partition by mod(({expr})*2,{divisor})) from o.lines order by id""")
+    cases.append((chained, chained.reference_sql))
+    cases.append((Case("calculated_exists", """select id,qty as f from o.lines
+        where calculated f=3 and exists (select cid from o.buyers where cid=1) order by id"""),
+        "select id,qty from o.lines where qty=3 order by id"))
+    with dataset(exe, 1025, seed) as (folder, db):
+        for case, oracle in cases:
+            answer = reference(db, Case(case.name, oracle))
+            for kib in BUDGETS:
+                verify(folder, exe, case, kib, answer)
+
+        # Include empty, entirely missing and singleton samples. A second
+        # argument plus COUNT(*) forces the compact result spool and replay.
+        stats = """n(distinct amt) as a,freq(unique amt) as b,std(distinct amt) as s,
+                   var(distinct amt) as v,stderr(distinct amt) as e,css(distinct amt) as c,
+                   cv(distinct amt) as cvx,t(distinct amt) as tx"""
+        for predicate in ["", " where amt is null", " where id=1", " where id<0"]:
+            values = [x for x, in db.execute("select distinct amt from o.lines" + predicate) if x is not None]
+            n = len(values)
+            sd = stdev(values) if n > 1 else None
+            var = variance(values) if n > 1 else None
+            se = sd / n**0.5 if n > 1 else None
+            mean = sum(values) / n if n else None
+            css = sum((x - mean)**2 for x in values) if n else None
+            expected = (n, n, sd, var, se, css, 100 * sd / mean if sd and mean else None,
+                        mean / se if se else None)
+            for replay in (False, True):
+                extra = ",count(*) as total,count(distinct tag) as tags" if replay else ""
+                case = Case("distinct_moments", f"select {stats}{extra} from o.lines{predicate}")
+                counts = db.execute("select count(*),count(distinct tag) from o.lines" + predicate).fetchone() if replay else ()
+                row = expected + counts
+                for kib in BUDGETS:
+                    verify(folder, exe, case, kib, (len(row), [row]), tolerance=1e-11)
+
+        job = folder / "forward.sas"
+        for sql, message in [
+            ("select id,calculated f+1 as g,qty*2 as f from o.lines", "CALCULATED column f is not yet defined"),
+            ("select qty as f,count(*) as n from o.lines group by calculated bad+1",
+             "Cannot resolve CALCULATED column in GROUP BY"),
+        ]:
+            for kib in (0, 256):
+                job.write_text(f"libname o '.'; options memsize={kib}k; proc sql; {sql}; quit;\n")
+                result = subprocess.run([exe, "--work-dir", ".", job.name], cwd=folder,
+                                        capture_output=True, text=True, timeout=30)
+                if result.returncode != 1 or message not in result.stderr or result.stdout:
+                    raise ValueError(f"invalid CALCULATED reference in {sql}: {result.stderr[:500]}")
+    with dataset(exe, 8193, seed) as (folder, db):
+        grouped = Case("distinct_replay", """select flag,count(*) as rows_in,avg(distinct amt) as m,
+            std(distinct amt) as s,var(unique amt) as v,n(distinct tag) as tags
+            from o.lines group by flag order by flag""")
+        answer = []
+        for key, count, tags in db.execute("select flag,count(*),count(distinct tag) from o.lines group by flag order by flag"):
+            values = [x for x, in db.execute(
+                "select distinct amt from o.lines where flag=? and amt is not null", (key,))]
+            answer.append((key, count, sum(values)/len(values), stdev(values), variance(values), tags))
+        for kib in BUDGETS:
+            metrics = verify(folder, exe, grouped, kib, (6, answer), tolerance=1e-11)
+            if kib == 256 and not metrics["distinct_write"]:
+                raise ValueError("expected the distinct moments sort to spill")
+
+    print("Calculated aliases and distinct moments matched at all budgets")
+
+
+def check_call_order(exe):
+    # Force a physical batch boundary. WHERE skips every third input,
+    # and the conditional LAG2 advances only on the remaining odd IDs.
+    for n in (1023, 1024, 1025):
+        expected = ["ID", "PREV", "PREV2", "DELTA"]
+        prev, odds = None, []
+        for ident in range(1, n + 1):
+            if ident % 3 == 0:
+                continue
+            prev2 = None
+            if ident % 2:
+                prev2 = odds[-2] if len(odds) == 2 else None
+                odds = [*odds[-1:], ident]
+            delta = None if prev is None else ident - prev
+            expected.extend("." if v is None else str(v) for v in (ident, prev, prev2, delta))
+            prev = ident
+        for kib in BUDGETS[1:]:
+            with tempfile.TemporaryDirectory(dir=".zig-cache") as tmp:
+                job = Path(tmp) / "order.sas"
+                job.write_text(f"""data have; do ID=1 to {n}; output; end; run;
+options memsize={kib}k;
+data want;
+  set have;
+  where mod(ID,3) ne 0;
+  PREV=lag(ID);
+  if mod(ID,2)=1 then PREV2=lag2(ID);
+  DELTA=dif(ID);
+run;
+options memsize=max;
+proc print data=want noobs; run;
+""")
+                result = subprocess.run([exe, "--work-dir", ".", job.name], cwd=tmp,
+                                        env=dict(os.environ, OPENSAS_PLAN="1", OPENSAS_REQUIRE_ENGINE="1"),
+                                        capture_output=True, text=True, timeout=30)
+            plans = [line for line in result.stderr.splitlines() if line.startswith("OPENSAS_PLAN ")]
+            selected = n - n // 3
+            stats = f"rows={n} selected={selected} batches={(n + 1023) // 1024} output={selected} limit={kib * 1024} "
+            if (result.returncode or result.stdout.split() != expected or len(plans) != 1
+                    or "op=data eval=ordered" not in plans[0] or stats not in plans[0]):
+                raise ValueError(f"DATA queue mismatch at {n} rows, {kib} KiB\n{result.stderr[:1000]}")
+    print("Ordered DATA queues matched across 1023/1024/1025 rows at both budgets")
+
+
+def check_failed_replacement(exe):
+    # Two numeric columns overflow the staging buffer well before the
+    # last input breaks BY order. Neither a retry nor a prefix is safe.
+    program = """options nosyntaxcheck;
+data src;
+  do i=1 to 5000;
+    x=i;
+    if i=5000 then x=0;
+    output;
+  end;
+run;
+data dest; x=17; run;
+options memsize=256k;
+data dest; set src; by x; if i=1 then put 'MARKER'; run;
+options memsize=max;
+data _null_; set dest; put x=; run;
+"""
+    with tempfile.TemporaryDirectory(dir=".zig-cache") as tmp:
+        job = Path(tmp) / "failure.sas"
+        job.write_text(program)
+        result = subprocess.run([exe, "--work-dir", ".", job.name], cwd=tmp,
+                                env=dict(os.environ, OPENSAS_PLAN="1", OPENSAS_REQUIRE_ENGINE="1"),
+                                capture_output=True, text=True, timeout=30)
+    lines = result.stderr.splitlines()
+    if (result.returncode != 1 or lines.count("MARKER") != 1
+            or [line for line in lines if line.startswith("x=")] != ["x=17"]
+            or result.stderr.count("BY variables are not properly sorted") != 1
+            or "fallback=" in result.stderr):
+        raise ValueError(f"Failed WORK replacement replayed or changed output\n{result.stderr[:1000]}")
 
 
 def check_listing(exe):
@@ -325,6 +495,10 @@ def main():
         if args.only is not None:
             return
         check_complex(args.exe, args.seed)
+        check_calculated(args.exe, args.seed)
+        check_call_order(args.exe)
+        check_infile.check(args.exe, args.seed)
+        check_failed_replacement(args.exe)
         check_listing(args.exe)
         check_nested(args.exe)
         with tempfile.TemporaryDirectory(dir=cache) as tmp:

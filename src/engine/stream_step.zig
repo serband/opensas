@@ -2,62 +2,71 @@
 //! The existing executor still compiles the schema and runs the SAS program.
 const std = @import("std");
 const sas = @import("sas");
+const rules = @import("expression_rules.zig");
 const Error = sas.diag.Error;
 const Dataset = sas.dataset.Dataset;
 const Pdv = sas.pdv.Pdv;
 const Token = sas.lexer.Token;
 const eqi = std.ascii.eqlIgnoreCase;
 
+pub const Source = union(enum) { dataset: []const u8, infile };
+pub const Table = struct { source: sas.engine.batch.Source, descriptor: *Dataset };
+
 /// Check spelling as well as the AST. The parser can lower unsupported
 /// instructions to inert nodes, and SET options need their own read rules.
-pub fn sourceName(body: []const Token) ?[]const u8 {
-    var name: ?[]const u8 = null;
+pub fn sourceOf(body: []const Token) ?Source {
+    var source: ?Source = null;
     for (body, 0..) |t, i| {
         if (i > 0 and body[i - 1].tag != .semicolon) continue;
         if (t.tag == .semicolon or t.tag == .eof) continue;
         if (t.tag != .name) return null;
         if (i + 1 < body.len and (body[i + 1].tag == .eq or body[i + 1].tag == .plus)) continue;
+        if (eqi(t.text, "infile")) {
+            if (source != null) return null;
+            source = .infile;
+            continue;
+        }
+        if (eqi(t.text, "input")) {
+            if (source == null or source.? != .infile) return null;
+            continue;
+        }
         if (eqi(t.text, "set")) {
-            if (name != null or i + 2 >= body.len or body[i + 1].tag != .name) return null;
+            if (source != null or i + 2 >= body.len or body[i + 1].tag != .name) return null;
             var j = i + 2;
             while (j < body.len and body[j].tag != .semicolon) : (j += 3) {
                 if (j + 2 >= body.len or (!eqi(body[j].text, "end") and !eqi(body[j].text, "nobs")) or
                     body[j + 1].tag != .eq or body[j + 2].tag != .name) return null;
             }
             if (j == body.len) return null;
-            name = body[i + 1].text;
+            source = .{ .dataset = body[i + 1].text };
             continue;
         }
         for ([_][]const u8{ "if", "else", "do", "end", "by", "put", "putlog", "output", "delete", "keep", "drop", "rename", "retain", "length", "label", "format", "informat", "where", "run" }) |keyword| {
             if (eqi(t.text, keyword)) break;
         } else return null;
     }
-    return name;
+    return source;
 }
 
 // Stateful queues run only inside the ordered program, never while
 // looking ahead for a WHERE match or initializing a retained variable.
-fn local(e: *const sas.ast.Expr, queues: bool) bool {
+fn local(e: *const sas.ast.Expr, context: rules.Context) bool {
     switch (e.*) {
         .num, .str, .missing, .variable => return true,
         .array_ref => return false,
-        .unary => |u| return local(u.operand, queues),
-        .binary => |b| return local(b.lhs, queues) and local(b.rhs, queues),
+        .unary => |u| return local(u.operand, context),
+        .binary => |b| return local(b.lhs, context) and local(b.rhs, context),
         .call => |c| {
-            for (c.args) |*arg| if (!local(arg, queues)) return false;
-            if (queues and (sas.functions.queueDepth(c.name, "lag") != null or sas.functions.queueDepth(c.name, "dif") != null)) return true;
-            for ([_][]const u8{ "abs", "ceil", "floor", "int", "max", "mean", "min", "missing", "mod", "round", "sqrt", "sum", "length", "lowcase", "strip", "substr", "upcase", "__assignc" }) |name| {
-                if (eqi(c.name, name)) return true;
-            }
-            return false;
+            for (c.args) |*arg| if (!local(arg, context)) return false;
+            return rules.lookup(c.name, context) != null;
         },
     }
 }
 
 fn allowed(s: sas.ast.Stmt) bool {
     return switch (s) {
-        .assign => |x| local(x.value, true),
-        .if_ => |x| local(x.cond, true) and (x.then_branch == null or allowed(x.then_branch.?.*)) and
+        .assign => |x| local(x.value, .data_row),
+        .if_ => |x| local(x.cond, .data_row) and (x.then_branch == null or allowed(x.then_branch.?.*)) and
             (x.else_branch == null or allowed(x.else_branch.?.*)),
         .do_ => |block| blk: {
             if (block.header != .simple) break :blk false;
@@ -67,7 +76,7 @@ fn allowed(s: sas.ast.Stmt) bool {
         .put => |items| blk: {
             for (items) |item| switch (item) {
                 .array_elem, .hold => break :blk false,
-                .col_expr => |e| if (!local(e, true)) break :blk false,
+                .col_expr => |e| if (!local(e, .data_row)) break :blk false,
                 else => {},
             };
             break :blk true;
@@ -78,19 +87,32 @@ fn allowed(s: sas.ast.Stmt) bool {
     };
 }
 
-pub fn supported(program: sas.ast.Program, name: []const u8) bool {
+pub fn supported(program: sas.ast.Program, source: Source) bool {
+    var file = false;
     var seen = false;
     for (program) |s| switch (s) {
         .set => |names| {
-            if (seen or names.len == 0 or !eqi(name, names[0])) return false;
+            if (source != .dataset or seen or names.len == 0 or !eqi(source.dataset, names[0])) return false;
             for (names[1..]) |opt| if (!std.mem.startsWith(u8, opt, "\x00end=") and !std.mem.startsWith(u8, opt, "\x00nobs=")) return false;
             seen = true;
         },
-        .where_ => |e| if (!local(e, false)) return false,
-        .retain => |items| for (items) |item| {
-            if (item.init) |v| if (!local(v, false)) return false;
+        .infile => |inf| {
+            if (source != .infile or file or inf.inline_data or inf.pad) return false;
+            file = true;
         },
-        .by, .length_pos, .drop, .keep, .rename, .format, .informat, .null_stmt => {},
+        .input => |items| {
+            // One unconditional INPUT per iteration. Record pointers,
+            // held buffers and array subscripts need a different lifetime.
+            if (!file or seen) return false;
+            for (items) |it| if (it.name.len == 0 or it.arr_index != null or it.col_expr != null) return false;
+            seen = true;
+        },
+        .where_ => |e| if (source != .dataset or !local(e, .data_where)) return false,
+        .by => if (source != .dataset) return false,
+        .retain => |items| for (items) |item| {
+            if (item.init) |v| if (!local(v, .retain_init)) return false;
+        },
+        .length_pos, .drop, .keep, .rename, .format, .informat, .null_stmt => {},
         else => if (!seen or !allowed(s)) return false,
     };
     return seen;
@@ -99,10 +121,51 @@ pub fn supported(program: sas.ast.Program, name: []const u8) bool {
 const batch = sas.engine.batch;
 pub const Result = struct { rows_in: usize, rows_out: usize, batches: usize, selected: usize };
 
+// A RETAIN, an earlier branch or a character LAG can leave a numeric
+// placeholder in the compiled PDV. The interpreter can correct a guessed
+// type on first assignment. A fixed-width writer cannot change its schema.
+fn rowType(pdv: *const Pdv, e: *const sas.ast.Expr) ?sas.pdv.VarType {
+    return switch (e.*) {
+        .num, .missing, .unary => .num,
+        .str => .char,
+        .binary => |b| if (b.op == .concat) .char else .num,
+        .variable => |name| if (pdv.indexOf(name)) |i| pdv.vars.items[i].type else .num,
+        .array_ref => null,
+        .call => |c| {
+            const rule = rules.lookup(c.name, .data_row) orelse return null;
+            return switch (rule.result) {
+                .numeric => .num,
+                .character => .char,
+                .like_argument => if (c.args.len > 0) rowType(pdv, &c.args[0]) else null,
+            };
+        },
+    };
+}
+
+fn stableAssignments(pdv: *const Pdv, stmt: sas.ast.Stmt) bool {
+    switch (stmt) {
+        .assign => |x| {
+            const v = pdv.vars.items[pdv.indexOf(x.target) orelse return false];
+            if (v.guessed and rowType(pdv, x.value) != v.type) return false;
+        },
+        .if_ => |x| {
+            if (x.then_branch) |b| if (!stableAssignments(pdv, b.*)) return false;
+            if (x.else_branch) |b| if (!stableAssignments(pdv, b.*)) return false;
+        },
+        .do_ => |block| for (block.body) |child| if (!stableAssignments(pdv, child)) return false,
+        else => {},
+    }
+    return true;
+}
+
 const Transfer = struct {
     io: std.Io,
     d: *sas.diag.Diagnostics,
-    input: batch.Rows,
+    table: ?Table,
+    projection: ?batch.Projection = null,
+    program: sas.ast.Program,
+    scan: ?batch.Scan = null,
+    input: batch.Rows = undefined,
     allocator: std.mem.Allocator,
     cells: []sas.Value,
     filter: Pdv,
@@ -114,7 +177,6 @@ const Transfer = struct {
     selected: usize = 0,
     rows: usize = 0,
     checked: usize,
-    declined: bool = false,
 
     fn problem(self: *Transfer, e: anyerror) Error {
         if (e == error.OutOfMemory) return error.OutOfMemory;
@@ -146,57 +208,62 @@ const Transfer = struct {
         return null;
     }
 
-    fn start(self: *Transfer, ds: *const Dataset) Error!void {
-        if (self.writer != null) return;
-        // The ordinary writer infers an unknown width from all observations.
-        // Decline before opening a temporary output, never truncate a value.
-        self.declined = ds.columns.items.len == 0;
-        for (ds.columns.items) |c| {
-            if (c.type == .char and (c.len orelse 0) == 0) self.declined = true;
+    fn admit(ctx: *anyopaque, ds: *const Dataset, pdv: *const Pdv) Error!bool {
+        const self: *Transfer = @ptrCast(@alignCast(ctx));
+        if (self.target != null) {
+            if (sas.engine.work.rowWidth(ds) == null) return false;
+            for (self.program) |stmt| if (!stableAssignments(pdv, stmt)) return false;
         }
-        if (self.declined) return error.ExecError;
-        self.writer = sas.engine.output.Writer.open(self.budget, self.io, self.target.?, ds) catch |e| return self.problem(e);
-        self.raw = try self.allocator.alloc(u8, self.writer.?.width);
+        // From here on a resource or I/O failure is terminal. Even an
+        // empty result needs a writer for its descriptor.
+        if (self.table) |table| {
+            self.scan = batch.Scan.open(self.budget, table.source, self.projection.?, .all, 1024) catch |e| {
+                if (e == error.MemoryBudgetTooSmall) return self.d.fail(error.ExecError, 0, "MEMSIZE={d} is too small for DATA step batches", .{self.budget.limit});
+                return self.problem(e);
+            };
+            self.input = .{ .scan = &self.scan.? };
+        }
+        if (self.target) |target| {
+            self.writer = sas.engine.output.Writer.open(self.budget, self.io, target, ds) catch |e| return self.problem(e);
+            self.raw = try self.allocator.alloc(u8, self.writer.?.width);
+        }
+        return true;
     }
 
     fn append(ctx: *anyopaque, ds: *const Dataset, pdv: *const Pdv, names: []const []const u8) Error!void {
         const self: *Transfer = @ptrCast(@alignCast(ctx));
         if (self.target == null) return;
-        try self.start(ds);
         sas.engine.work.pack(ds, pdv, names, self.raw) catch |e| return self.problem(e);
         self.writer.?.writeRawRow(self.raw) catch |e| return self.problem(e);
     }
 };
 
-pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, source: batch.Source, input: *Dataset, out: *Dataset, target: ?sas.engine.output.Target, program: sas.ast.Program, declared: []const sas.exec.DeclVar, budget: *sas.engine.Budget) (Error || error{Fallback})!?Result {
+pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, table: ?Table, out: *Dataset, target: ?sas.engine.output.Target, program: sas.ast.Program, declared: []const sas.exec.DeclVar, budget: *sas.engine.Budget) (Error || error{Fallback})!?Result {
     var lib = sas.exec.Library.init(a);
     lib.diags = d;
-    try lib.putInput(input.name, input);
+    if (table) |t| try lib.putInput(t.descriptor.name, t.descriptor);
     var pdv = Pdv.init(a);
     var ev = sas.eval.Evaluator{ .arena = a, .pdv = &pdv, .diags = d, .call_fn = &sas.functions.dispatch };
     var ex = sas.exec.Executor.init(a, &pdv, d, &ev, &lib);
     ex.declared = declared;
     const alloc = budget.allocator();
-    const columns = try alloc.alloc(usize, input.columns.items.len);
+    const count = if (table) |t| t.descriptor.columns.items.len else 0;
+    const columns = try alloc.alloc(usize, count);
     defer alloc.free(columns);
     for (columns, 0..) |*col, i| col.* = i;
-    const schema = batch.fileSchema(alloc, source, columns) catch |e| {
+    const schema = if (table) |t| batch.fileSchema(alloc, t.source, columns) catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return d.fail(error.ExecError, 0, "DATA step input schema failed ({t})", .{e});
-    };
-    defer alloc.free(schema);
-    var scan = batch.Scan.open(budget, source, .{ .columns = columns, .schema = schema }, .all, 1024) catch |e| {
-        if (e == error.OutOfMemory) return error.OutOfMemory;
-        if (e == error.MemoryBudgetTooSmall) return d.fail(error.ExecError, 0, "MEMSIZE={d} is too small for DATA step batches", .{budget.limit});
-        return d.fail(error.ExecError, 0, "DATA step scan failed ({t})", .{e});
-    };
-    defer scan.batch.deinit();
+    } else null;
+    defer if (schema) |cols| alloc.free(cols);
     var tx = Transfer{
         .io = io,
         .d = d,
-        .input = .{ .scan = &scan },
+        .table = table,
+        .projection = if (schema) |cols| .{ .columns = columns, .schema = cols } else null,
+        .program = program,
         .allocator = alloc,
-        .cells = try alloc.alloc(sas.Value, input.columns.items.len),
+        .cells = try alloc.alloc(sas.Value, count),
         .filter = Pdv.init(a),
         .scratch = std.heap.ArenaAllocator.init(alloc),
         .target = target,
@@ -204,13 +271,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, source: b
         .checked = d.count(),
     };
     defer alloc.free(tx.cells);
+    defer if (tx.scan) |*scan| scan.batch.deinit();
     defer alloc.free(tx.raw);
     defer tx.scratch.deinit();
     defer if (tx.writer) |*w| w.deinit(io);
-    for (input.columns.items, 0..) |c, i| {
+    if (table) |t| for (t.descriptor.columns.items, 0..) |c, i| {
         if (try tx.filter.define(c.name, c.type) != i) return tx.problem(error.DuplicateColumn);
         if (c.len) |len| tx.filter.vars.items[i].len = len;
-    }
+    };
     ev.queue_allocator = alloc;
     defer {
         var queues = ev.lag.valueIterator();
@@ -219,24 +287,32 @@ pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, source: b
             q.deinit(alloc);
         }
     }
-    ex.nobs_total = source.count();
-    ex.stream = .{ .scratch = alloc, .context = &tx, .next = Transfer.next, .append = Transfer.append };
+    if (table) |t| ex.nobs_total = t.source.count() else ex.io = io;
+    ex.stream = .{ .scratch = alloc, .context = &tx, .admit = Transfer.admit, .next = Transfer.next, .append = Transfer.append };
     d.beginPut(&ex.log);
     ex.run(program, out) catch |e| {
-        d.endPut() catch {};
-        if (tx.declined) return error.Fallback;
+        try d.endPut();
         return e;
     };
     try d.endPut();
+    if (ex.stream.?.declined) {
+        std.debug.assert(tx.scan == null and tx.writer == null);
+        return error.Fallback;
+    }
     if (d.hasStepErrors()) return null;
-    if (tx.rows != source.count()) return tx.problem(error.IncompleteRead);
-    std.debug.assert(input.rowCount() == 0 and out.rowCount() == 0);
-    if (target == null) return .{ .rows_in = tx.rows, .rows_out = 0, .batches = scan.batches, .selected = tx.selected };
-    // An empty result still has its full descriptor.
-    tx.start(out) catch |e| {
-        if (tx.declined) return error.Fallback;
-        return e;
+    if (table) |t| {
+        if (tx.rows != t.source.count()) return tx.problem(error.IncompleteRead);
+        std.debug.assert(t.descriptor.rowCount() == 0);
+    } else {
+        tx.rows = ex.stream.?.records_read;
+        tx.selected = ex.stream.?.inputs;
+    }
+    std.debug.assert(out.rowCount() == 0);
+    if (tx.writer) |*w| w.finish(false) catch |e| return tx.problem(e);
+    return .{
+        .rows_in = tx.rows,
+        .rows_out = if (tx.writer) |w| w.rows_written else 0,
+        .batches = if (tx.scan) |scan| scan.batches else 0,
+        .selected = tx.selected,
     };
-    tx.writer.?.finish(false) catch |e| return tx.problem(e);
-    return .{ .rows_in = tx.rows, .rows_out = tx.writer.?.rows_written, .batches = scan.batches, .selected = tx.selected };
 }

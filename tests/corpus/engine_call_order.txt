@@ -1,0 +1,7 @@
+Obs   id   x   name   short   prev   cond
+
+  1    1   1   alps   AL         .      .
+  2    2   3   bark   BA         1      .
+  3    3   5   cone   CO         3      .
+  4    4   7   dune   DU         5      3
+  5    5   9   edge   ED         7      .

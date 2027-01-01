@@ -21,6 +21,7 @@ pub const format = @import("format.zig");
 pub const exec = @import("exec.zig");
 pub const dsfns = @import("dsfns.zig");
 pub const engine = @import("engine/root.zig");
+pub const stat_stream = @import("stat/stream.zig");
 pub const normality = @import("stat/normality.zig");
 pub const corr = @import("stat/corr.zig");
 pub const ttest = @import("stat/ttest.zig");
@@ -290,6 +291,7 @@ test {
     _ = @import("stat/genmod.zig");
     _ = @import("stat/genmod_ods.zig");
     _ = @import("stat/class_levels.zig");
+    _ = stat_stream;
     _ = @import("stat/probit.zig");
     _ = @import("stat/sgscatter.zig");
     _ = @import("stat/ttest.zig");

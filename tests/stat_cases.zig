@@ -96,6 +96,125 @@ fn extended(io: std.Io, budget: *sas.engine.Budget, reader: *stats.Reader, mode:
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.Writer.initStreaming(.stdout(), io, &buf);
     const out = &writer.interface;
+    if (std.mem.eql(u8, mode, "selection")) {
+        var rows = try stats.design.Reader.open(budget, reader, .{ .response = 3, .numeric = &.{ 0, 1, 2 } });
+        defer rows.deinit();
+        var opts = stats.model_selection.Options{ .entry = 0.05, .stay = 0.10 };
+        opts.direction = std.meta.stringToEnum(@TypeOf(opts.direction), name) orelse return error.BadArguments;
+        var path = try stats.model_selection.select(&rows, .least_squares, opts);
+        defer path.deinit();
+        for (path.steps.items) |step| {
+            try out.print("S {d} {d} {d}\n", .{ step.index, @intFromBool(step.entered), step.comparison.statistic.? });
+        }
+        var selected = try path.refit(&rows);
+        defer selected.deinit();
+        try out.print("A {d} {d} {d} {d}\n", .{
+            @intFromBool(path.active[0]), @intFromBool(path.active[1]), @intFromBool(path.active[2]), selected.fit.rows,
+        });
+        return out.flush();
+    }
+    if (std.mem.eql(u8, mode, "effects")) {
+        const first = try stats.ClassStore.build(budget, io, reader, .{ .column = 0 });
+        defer first.deinit();
+        const second = try stats.ClassStore.build(budget, io, reader, .{ .column = 1 });
+        defer second.deinit();
+        const classes = [_]stats.design.Effect{ .{ .store = first, .reference = 1 }, .{ .store = second, .reference = 0 } };
+        var rows = try stats.design.Reader.open(budget, reader, .{ .response = 3, .classes = &classes, .interactions = &.{.{ .classes = &classes }} });
+        defer rows.deinit();
+        const live = budget.used;
+        budget.peak = live;
+        var fit = try stats.design.leastSquaresWithOptions(&rows, .{ .covariance = true });
+        defer fit.deinit();
+        if (std.mem.eql(u8, name, "type_iv")) {
+            for (0..2) |i| {
+                const result = try stats.effects.testEffect(&rows, &fit, .type_iv, i);
+                try out.print("V {d} {d} {d}\n", .{ i, result.df, result.ss.? });
+            }
+            try out.print("P {d}\n", .{budget.peak - live});
+            return out.flush();
+        }
+        if (std.mem.eql(u8, name, "gaps")) {
+            for (0..3) |i| {
+                const test_value = try stats.effects.testEffect(&rows, &fit, .type_iii, i);
+                try out.print("G {d} {d} {d}\n", .{ i, test_value.df, test_value.ss.? });
+            }
+            var table = try stats.margins.Margins.init(&rows, &fit, null, 0.05);
+            defer table.deinit();
+            var cells: [12][2]stats.margins.Level = undefined;
+            var levels: [12][]const stats.margins.Level = undefined;
+            for (&cells, &levels, 0..) |*pair, *level, i| {
+                pair.* = .{ .{ .column = 0, .rank = i / 3 }, .{ .column = 1, .rank = i % 3 } };
+                level.* = pair;
+            }
+            var family = try stats.adjustments.Family.init(&table, &levels, .{ .method = .scheffe });
+            defer family.deinit();
+            try out.print("L {d} {d} {d}\n", .{ family.participating, family.count, family.rank });
+            var sidak = try stats.adjustments.Family.init(&table, &levels, .{ .method = .sidak });
+            defer sidak.deinit();
+            for (0..levels.len) |i| {
+                for (i + 1..levels.len) |j| {
+                    const diff = sidak.difference(i, j) catch |err| switch (err) {
+                        error.NonEstimable => continue,
+                        else => return err,
+                    };
+                    try out.print("D {d} {d} {d}\n", .{ diff.raw.estimate, diff.raw.p_value.?, diff.adjusted_p.? });
+                }
+            }
+            try out.print("P {d}\n", .{budget.peak - live});
+            return out.flush();
+        }
+        for ([_]stats.effects.Kind{ .type_i, .type_ii, .type_iii }, 1..) |kind, number| {
+            for (0..3) |i| {
+                const test_value = try stats.effects.testEffect(&rows, &fit, kind, i);
+                try out.print("T {d} {d} {d} {d}\n", .{ number, i, test_value.ss.?, test_value.statistic.? });
+            }
+        }
+        var table = try stats.margins.Margins.init(&rows, &fit, null, 0.05);
+        defer table.deinit();
+        for (0..2) |rank| {
+            const m = try table.mean(&.{.{ .column = 0, .rank = rank }});
+            try out.print("M {d} {d} {d}\n", .{ rank, m.mean, m.se_mean });
+        }
+        try out.print("P {d}\n", .{budget.peak - live});
+        return out.flush();
+    }
+    if (std.mem.eql(u8, mode, "save_model")) {
+        var model = try stats.FittedModel.train(budget, reader, .{ .response = 3, .numeric = &.{2}, .trials = 0 }, .{
+            .glm = .{ .family = .binomial_logit, .information = .observed },
+        });
+        defer model.deinit();
+        return model.save(io, .cwd(), name, .{});
+    }
+    if (std.mem.eql(u8, mode, "score_model")) {
+        var model = try stats.FittedModel.restore(budget, io, .cwd(), name);
+        defer model.deinit();
+        var scorer = try model.bind(reader, 0.05);
+        defer scorer.deinit();
+        while (try scorer.next()) |r| {
+            try out.print("S {d} {d}\n", .{ r.source_number, if (r.prediction) |pred| pred.mean else std.math.nan(f64) });
+        }
+        const c = try model.fit.criteria(.logistic);
+        try out.print("L {d} {d}\n", .{ c.aic, c.bic });
+        return out.flush();
+    }
+    if (std.mem.eql(u8, mode, "influence")) {
+        var rows = try stats.design.Reader.open(budget, reader, .{ .response = 3, .numeric = &.{2} });
+        defer rows.deinit();
+        var fit = try stats.design.leastSquaresWithOptions(&rows, .{ .covariance = true });
+        defer fit.deinit();
+        var pass = try fit.diagnostics(&rows, .reg);
+        defer pass.deinit();
+        var changes: [2]f64 = undefined;
+        while (try pass.next(&changes)) |d| {
+            try out.print("I {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+                d.source_number, d.leverage, d.press_residual.?, d.standardized_pearson.?, d.rstudent.?,
+                d.cookd.?,       d.dffits.?, d.covratio.?,       changes[0],               changes[1],
+            });
+        }
+        const summary = try pass.summary();
+        try out.print("T {d} {d} {d} {d} {d}\n", .{ summary.leverage_sum, summary.press.?, summary.root_mse.?, summary.r_square.?, summary.adjusted_r_square.? });
+        return out.flush();
+    }
     if (std.mem.eql(u8, mode, "glm")) {
         try glmCases(io, budget, reader, out, name);
         return out.flush();
@@ -164,8 +283,11 @@ fn extended(io: std.Io, budget: *sas.engine.Budget, reader: *stats.Reader, mode:
 
 /// The first field holds trials in grouped logistic tests. Other fixtures
 /// use binary outcomes or a positive continuous response.
-fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *std.Io.Writer, name: []const u8) !void {
-    const wide = std.mem.eql(u8, name, "wide");
+fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *std.Io.Writer, request: []const u8) !void {
+    const observed = std.mem.startsWith(u8, request, "observed_");
+    const name = if (observed) request["observed_".len..] else request;
+    const scoring = std.mem.eql(u8, name, "wide_cov");
+    const wide = scoring or std.mem.eql(u8, name, "wide");
     const cross = std.mem.eql(u8, name, "cross");
     const binary = std.mem.eql(u8, name, "binary");
     const family: stats.glm.Family = if (wide or cross or binary) .binomial_logit else if (std.mem.eql(u8, name, "gamma")) .gamma_log else if (std.mem.eql(u8, name, "inverse")) .inverse_gaussian_log else if (std.mem.eql(u8, name, "nb")) .{ .negative_binomial_log = 0.5 } else return error.BadArguments;
@@ -188,10 +310,58 @@ fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *
     // Measure live fit allocations independently of the initial sort.
     const discovery_peak = budget.peak;
     budget.peak = budget.used;
-    var fit = try stats.glm.fit(&reader, .{ .family = family });
+    var fit = try stats.glm.fit(&reader, .{
+        .family = family,
+        .covariance = scoring or cross or observed,
+        .information = if (observed) .observed else .expected,
+    });
     defer fit.deinit();
     if (reader.x.len != 0) return error.UnexpectedDenseRow;
     try out.print("G {d} {d} {d} {d} {d} {d}\n", .{ fit.rows, fit.n, fit.rank, fit.trials orelse 0, fit.deviance.?, fit.criterion.pearson });
     for (fit.beta, fit.se, 0..) |b, se, i| try out.print("V {d} {d} {d}\n", .{ i, b, se });
+    if (observed) {
+        const ic = try fit.criteria(.genmod);
+        var inf = try fit.inference(0.05);
+        defer inf.deinit();
+        try out.print("O {d} {d} {d} {d} {d} {d}\n", .{
+            fit.likelihood.?.full,    ic.aic,                   ic.bic,
+            try inf.covariance(0, 0), try inf.covariance(0, 1), try inf.covariance(1, 1),
+        });
+        return;
+    }
+    if (scoring or cross) {
+        var model = try fit.inference(0.05);
+        defer model.deinit();
+        if (scoring) {
+            // Two different CLASS levels have no edge in the information
+            // pattern, yet both coefficients share the reference variance.
+            try out.print("C {d}\n", .{try model.covariance(1, reader.width - 1)});
+            const score = try model.predictSparse(&.{ .{ .column = 0, .value = 1 }, .{ .column = reader.width - 1, .value = 1 } });
+            try out.print("P {d} {d} {d} {d}\n", .{ score.mean, score.se_eta, score.lower, score.upper });
+        } else {
+            // Intercept, numeric predictor, CLASS level, interaction.
+            const test_result = try model.joint(&.{ 0, 0, 1, 0, 0, 0, 0, 1 }, &.{ 0, 0 });
+            try out.print("W {d} {d}\n", .{ test_result.statistic, test_result.p_value });
+            reader.rewind();
+            while (try reader.nextScore()) |row| {
+                const score = try model.predictSparse(row.entries orelse return error.MissingLevel);
+                try out.print("P {d} {d} {d}\n", .{ row.source_number, score.mean, score.se_eta });
+            }
+        }
+    }
+    if (scoring) {
+        var pass = try fit.diagnostics(&reader, .logistic);
+        defer pass.deinit();
+        const live = budget.used;
+        var saturated: usize = 0;
+        var max_error: f64 = 0;
+        while (try pass.next(null)) |d| {
+            if (d.c == null) saturated += 1;
+            max_error = @max(max_error, @abs(d.leverage - @as(f64, @floatFromInt(fit.rank)) / fit.n));
+        }
+        if (budget.used != live or reader.x.len != 0) return error.UnexpectedDenseRow;
+        const totals = try pass.summary();
+        try out.print("D {d} {d} {d} {d} {d}\n", .{ saturated, max_error, totals.leverage_sum, totals.pearson, totals.deviance });
+    }
     try out.print("B {d} {d} {d} {d}\n", .{ budget.peak, discovery_peak, fit.information_entries, if (levels) |s| s.diskBytes() else 0 });
 }

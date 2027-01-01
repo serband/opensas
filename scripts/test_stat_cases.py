@@ -284,6 +284,49 @@ def check_models(runner, path, seed):
     print(f"Weighted regression and Poisson fits matched, 2048 and 30000 rows peaked at {peaks[0]} engine bytes")
 
 
+def check_influence(runner, path, seed):
+    # Reference changes come from actually deleting and refitting each copy.
+    # Expand FREQ only here, never in the streamed engine.
+    def refit(data):
+        mass = sum(w for x, y, w in data)
+        mx = sum(w*x for x, y, w in data) / mass
+        my = sum(w*y for x, y, w in data) / mass
+        sxx = sum(w*(x-mx)**2 for x, y, w in data)
+        slope = sum(w*(x-mx)*(y-my) for x, y, w in data) / sxx
+        intercept = my - slope*mx
+        sse = sum(w*(y-intercept-slope*x)**2 for x, y, w in data)
+        return intercept, slope, sse / (len(data)-2), mx, my, mass, sxx
+
+    rng = random.Random(seed)
+    for count in (7, 19, 83):
+        # Three distinct predictors ensure every deletion is estimable.
+        rows = [(0, 0, i-1 if i < 3 else rng.randrange(-9, 10), rng.uniform(-4, 8),
+                 rng.randint(1, 3), rng.choice((0.5, 1, 1.5, 2))) for i in range(count)]
+        data = [(x, y, w) for _, _, x, y, f, w in rows for _ in range(f)]
+        a, b, mse, mx, my, mass, sxx = refit(data)
+        sst = sum(w*(y-my)**2 for x, y, w in data)
+        expected, press, start = [], 0, 0
+        for index, (_, _, x, y, f, w) in enumerate(rows, 1):
+            da, db, dmse, _, _, dmass, dsxx = refit(data[:start] + data[start+1:])
+            start += f
+            h = w*(1/mass + (x-mx)**2/sxx)
+            residual = y - a - b*x
+            pr = y - da - db*x
+            press += f*w*pr**2
+            cook = sum(v*(a-da+(b-db)*z)**2 for z, _, v in data) / (2*mse)
+            expected.append(("I", index, h, pr, residual*math.sqrt(w/(mse*(1-h))),
+                             residual*math.sqrt(w/(dmse*(1-h))), cook,
+                             (pr-residual)*math.sqrt(w/(dmse*h)),
+                             (dmse/mse)**2 * mass*sxx/(dmass*dsxx),
+                             (a-da)/math.sqrt(dmse*(1/mass+mx**2/sxx)),
+                             (b-db)/math.sqrt(dmse/sxx)))
+        expected.append(("T", 2, press, math.sqrt(mse), 1-mse*(len(data)-2)/sst,
+                         1-mse*(len(data)-1)/sst))
+        for kib in (64, 8192):
+            compare(invoke(runner, path, rows, kib, "influence", "reg"), expected)
+    print("Weighted REG diagnostics matched independent deletion refits at both budgets")
+
+
 def check_glm(runner, path, seed):
     # Each crossed cell has its own odds. Cell log-odds are independent,
     # so the variance of each contrast is a sum of reciprocal counts.
@@ -299,6 +342,12 @@ def check_glm(runner, path, seed):
         for j, c in enumerate(contrasts):
             expected.append(("V", j, math.fsum(x * b for x, b in zip(c, odds)),
                              math.sqrt(math.fsum(x * x * v for x, v in zip(c, var)))))
+        # Jointly testing CLASS and the interaction is equivalent to two
+        # independent comparisons of logits at the two predictor levels.
+        wald = sum((odds[i+2] - odds[i])**2 / (var[i+2] + var[i]) for i in (0, 1))
+        expected.append(("W", wald, math.exp(-wald/2)))
+        for index, (n, level, x, events, _, _) in enumerate(rows, 1):
+            expected.append(("P", index, events/n, math.sqrt(var[2*level+x])))
         for kib in (96, 8192):
             compare(invoke(runner, path, rows, kib, "glm", "cross")[:-1], expected)
 
@@ -311,6 +360,7 @@ def check_glm(runner, path, seed):
         y = n // 4 + (17 * k + 3) % (n // 2 + 1)
         fixture.append((n, k, 0, y, 1, 1))
     peaks = []
+    scoring_peaks = []
     for reps in (1, 12):
         expected = [("G", size * reps, size * reps, size,
                      sum(row[0] for row in fixture) * reps, 0, 0)]
@@ -329,6 +379,18 @@ def check_glm(runner, path, seed):
             raise AssertionError((tag, peak, discovery, entries, disk))
         peaks.append(int(peak))
         compare(result, expected)
+        result = invoke(runner, path, rows, kib, "glm", "wide_cov")
+        tag, peak, discovery, entries, disk = result.pop()
+        if tag != "B" or int(disk) == 0 or max(int(peak), int(discovery)) > kib * 1024:
+            raise AssertionError((tag, peak, discovery, disk))
+        scoring_peaks.append(int(peak))
+        margin = 1.959963984540054 * math.sqrt(v)
+        compare(result, expected + [("C", v0), ("P", y/n, math.sqrt(v),
+                1/(1+math.exp(margin-b)), 1/(1+math.exp(-margin-b))),
+                ("D", size if reps == 1 else 0, 0, size, 0, 0)])
+    if scoring_peaks[0] != scoring_peaks[1]:
+        raise AssertionError(f"covariance storage grew with observations {scoring_peaks}")
+    print(f"Sparse covariance, scoring and diagnostics used {scoring_peaks[0]} engine bytes at both row counts")
     if peaks[0] != peaks[1]:
         raise AssertionError(f"sparse fit allocation changed with row count {peaks}")
 
@@ -371,6 +433,315 @@ def check_glm(runner, path, seed):
           f"{size} coefficients used {peaks[0]} engine bytes and {entries} matrix entries")
 
 
+def check_persistence(runner, path):
+    # Distinct processes, with the training data overwritten before restore.
+    model = path.with_suffix(".fit")
+    rows = [(10, 0, -2, 2, 2, 2), (12, 0, -1, 4, 1, 3), (10, 0, 0, 3, 2, 1),
+            (10, 0, 1, 7, 1, 2), (12, 0, 2, 9, 1, 1)]
+    compare(invoke(runner, path, rows, 96, "save_model", model), [])
+    new = [(None, 0, x, None, None, None) for x in (-1.5, .25, 3, None)]
+    compare(invoke(runner, path, new, 64, "score_model", model), [
+        ("S", 1, .24364723934731), ("S", 2, .49527370751004),
+        ("S", 3, .84960140569642), ("S", 4, None),
+        ("L", 155.059930477538, 159.668060663946),
+    ])
+    print("New-process scoring matched SAS LOGISTIC INMODEL and fit statistics")
+
+
+def check_observed(runner, path, seed):
+    # Differentiate the full density numerically, independent of the
+    # saturated log likelihood and analytic derivatives used in Zig.
+    rng = random.Random(seed)
+    for name in ("gamma", "inverse", "nb"):
+        rows = [(0, 0, rng.uniform(-2, 2), rng.randint(0 if name == "nb" else 1, 9),
+                 rng.randint(1, 3), rng.randint(1, 4)) for _ in range(41)]
+        n = sum(r[4] for r in rows)
+
+        def loglik(a, b):
+            terms = []
+            for _, _, x, y, f, w in rows:
+                mu = math.exp(a + x * b)
+                if name == "gamma":
+                    ll = (w * math.log(w / mu) - math.lgamma(w)
+                          + (w - 1) * math.log(y) - w * y / mu)
+                elif name == "inverse":
+                    ll = .5 * (math.log(w / (2 * math.pi * y**3))
+                               - w * (y - mu)**2 / (y * mu**2))
+                else:
+                    size = w / .5
+                    ll = (math.lgamma(size+y) - math.lgamma(size) - math.lgamma(y+1)
+                          + size * math.log(size/(size+mu)) + y * math.log(mu/(size+mu)))
+                terms.append(f * ll)
+            return math.fsum(terms)
+
+        for kib in (96, 8192):
+            result = invoke(runner, path, rows, kib, "glm", "observed_" + name)
+            a, b = (float(row[2]) for row in result[1:3])
+            ll = loglik(a, b)
+            compare([result[-1][:4]], [("O", ll, 4 - 2*ll, 2*math.log(n) - 2*ll)])
+            h = .0003
+            aa = (2*ll - loglik(a+h, b) - loglik(a-h, b)) / h**2
+            bb = (2*ll - loglik(a, b+h) - loglik(a, b-h)) / h**2
+            ab = (loglik(a+h, b-h) + loglik(a-h, b+h)
+                  - loglik(a+h, b+h) - loglik(a-h, b-h)) / (4*h**2)
+            det = aa*bb - ab**2
+            got = [float(x) for x in result[-1][4:]]
+            want = [bb/det, -ab/det, aa/det]
+            if len(got) != 3 or not all(math.isclose(x, y, rel_tol=2e-6, abs_tol=2e-8)
+                                        for x, y in zip(got, want)):
+                raise AssertionError((name, seed, kib, got, want))
+    print("Weighted likelihood and observed covariance matched numerical derivatives")
+
+
+def check_effects(runner, path, seed):
+    rng = random.Random(seed)
+    cells = [(a, b) for a in (0, 1) for b in (0, 1)]
+    rows = []
+    for i in range(70):
+        a, b = cells[i % 4] if i < 8 else rng.choice(cells)
+        rows.append((a, b, 0, rng.randint(-50, 50),
+                     rng.randint(1, 4), rng.randint(1, 4)))
+    rng.shuffle(rows)
+
+    g = {}
+    for a, b, _, y, f, w in rows:
+        d = g.setdefault((a, b), [0.0, 0.0, 0.0, 0.0])
+        m = f * w
+        d[0] += m
+        d[1] += m * y
+        d[2] += m * y * y
+        d[3] += f
+
+    mu, inv, E, N = {}, {}, 0.0, 0.0
+    for c in cells:
+        m, s, q, nf = g[c]
+        mu[c] = s / m
+        inv[c] = 1.0 / m
+        E += q - s * s / m
+        N += nf
+
+    M = {c: g[c][0] for c in cells}
+    S = {c: g[c][1] for c in cells}
+    H = sum(inv.values())
+    T = sum(M[c] * mu[c] * mu[c] for c in cells)
+    gt = sum(S.values())
+    S0 = T - gt * gt / sum(M.values())
+    Sa = T - sum((S[(a, 0)] + S[(a, 1)]) ** 2 /
+                 (M[(a, 0)] + M[(a, 1)]) for a in (0, 1))
+    Sb = T - sum((S[(0, b)] + S[(1, b)]) ** 2 /
+                 (M[(0, b)] + M[(1, b)]) for b in (0, 1))
+    dab = mu[(0, 0)] - mu[(0, 1)] - mu[(1, 0)] + mu[(1, 1)]
+    Sab = dab * dab / H
+    da = mu[(0, 0)] + mu[(0, 1)] - mu[(1, 0)] - mu[(1, 1)]
+    db = mu[(0, 0)] - mu[(0, 1)] + mu[(1, 0)] - mu[(1, 1)]
+    ss = [[S0 - Sa, Sa - Sab, Sab],
+          [Sb - Sab, Sa - Sab, Sab],
+          [da * da / H, db * db / H, Sab]]
+
+    mse = E / (N - 4.0)
+    lsm = [(mu[(a, 0)] + mu[(a, 1)]) / 2.0 for a in (0, 1)]
+    se = [((mse / 4.0) * (inv[(a, 0)] + inv[(a, 1)])) ** 0.5
+          for a in (0, 1)]
+
+    expected = []
+    for t in range(3):
+        for e in range(3):
+            expected.append(("T", t + 1, e, ss[t][e], ss[t][e] / mse))
+    for r in range(2):
+        expected.append(("M", r, lsm[r], se[r]))
+
+    # Repeat the exact cells with a larger disk-backed source. FREQ
+    # changes error df while WEIGHT changes the cell precision.
+    for kib in (96, 8192):
+        peaks = []
+        for copies in (1, 70):
+            out = invoke(runner, path, rows * copies, kib, "effects", "factorial")
+            tag, peak = out.pop()
+            assert tag == "P" and int(peak) <= kib * 1024
+            peaks.append(int(peak))
+            factor = (copies * N - 4) / (N - 4)
+            scaled = [(tag, t, e, s*copies, f*factor) for tag, t, e, s, f in expected[:9]]
+            scaled += [(tag, rank, mean, err/math.sqrt(factor)) for tag, rank, mean, err in expected[9:]]
+            compare(out, scaled)
+        if peaks[0] != peaks[1]:
+            raise AssertionError(f"effect workspace grew with observations {peaks}")
+    print("Weighted Type I/II/III and adjusted means matched cell formulas at both budgets")
+
+
+def check_gaps(runner, path, seed):
+    # Independent saturated two-way reference. Each cell gets one vote
+    # in defining the hypothesis. Its precision enters only in the test.
+    rng = random.Random(seed)
+    cells = [(i, j) for i in range(4) for j in range(3)]
+    rng.shuffle(cells)
+    for _ in range(5):
+        for cell in cells:
+            a, b = cell
+            if sum(i == a for i, j in cells) > 1 and sum(j == b for i, j in cells) > 1:
+                cells.remove(cell)
+                break
+    rows, precision, means = [], [], []
+    for a, b in cells:
+        group = [(a, b, 0, rng.uniform(-5, 5), rng.randint(1, 3), rng.randint(1, 4))
+                 for _ in range(rng.randint(3, 8))]
+        rows.extend(group)
+        precision.append(sum(f*w for _, _, _, _, f, w in group))
+        means.append(sum(y*f*w for _, _, _, y, f, w in group) / precision[-1])
+    rng.shuffle(rows)
+
+    def project(columns, nuisance, weights):
+        basis = []
+        for row in nuisance + columns:
+            v = list(map(float, row))
+            for q in basis:
+                c = math.fsum(x*y*w for x, y, w in zip(v, q, weights))
+                v = [x - c*y for x, y in zip(v, q)]
+            length = math.sqrt(math.fsum(x*x*w for x, w in zip(v, weights)))
+            if length > 1e-10:
+                basis.append([x/length for x in v])
+        return basis
+
+    n = len(cells)
+    unit = [1]*n
+    x = [[i == a for i, j in cells] for a in range(4)]
+    z = [[j == b for i, j in cells] for b in range(3)]
+    identity = [[i == j for i in range(n)] for j in range(n)]
+    expected = []
+    for i, (terms, other) in enumerate(((x, z), (z, x), (identity, x+z))):
+        nuisance = project(other, [], unit)
+        contrasts = project(terms, nuisance, unit)[len(nuisance):]
+        basis = project(contrasts, [], [1/w for w in precision])
+        ss = math.fsum(math.fsum(a*b for a, b in zip(c, means))**2 for c in basis)
+        expected.append(("G", i, len(basis), ss))
+    for kib in (96, 8192):
+        peaks = []
+        for copies in (1, 40):
+            out = invoke(runner, path, rows*copies, kib, "effects", "gaps")
+            tag, peak = out.pop()
+            assert tag == "P" and int(peak) <= kib*1024
+            peaks.append(int(peak))
+            compare(out[:3], [(label, i, df, copies*ss) for label, i, df, ss in expected])
+            count = n*(n-1)//2
+            compare(out[3:4], [("L", n, count, n-1)])
+            differences = sorted(abs(x-y) for i, x in enumerate(means) for y in means[i+1:])
+            actual = sorted((tag, abs(float(est)), float(raw), adj) for tag, est, raw, adj in out[4:])
+            compare([(tag, est, adj) for tag, est, raw, adj in actual],
+                    [("D", diff, 1-(1-raw)**count)
+                     for diff, (_, _, raw, _) in zip(differences, actual)])
+        assert peaks[0] == peaks[1], peaks
+    print("Incomplete Type III, Scheffe rank and Sidak comparisons matched at both budgets")
+
+
+def check_type_iv(runner, path, seed):
+    # Keep the final row and column so both ordered comparisons have
+    # common cells. Solve the two-contrast test in cell means directly.
+    rng = random.Random(seed)
+    omit = rng.sample([(i, j) for i in range(2) for j in range(2)], rng.randint(1, 3))
+    rows, means, variance = [], {}, {}
+    for i in range(3):
+        for j in range(3):
+            if (i, j) in omit:
+                continue
+            group = [(i, j, 0, rng.uniform(-5, 5), rng.randint(1, 3), rng.randint(1, 4))
+                     for _ in range(rng.randint(3, 8))]
+            rows.extend(group)
+            variance[i, j] = 1 / sum(f*w for _, _, _, _, f, w in group)
+            means[i, j] = sum(y*f*w for _, _, _, y, f, w in group) * variance[i, j]
+    rng.shuffle(rows)
+    expected = []
+    for axis in (0, 1):
+        def cell(i, j):
+            return (i, j) if axis == 0 else (j, i)
+        shared = [{j for j in range(3) if cell(i, j) in means} for i in range(2)]
+        delta, diag = [], []
+        for i, levels in enumerate(shared):
+            delta.append(sum(means[cell(i, j)] - means[cell(2, j)] for j in levels) / len(levels))
+            diag.append(sum(variance[cell(i, j)] + variance[cell(2, j)] for j in levels) / len(levels)**2)
+        cov = sum(variance[cell(2, j)] for j in shared[0] & shared[1]) / (len(shared[0])*len(shared[1]))
+        x, y = delta
+        a, b = diag
+        expected.append((b*x*x - 2*cov*x*y + a*y*y) / (a*b - cov*cov))
+    for kib in (96, 8192):
+        peaks = []
+        for copies in (1, 40):
+            out = invoke(runner, path, rows*copies, kib, "effects", "type_iv")
+            tag, peak = out.pop()
+            assert tag == "P" and 0 < int(peak) <= kib*1024
+            peaks.append(int(peak))
+            compare(out, [("V", i, 2, copies*ss) for i, ss in enumerate(expected)])
+        assert peaks[0] == peaks[1], peaks
+    print("Weighted Type IV shared-cell tests matched at both budgets")
+
+
+def check_selection(runner, path, seed):
+    # Independent normal-equation refits. The original design determines
+    # complete cases, including when the third predictor leaves the model.
+    rng = random.Random(seed)
+    rows = []
+    for i in range(60):
+        g, b, x = (rng.gauss(0, 1) for _ in range(3))
+        y = 2 + 3*g - 1.5*b + rng.gauss(0, .4)
+        rows.append((g, b, None if i % 10 == 9 else x, y, 1 + i % 2, .5 + (i % 6)*.25))
+    sample = [r for r in rows if r[2] is not None]
+    weights = [r[4] * r[5] for r in sample]
+    freq = sum(r[4] for r in sample)
+
+    def fit(mask):
+        cols = [j for j in range(3) if mask & (1 << j)]
+        k = len(cols) + 1
+        points = [[1.0] + [r[j] for j in cols] + [r[3]] for r in sample]
+        m = [[math.fsum(w*v[a]*v[b] for w, v in zip(weights, points))
+              for b in range(k+1)] for a in range(k)]
+        for c in range(k):
+            p = max(range(c, k), key=lambda r: abs(m[r][c]))
+            m[c], m[p] = m[p], m[c]
+            m[c] = [v / m[c][c] for v in m[c]]
+            for r in range(k):
+                if r != c:
+                    m[r] = [x - m[r][c]*v for x, v in zip(m[r], m[c])]
+        beta = [r[-1] for r in m]
+        sse = math.fsum(w * (v[-1] - math.fsum(a*b for a, b in zip(beta, v)))**2
+                        for w, v in zip(weights, points))
+        return sse, freq - k
+
+    def probability(f, df):
+        # F(1,df) = t(df)^2. Substituting t=sqrt(df)*tan(theta) gives
+        # the integral of cos(theta)^(df-1), evaluated by reduction.
+        def area(theta):
+            c, s = math.cos(theta), math.sin(theta)
+            v = theta if df % 2 else s
+            for k in range(2 if df % 2 else 3, df, 2):
+                v = (s * c**(k-1) + (k-1)*v) / k
+            return v
+        return 1 - area(math.atan(math.sqrt(f/df))) / area(math.pi/2)
+
+    models = [fit(mask) for mask in range(8)]
+    for direction in ("forward", "backward", "stepwise"):
+        mask = 7 if direction == "backward" else 0
+        expected = []
+        for _ in range(10):
+            trials = []
+            for j in range(3):
+                included = bool(mask & (1 << j))
+                if (included and direction == "forward") or (not included and direction == "backward"):
+                    continue
+                bigger, df = models[mask | (1 << j)]
+                smaller, _ = models[mask & ~(1 << j)]
+                f = (smaller - bigger) / (bigger / df)
+                p = probability(f, df)
+                if (p > .10 if included else p <= .05):
+                    trials.append((not included, f if included else -f, j))
+            if not trials:
+                break
+            entering, signed, j = min(trials)
+            expected.append(("S", j, int(entering), abs(signed)))
+            mask ^= 1 << j
+        expected.append(("A", *(int(bool(mask & (1 << j))) for j in range(3)), len(sample)))
+        for kib in (96, 8192):
+            compare(invoke(runner, path, rows, kib, "selection", direction), expected)
+    print("Forward, backward and stepwise paths matched independent weighted refits")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=94)
@@ -406,7 +777,14 @@ def main():
         if not args.replay:
             check_groups(runner, path, args.seed)
             check_models(runner, path, args.seed)
+            check_influence(runner, path, args.seed)
             check_glm(runner, path, args.seed)
+            check_effects(runner, path, args.seed)
+            check_gaps(runner, path, args.seed)
+            check_type_iv(runner, path, args.seed)
+            check_selection(runner, path, args.seed)
+            check_persistence(runner, path)
+            check_observed(runner, path, args.seed)
     label = f"replay={args.replay}" if args.replay else f"seed={args.seed}"
     print(f"Statistical streams matched {checked} reference cases, {label}")
 

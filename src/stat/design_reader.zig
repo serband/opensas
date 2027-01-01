@@ -2,7 +2,11 @@
 //! Sparse GLM consumers borrow entries directly from design_rows.
 const std = @import("std");
 const reg = @import("reg_fit.zig");
-const inference = @import("univ_inference.zig");
+const univ = @import("univ_inference.zig");
+const model = @import("model_inference.zig");
+pub const Inference = model.Inference;
+pub const likelihood_stats = @import("model_likelihood.zig");
+pub const Diagnostics = @import("model_diagnostics.zig").Diagnostics;
 const functions = @import("../functions.zig");
 const design_rows = @import("design_rows.zig");
 pub const Reader = design_rows.Reader;
@@ -22,6 +26,11 @@ pub const Fit = struct {
     trials: ?f64 = null,
     deviance: ?f64 = null,
     dispersion: f64 = 1,
+    family: @import("glm_family.zig").Family = .gaussian_identity,
+    factor: ?model.Factor = null,
+    information: likelihood_stats.Information = .expected,
+    likelihood: ?likelihood_stats.Likelihood = null,
+    design_id: ?usize = null,
     information_entries: usize = 0,
     n: f64 = 0,
     rank: usize = 0,
@@ -40,10 +49,16 @@ pub const Fit = struct {
     }
 
     pub fn deinit(self: *Fit) void {
+        if (self.factor) |*factor| factor.deinit(self.a);
         self.a.free(self.beta);
         self.a.free(self.aliased);
         self.a.free(self.se);
         self.* = undefined;
+    }
+
+    pub fn criteria(self: *const Fit, convention: likelihood_stats.Convention) !likelihood_stats.Criteria {
+        const stats = self.likelihood orelse return error.LikelihoodUnavailable;
+        return stats.criteria(self, convention);
     }
 
     /// Borrow this fit and compute the common critical value only once.
@@ -58,16 +73,20 @@ pub const Fit = struct {
         };
         const critical = if (df) |d| blk: {
             if (!(d > 0)) return error.NoResidualDegrees;
-            break :blk -inference.tQuantile(tail, d);
+            break :blk -univ.tQuantile(tail, d);
         } else -(functions.distQuantile(.normal, tail, &.{}) orelse return error.InvalidAlpha);
         if (!(critical > 0) or !std.math.isFinite(critical)) return error.InvalidAlpha;
         return .{ .fit = self, .df = df, .critical = critical };
     }
 
-    fn count(self: *Fit, row: Row) !void {
-        self.rows += 1;
-        self.n += row.frequency;
-        if (!std.math.isFinite(self.n)) return error.Overflow;
+    /// The workspace borrows this fit and reuses its memory across scores.
+    pub fn inference(self: *const Fit, alpha: f64) !Inference {
+        return Inference.init(self, alpha);
+    }
+
+    /// Replay the training design, preserving source numbers and FREQ.
+    pub fn diagnostics(self: *const Fit, rows: *Reader, mode: Diagnostics.Mode) !Diagnostics {
+        return Diagnostics.init(self, rows, mode);
     }
 };
 
@@ -96,7 +115,7 @@ pub const CoefficientTests = struct {
         const margin = se * self.critical;
         if (!std.math.isFinite(statistic) or !std.math.isFinite(b - margin) or !std.math.isFinite(b + margin)) return error.Overflow;
         const p = if (self.df) |df|
-            inference.tProbability(statistic, df)
+            univ.tProbability(statistic, df)
         else
             2 * @exp(functions.logStdNormTail(@abs(statistic)));
         if (!std.math.isFinite(p)) return error.Overflow;
@@ -131,6 +150,10 @@ fn rotate(r: []f64, z: []f64, x: []f64, response: f64) !void {
 /// Solve the reduced p-by-p system with REG's ordered, scaled QR. This
 /// preserves the first-independent-column rule even for interior aliases.
 pub fn leastSquares(reader: *Reader) !Fit {
+    return leastSquaresWithOptions(reader, .{});
+}
+
+pub fn leastSquaresWithOptions(reader: *Reader, opts: struct { covariance: bool = false }) !Fit {
     if (reader.plan.trials != null) return error.SchemaMismatch;
     const p = reader.width;
     const pp = try std.math.mul(usize, p, p);
@@ -150,13 +173,19 @@ pub fn leastSquares(reader: *Reader) !Fit {
     try reader.ensureDense();
     reader.rewind();
     defer reader.rewind();
+    var frequency: reg.Sum = .{};
+    var likelihood = likelihood_stats.Accumulator{};
     while (try reader.next()) |row| {
-        try fit.count(row);
+        fit.rows += 1;
+        frequency.add(row.frequency);
+        likelihood.add(.gaussian_identity, row.y, 1, row.frequency, row.weight);
         const scale = @sqrt(row.mass());
         for (reader.x) |*v| v.* *= scale;
         try rotate(r, z, reader.x, row.y * scale);
     }
     if (fit.rows == 0) return error.NoObservations;
+    fit.n = frequency.total();
+    if (!std.math.isFinite(fit.n)) return error.Overflow;
     fit.rank = try qr.solve(r, z, ones, fit.rows, fit.beta, fit.aliased);
     reader.rewind();
     var residual: reg.Sum = .{};
@@ -170,8 +199,14 @@ pub fn leastSquares(reader: *Reader) !Fit {
     const sse = residual.total();
     if (!std.math.isFinite(sse)) return error.Overflow;
     fit.criterion = .{ .sse = sse };
+    fit.likelihood = try likelihood.finish(reader, &fit, .maximum_likelihood);
     const df = fit.n - @as(f64, @floatFromInt(fit.rank));
     if (df > 0) {
+        fit.dispersion = sse / df;
+        if (opts.covariance) {
+            fit.factor = try model.Factor.captureQr(a, qr, fit.rank);
+            fit.design_id = reader.id;
+        }
         // Diagonal of inv(R) inv(R)' via R' v = e_j.
         for (0..fit.rank) |j| {
             const col = qr.active[j];

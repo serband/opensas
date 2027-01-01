@@ -34,16 +34,26 @@ pub const Store = struct {
     schema: [5]ct.ColSpec = undefined,
     rank_schema: [3]ct.ColSpec = undefined,
     count: usize = 0,
+    owners: usize = 1,
 
     /// Reads from the start, leaving the reader rewound on success or error.
-    /// Keep the source metadata and format catalog alive until deinit.
+    /// Only the display format is needed after discovery. User-defined
+    /// formats use the session catalog for the lifetime of this store.
     pub fn build(budget: *Budget, io: std.Io, reader: *stream.Reader, options: Options) !*Store {
         if (options.column >= reader.cells.len) return error.SchemaMismatch;
         reader.rewind();
         defer reader.rewind();
         const a = budget.allocator();
+        var column = reader.descriptor.columns.items[options.column];
+        // Index schemas and the dictionary can outlive the training data.
+        column.name = "class";
+        column.informat = null;
+        column.label = null;
         const self = try a.create(Store);
-        const column = reader.descriptor.columns.items[options.column];
+        if (column.format) |fmt| column.format = a.dupe(u8, fmt) catch |err| {
+            a.destroy(self);
+            return err;
+        };
         self.* = .{
             .budget = budget,
             .io = io,
@@ -53,6 +63,7 @@ pub const Store = struct {
         };
         self.dict = classes.Dictionary.init(self.child.allocator(), column, options.membership);
         errdefer self.deinit();
+        defer self.options.policy.missing_columns = &.{};
         if (try self.tryResident(reader)) return self;
         self.dict.deinit();
         self.dict = classes.Dictionary.init(a, column, options.membership);
@@ -61,7 +72,16 @@ pub const Store = struct {
         return self;
     }
 
+    /// Scorers and training readers can share the same disk index.
+    /// Like lookup(), reference management is single-threaded.
+    pub fn retain(self: *Store) void {
+        self.owners += 1;
+    }
+
     pub fn deinit(self: *Store) void {
+        self.owners -= 1;
+        if (self.owners != 0) return;
+        if (self.dict.column.format) |fmt| self.budget.allocator().free(fmt);
         if (self.ranks) |*index| index.deinit();
         if (self.levels) |*index| index.deinit();
         self.dict.deinit();
@@ -125,6 +145,7 @@ pub const Store = struct {
     pub fn level(self: *Store, rank: usize) !classes.Level {
         if (rank >= self.count) return error.InvalidRank;
         if (self.resident) |items| return items[rank];
+        if (self.levels == null) return error.LevelUnavailable; // Restored scoring keys have ranks only.
         const raw = try self.levels.?.row(rank);
         const end = raw.len - 16;
         const value: Value = if (self.dict.column.type == .num)
@@ -137,7 +158,8 @@ pub const Store = struct {
 
     fn external(self: *Store, reader: *stream.Reader) !void {
         const o = self.options;
-        const raw = reader.rows.scan.batch.projection.schema[o.column];
+        var raw = reader.rows.scan.batch.projection.schema[o.column];
+        raw.name = "class";
         if (self.dict.raw_numeric) {
             self.schema[0..3].* = .{ raw, num("frequency"), num("first") };
         } else {

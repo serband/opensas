@@ -91,6 +91,29 @@ run;
         raise ValueError(f"Character queue changed across refills\n{log}")
 
 
+def pad_cases(exe, folder):
+    # SAS OnDemand 9.4 M9, tests/fixtures/stream_pad.sas. These values
+    # independently check the shared reader, including an entirely blank field.
+    for mode, fields, fmt, values, lengths in [
+        ("pad truncover", "x $ 1-2 y $ 3-6", "$4.", ["12", "", "", "0123"], [6]*4),
+        ("nopad truncover", "x $ 1-2 y $ 3-6", "$4.", ["12", "", "", "0123"], [4, 1, 0, 6]),
+        ("pad", "x $2. y bz4.", "4.", ["1200", "0", "0", "123"], [6]*4),
+    ]:
+        for text in ("AB12\nQ\n\nXY0123\n", "AB12\r\nQ\r\n\r\nXY0123extra"):
+            log = paired(exe, folder, text, f"""data _null_;
+  infile 'in.csv' {mode} lrecl=6 length=n end=done;
+  input {fields};
+  put 'PAD|' x $2. '|' y {fmt} '|' n 2. '|' done 1.;
+run;
+""")
+            rows = [[c.strip() for c in line[4:].split("|")]
+                    for line in log.splitlines() if line.startswith("PAD|")]
+            expected = [[x, y, str(n), str(int(i == 3))] for i, (x, y, n) in
+                        enumerate(zip(["AB", "Q", "", "XY"], values, lengths))]
+            if rows != expected:
+                raise ValueError(f"{mode} {rows} vs {expected}\n{log[:600]}")
+
+
 def generated(exe, folder, seed):
     rng = random.Random(seed)
     for delim, option in [(" ", ""), (",", "dsd"), ("|", "dlm='|'")]:
@@ -114,6 +137,8 @@ def failures(exe, folder):
     for statement, budget, message in [
         ("infile 'absent.csv'; input id @@;", "256k", "Bounded execution required"),
         ("infile 'absent.csv'; input id; input z;", "256k", "Bounded execution required"),
+        ("infile 'absent.csv' pad; input x $2.;", "256k", "Physical file does not exist"),
+        ("infile 'in.csv' pad lrecl=500000; input x $2.;", "32k", "MEMSIZE=32768 is too small"),
         ("infile 'absent.csv'; input id;", "256k", "Physical file does not exist"),
         ("infile 'in.csv'; input id;", "32k", "MEMSIZE=32768 is too small"),
     ]:
@@ -139,12 +164,27 @@ data _null_; set dest; put x=; run;
         raise ValueError(f"Failed INFILE load replayed or replaced WORK\n{log[:600]}")
 
 
-def scale(exe, folder):
+def scale(exe, folder, pad):
     peaks, rss = [], []
     for n in (4096, 65536):
-        # Escaped quotes need scratch space on every row.
-        (folder / "in.csv").write_bytes(b'7,"alpha,""beta""",11,13,17\n' * n)
-        log, _, memory = execute(folder, exe, """options memsize=256k;
+        if pad:
+            record = b"AB12\r\n"
+            delta = 1200 + 512
+            program = """options memsize=256k;
+data _null_;
+  infile 'in.csv' pad lrecl=512 length=n end=eof;
+  input x $2. y bz4.;
+  retain checksum 0;
+  checksum = checksum + y + n;
+  if eof then put _infile_;
+  if eof then put 'CHECKSUM=' checksum ' ROWS=' _n_;
+run;
+"""
+        else:
+            # Escaped quotes need scratch space on every row.
+            record = b'7,"alpha,""beta""",11,13,17\n'
+            delta = 7 * 7 + 11 * 13 + 13 * 17 + 17 * 19
+            program = """options memsize=256k;
 data _null_;
   infile 'in.csv' dsd end=eof;
   input id grp :$20. qty v w;
@@ -152,20 +192,24 @@ data _null_;
   checksum = checksum + id * 7 + qty * 13 + v * 17 + w * 19;
   if eof then put 'CHECKSUM=' checksum ' ROWS=' _n_;
 run;
-""")
+"""
+        (folder / "in.csv").write_bytes(record * n)
+        log, _, memory = execute(folder, exe, program)
         check = re.findall(r"CHECKSUM=\s*(\d+)\s+ROWS=\s*(\d+)", log)
         trace = re.findall(r"scan=infile .* rows=(\d+) .* peak=(\d+)", log)
-        checksum = n * (7 * 7 + 11 * 13 + 13 * 17 + 17 * 19)
+        checksum = n * delta
         if (check != [(str(checksum), str(n))] or len(trace) != 1
                 or int(trace[0][0]) != n or not 0 < int(trace[0][1]) <= 256 * 1024):
             raise ValueError(f"Checksum or trace mismatch for {n} records\n{log[:1000]}")
+        if pad and not any(line.startswith("AB12") for line in log.splitlines()):
+            raise ValueError("The padded _INFILE_ record was lost")
         peaks.append(int(trace[0][1]))
         rss.append(memory)
     if peaks[1] > peaks[0] + 4096:
         raise ValueError(f"INFILE memory grew with record count {peaks}")
     if rss[1] > rss[0] + 8192:
         raise ValueError(f"INFILE process memory grew by over 8 MiB {rss}")
-    print(f"INFILE 4096 and 65536 records matched, engine peaks {peaks} bytes, RSS {rss} KiB")
+    print(f"INFILE pad={pad} 4096 and 65536 records matched, engine peaks {peaks} bytes, RSS {rss} KiB")
 
 
 def check(exe, seed=94):
@@ -188,6 +232,8 @@ data _null_; set have; put name= id=; run;
                 or "name=abcdefgh id=1\nname=next id=2" not in handoff):
             raise ValueError(f"Streamed WORK handoff failed\n{handoff[:600]}")
         record_cases(exe, folder)
+        pad_cases(exe, folder)
         generated(exe, folder, seed)
         failures(exe, folder)
-        scale(exe, folder)
+        scale(exe, folder, False)
+        scale(exe, folder, True)

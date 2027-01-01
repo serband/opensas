@@ -20,10 +20,15 @@ pub const Diagnostics = struct {
 
 pub const Options = struct {
     diagnostics: ?*Diagnostics = null,
+    /// Retain the final sparse factor for contrasts and scoring.
+    covariance: bool = false,
     family: Family,
     max_iterations: usize = 100,
     tolerance: f64 = 1e-11,
-    dispersion: enum { unit, pearson } = .unit,
+    dispersion: design.likelihood_stats.Dispersion = .unit,
+    /// Scoring always uses Fisher steps. Choose the final curvature
+    /// independently for coefficient errors, contrasts and predictions.
+    information: design.likelihood_stats.Information = .expected,
     /// The historical Poisson adapter requests a dense, ordered alias
     /// screen. Sparse designs normally use explicit reference levels.
     rank_policy: enum { full, hpgenselect } = .full,
@@ -54,7 +59,7 @@ const Spread = struct {
     }
 };
 
-fn initialize(reader: *design.Reader, opts: Options, result: *design.Fit, spread: []Spread) !void {
+fn initialize(reader: *design.Reader, opts: Options, result: *design.Fit, spread: []Spread, likelihood: *design.likelihood_stats.Accumulator) !void {
     const p = reader.width;
     const a = reader.budget.allocator();
     const screen = opts.rank_policy == .hpgenselect;
@@ -74,9 +79,10 @@ fn initialize(reader: *design.Reader, opts: Options, result: *design.Fit, spread
     while (try reader.nextSparse()) |row| {
         try opts.family.validate(row.y, row.trials);
         result.rows += 1;
+        likelihood.add(opts.family, row.y, row.trials, row.frequency, row.weight);
         frequency.add(row.frequency);
         trials.add(row.frequency * row.trials);
-        const w = row.mass();
+        const w = (try opts.family.weighted(row.weight)).weight * row.frequency;
         sum.add(w * row.y);
         total.add(w * row.trials);
         if (spread.len != 0) for (row.entries) |entry| spread[entry.column].add(entry.value);
@@ -115,8 +121,9 @@ fn evaluate(reader: *design.Reader, family: Family, result: *const design.Fit, b
     while (try reader.nextSparse()) |row| {
         seen += 1;
         const eta = row.dot(beta);
-        const point = try family.evaluate(row.y, row.trials, eta);
-        const w = row.mass();
+        const adjusted = try family.weighted(row.weight);
+        const point = try adjusted.family.evaluate(row.y, row.trials, eta);
+        const w = row.frequency * adjusted.weight;
         if (!((row.y == row.trials and eta > 0) or (row.y == 0 and eta < 0))) separates = false;
         dev.add(w * point.deviance);
         total.add(w * point.information);
@@ -161,6 +168,27 @@ fn advance(reader: *design.Reader, opts: Options, result: *design.Fit, current: 
     return error.NotConverged;
 }
 
+/// Replay only the accepted solution. Reuse the sparsity pattern and
+/// any fill edges already discovered by the Fisher iterations.
+pub fn factorAt(reader: *design.Reader, fit_result: *const design.Fit, kind: design.likelihood_stats.Information, info: *Information, scratch: []f64) !void {
+    reader.rewind();
+    defer reader.rewind();
+    info.clear();
+    var seen: usize = 0;
+    while (try reader.nextSparse()) |row| {
+        const a = try fit_result.family.weighted(row.weight);
+        const eta = row.dot(fit_result.beta);
+        const h = switch (kind) {
+            .expected => (try a.family.evaluate(row.y, row.trials, eta)).information,
+            .observed => try a.family.observed(row.y, row.trials, eta),
+        };
+        try info.update(row.entries, row.frequency * a.weight * h, fit_result.aliased);
+        seen += 1;
+    }
+    if (seen != fit_result.rows) return error.IncompleteRead;
+    try info.factor(scratch);
+}
+
 pub fn fit(reader: *design.Reader, opts: Options) !design.Fit {
     if (opts.diagnostics) |d| d.* = .{};
     errdefer |err| if (opts.diagnostics) |d| {
@@ -170,6 +198,10 @@ pub fn fit(reader: *design.Reader, opts: Options) !design.Fit {
             error.Singular => .singular,
             else => .failed,
         };
+    };
+    if (opts.dispersion == .maximum_likelihood) switch (opts.family) {
+        .gaussian_identity, .gamma_log, .inverse_gaussian_log => {},
+        else => return error.InvalidDispersion,
     };
     if (opts.family != .binomial_logit and reader.plan.trials != null) return error.SchemaMismatch;
     if (opts.family == .negative_binomial_log) {
@@ -184,8 +216,13 @@ pub fn fit(reader: *design.Reader, opts: Options) !design.Fit {
     const a = reader.budget.allocator();
     var result = try design.Fit.init(a, p);
     errdefer result.deinit();
+    result.family = opts.family;
+    result.information = opts.information;
     var info = try Information.init(a, p);
-    defer info.deinit();
+    var transferred = false;
+    defer if (!transferred) info.deinit();
+    var saved: ?[]f64 = null;
+    defer if (saved) |values| a.free(values);
     const score = try a.alloc(f64, p);
     defer a.free(score);
     const step = try a.alloc(f64, p);
@@ -195,7 +232,8 @@ pub fn fit(reader: *design.Reader, opts: Options) !design.Fit {
     const spread = try a.alloc(Spread, if (opts.family == .binomial_logit) p else 0);
     defer a.free(spread);
     @memset(spread, .{});
-    try initialize(reader, opts, &result, spread);
+    var likelihood = design.likelihood_stats.Accumulator{};
+    try initialize(reader, opts, &result, spread, &likelihood);
     defer reader.rewind();
     var metrics = try evaluate(reader, opts.family, &result, result.beta, &info, score);
     const limit = if (opts.rank_policy == .hpgenselect) @min(opts.max_iterations, poisson.max_iterations) else opts.max_iterations;
@@ -223,6 +261,14 @@ pub fn fit(reader: *design.Reader, opts: Options) !design.Fit {
         const converged = change < opts.tolerance;
         const check = spread.len > 0 and result.iterations >= 8;
         if (converged or check) {
+            // Selected inversion overwrites the factor. Only the accepted
+            // solution can outlive the fit, never a separation check.
+            if (converged and opts.information == .observed and !opts.family.canonical())
+                try factorAt(reader, &result, .observed, &info, trial);
+            if (converged and opts.covariance) {
+                if (result.rank != p) return error.Singular;
+                saved = try info.saveValues();
+            }
             try info.invertSelected(trial);
             if (check) {
                 for (spread, info.diagonal, 0..) |s, variance, j| {
@@ -243,11 +289,20 @@ pub fn fit(reader: *design.Reader, opts: Options) !design.Fit {
         const df = result.n - @as(f64, @floatFromInt(result.rank));
         if (!(df > 0)) return error.NoResidualDegrees;
         result.dispersion = metrics.pearson / df;
+    } else if (opts.dispersion == .maximum_likelihood) {
+        result.dispersion = try likelihood.mlDispersion(reader, &result);
     }
+    result.likelihood = try likelihood.finish(reader, &result, opts.dispersion);
     for (result.se, info.diagonal, result.aliased) |*se, variance, alias| {
         if (alias) continue;
         se.* = @sqrt(result.dispersion * variance);
         if (!std.math.isFinite(se.*)) return error.Overflow;
+    }
+    if (saved) |values| {
+        info.restoreValues(values);
+        result.factor = .{ .sparse = info };
+        result.design_id = reader.id;
+        transferred = true;
     }
     if (opts.diagnostics) |d| d.status = .converged;
     return result;

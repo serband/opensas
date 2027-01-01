@@ -168,8 +168,14 @@ test "streamed nonsaturated GLM slopes, Pearson scale and fixed-alpha NB2" {
         const nb = family == .negative_binomial_log;
         var reader = try design.Reader.open(&budget, &input, .{ .response = if (nb) 2 else 1, .numeric = &.{0} });
         defer reader.deinit();
-        var result = try glm.fit(&reader, .{ .family = family, .dispersion = if (nb) .unit else .pearson });
+        var result = try glm.fit(&reader, .{ .family = family, .dispersion = if (nb) .unit else .pearson, .covariance = true });
         defer result.deinit();
+        var model = try result.inference(0.05);
+        defer model.deinit();
+        const prediction = try model.predict(&.{ 1, 0 });
+        try t.expectApproxEqAbs(@exp(expected[0]), prediction.mean, 1e-8);
+        try t.expectApproxEqAbs(expected[2], prediction.se_eta, 1e-9);
+        try t.expectApproxEqAbs(expected[3] * expected[3], try model.covariance(1, 1), 1e-9);
         for ([_]f64{ result.beta[0], result.beta[1], result.se[0], result.se[1], result.dispersion }, expected) |got, want|
             try t.expectApproxEqAbs(want, got, 1e-9);
         if (nb) {
@@ -300,6 +306,7 @@ test "streamed sparse Gaussian with interactions matches QR and solves a saturat
         try t.expectApproxEqAbs(exact, fitted, 1e-12);
     }
     try t.expectApproxEqAbs(@as(f64, 2), sparse.se[3], 1e-12);
+    try t.expectError(error.NoResidualDegrees, qr.inference(0.05));
 }
 
 test "shared slope tests use residual degrees and a stable two-sided Student tail" {
@@ -315,6 +322,7 @@ test "shared slope tests use residual degrees and a stable two-sided Student tai
     var fit = try design.leastSquares(&reader);
     defer fit.deinit();
     const used = budget.used;
+    try t.expectError(error.CovarianceUnavailable, fit.inference(0.05));
     const tests = try fit.coefficientTests(0.05);
     try t.expectEqual(@as(f64, 2), tests.df.?);
     // For two degrees of freedom, P(|T|>t) = 1 - t/sqrt(2+t*t).
@@ -380,4 +388,196 @@ test "logit coefficient tests borrow the fit and diagnostics reset after failure
     try t.expectApproxEqAbs(@as(f64, 0.505205782895298), intercept.upper, 1e-8);
     const tail = (try tests.coefficient(0, fit.beta[0] + 10 * fit.se[0])).?;
     try t.expectApproxEqRel(@as(f64, 1.523970604832105e-23), tail.p_value, 1e-10);
+}
+
+test "streamed logit covariance inference tests grouped odds and inverse-link confidence limits" {
+    const ds = try sample(&.{ "x", "events", "trials" });
+    defer ds.deinit();
+    try ds.appendRow(&.{ num(0), num(10), num(30) });
+    try ds.appendRow(&.{ num(1), num(20), num(30) });
+    var budget = Budget{ .parent = t.allocator, .limit = 64 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    var input = try stream.Reader.open(&budget, .{ .memory = ds }, .{ .columns = &.{ 0, 1, 2 }, .max_batch = 1 });
+    defer input.deinit();
+    var rows = try design.Reader.open(&budget, &input, .{ .response = 1, .trials = 2, .numeric = &.{0} });
+    defer rows.deinit();
+    // Fail while preserving the converged factor and then reuse the reader.
+    const start = budget.used;
+    {
+        var base = try glm.logistic(&rows, 100);
+        defer base.deinit();
+        try t.expect(base.factor == null);
+    }
+    budget.limit = budget.peak;
+    try t.expectError(error.OutOfMemory, glm.fit(&rows, .{ .family = .binomial_logit, .covariance = true }));
+    try t.expectEqual(start, budget.used);
+    budget.limit = 64 * 1024;
+    var fit = try glm.fit(&rows, .{ .family = .binomial_logit, .covariance = true });
+    defer fit.deinit();
+    var model = try fit.inference(0.05);
+    defer model.deinit();
+
+    // Group logits are log(10/20) = -log(2) and log(20/10) = log(2).
+    try t.expectApproxEqAbs(-@log(@as(f64, 2)), fit.beta[0], 1e-9);
+    try t.expectApproxEqAbs(@log(@as(f64, 4)), fit.beta[1], 1e-9);
+
+    // X'WX = (20/3)[[2,1],[1,1]], inverse = [[3/20,-3/20],[-3/20,3/10]].
+    try t.expectApproxEqAbs(@as(f64, 3.0 / 20.0), try model.covariance(0, 0), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, -3.0 / 20.0), try model.covariance(0, 1), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 3.0 / 10.0), try model.covariance(1, 1), 1e-9);
+
+    const joint = try model.joint(&.{ 1, 0, 0, 1 }, &.{ 0, 0 });
+    const joint_stat = (40.0 / 3.0) * @log(@as(f64, 2)) * @log(@as(f64, 2));
+    try t.expectApproxEqAbs(joint_stat, joint.statistic, 1e-9);
+    try t.expectApproxEqAbs(@exp(-joint_stat / 2.0), joint.p_value, 1e-9);
+    try t.expect(joint.df == 2 and joint.residual_df == null);
+    try t.expectApproxEqAbs(@as(f64, 0.040639284048333855), joint.p_value, 1e-10);
+
+    // beta0 + beta1 = log(2), so the predicted mean is 2/3 and
+    // x' Cov x = 3/20. Limits invert the logit link from eta +/- z*se_eta.
+    const z = 1.959963984540054;
+    const eta = @log(@as(f64, 2));
+    const se_eta = @sqrt(@as(f64, 3.0 / 20.0));
+    const pred = try model.predict(&.{ 1, 1 });
+    try t.expectApproxEqAbs(@as(f64, 2.0 / 3.0), pred.mean, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.48352006992098), pred.lower, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.81034262045623), pred.upper, 1e-9);
+    try t.expect(pred.individual == null);
+    try t.expectApproxEqAbs(2 * se_eta / 9, pred.se_mean, 1e-9);
+    try t.expectApproxEqAbs(se_eta, pred.se_eta, 1e-9);
+    try t.expectApproxEqAbs(1.0 / (1.0 + @exp(-(eta - z * se_eta))), pred.lower, 1e-9);
+    try t.expectApproxEqAbs(1.0 / (1.0 + @exp(-(eta + z * se_eta))), pred.upper, 1e-9);
+}
+
+test "streamed Poisson intercept covariance joint test and log-link confidence limits" {
+    const ds = try sample(&.{"y"});
+    defer ds.deinit();
+    for ([_]f64{ 1, 2, 3 }) |y| try ds.appendRow(&.{num(y)});
+    var budget = Budget{ .parent = t.allocator, .limit = 64 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    var input = try stream.Reader.open(&budget, .{ .memory = ds }, .{ .columns = &.{0}, .max_batch = 1 });
+    defer input.deinit();
+    var rows = try design.Reader.open(&budget, &input, .{ .response = 0 });
+    defer rows.deinit();
+    var fit = try glm.fit(&rows, .{ .family = .poisson_log, .covariance = true });
+    defer fit.deinit();
+    var model = try fit.inference(0.05);
+    defer model.deinit();
+
+    // Mean 2, so the intercept MLE is log(2), sum(y) = 6, and the
+    // information is 6.
+    try t.expectApproxEqAbs(@log(@as(f64, 2)), fit.beta[0], 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 1.0 / 6.0), try model.covariance(0, 0), 1e-9);
+
+    const joint = try model.joint(&.{1}, &.{0});
+    try t.expectApproxEqAbs(6.0 * @log(@as(f64, 2)) * @log(@as(f64, 2)), joint.statistic, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.08953477188), joint.p_value, 1e-8);
+    try t.expect(joint.df == 1);
+
+    // eta = log(2), se_eta = 1/sqrt(6), so mean = 2 and limits invert
+    // the log link from eta +/- z*se_eta.
+    const z = 1.959963984540054;
+    const eta = @log(@as(f64, 2));
+    const se_eta = @sqrt(@as(f64, 1.0 / 6.0));
+    const pred = try model.predict(&.{1});
+    try t.expectApproxEqAbs(@as(f64, 2), pred.mean, 1e-9);
+    try t.expectApproxEqAbs(se_eta, pred.se_eta, 1e-9);
+    try t.expectApproxEqAbs(@exp(eta - z * se_eta), pred.lower, 1e-9);
+    try t.expectApproxEqAbs(@exp(eta + z * se_eta), pred.upper, 1e-9);
+}
+
+test "SAS 9.4 M9 weighted REG covariance, joint F and holdout intervals" {
+    const ds = try sample(&.{ "x", "y", "f", "w" });
+    defer ds.deinit();
+    for ([_][4]f64{ .{ 0, 1, 1, 1 }, .{ 1, 2.5, 2, 2 }, .{ 2, 2, 2, 1 }, .{ 3, 4.5, 1, 2 } }) |row|
+        try ds.appendRow(&.{ num(row[0]), num(row[1]), num(row[2]), num(row[3]) });
+    try ds.appendRow(&.{ num(1.5), Value.missing, num(1), num(1) });
+    try ds.appendRow(&.{ Value.missing, num(0), num(1), num(1) });
+    var budget = Budget{ .parent = t.allocator, .limit = 64 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    var input = try stream.Reader.open(&budget, .{ .memory = ds }, .{
+        .columns = &.{ 0, 1, 2, 3 },
+        .roles = .{ .frequency = 2, .weight = 3 },
+        .max_batch = 2,
+    });
+    defer input.deinit();
+    var rows = try design.Reader.open(&budget, &input, .{ .response = 1, .numeric = &.{0} });
+    defer rows.deinit();
+    var fit = try design.leastSquaresWithOptions(&rows, .{ .covariance = true });
+    defer fit.deinit();
+    var model = try fit.inference(0.10);
+    defer model.deinit();
+    const used = budget.used;
+    var matrix: [4]f64 = undefined;
+    try model.covarianceMatrix(&matrix);
+    for (matrix, [_]f64{ 0.33966398831263694, -0.1585098612125639, -0.1585098612125639, 0.10189919649379109 }) |got, want|
+        try t.expectApproxEqAbs(want, got, 1e-12);
+    const joint = try model.joint(&.{ 1, 1, 0, 1 }, &.{ 1, 0.5 });
+    try t.expectEqual(2, joint.df);
+    try t.expectEqual(@as(f64, 4), joint.residual_df.?);
+    try t.expectApproxEqAbs(@as(f64, 11.278225806451614), joint.statistic, 1e-11);
+    try t.expectApproxEqAbs(@as(f64, 0.02268714734039546), joint.p_value, 1e-11);
+    const duplicate = try model.joint(&.{ 0, 1, 0, -2 }, &.{ 0.5, -1 });
+    const single = (try model.tests.coefficient(1, 0.5)).?;
+    try t.expectEqual(1, duplicate.df);
+    try t.expectApproxEqAbs(single.p_value, duplicate.p_value, 1e-11);
+    try t.expectApproxEqAbs(single.statistic * single.statistic, duplicate.statistic, 1e-11);
+    try t.expectError(error.InconsistentHypothesis, model.joint(&.{ 0, 1, 0, 2 }, &.{ 0, 1 }));
+    try t.expectError(error.EmptyHypothesis, model.joint(&.{ 0, 0 }, &.{0}));
+    try t.expectError(error.SchemaMismatch, model.joint(&.{1}, &.{0}));
+    try t.expectError(error.InvalidWeight, model.predictWeighted(&.{ 1, 1 }, 0));
+    try t.expectError(error.InvalidColumn, model.predictSparse(&.{.{ .column = 2, .value = 1 }}));
+    for (0..4) |_| _ = try rows.nextScore();
+    const holdout = (try rows.nextScore()).?;
+    try t.expectEqual(5, holdout.source_number);
+    const pred = try model.predictSparse(holdout.entries.?);
+    try t.expect((try rows.nextScore()).?.entries == null);
+    try t.expect(try rows.nextScore() == null);
+    for ([_]f64{ pred.mean, pred.se_mean, pred.lower, pred.upper, pred.individual.?.lower, pred.individual.?.upper }, [_]f64{ 2.61486486486487, 0.30562656426753, 1.96331585601507, 3.26641387371466, 0.5576101444285, 4.67211958530123 }) |got, want|
+        try t.expectApproxEqAbs(want, got, 1e-9);
+    const weighted = try model.predictWeighted(&.{ 1, 1.5 }, 2);
+    try t.expectEqual(pred.lower, weighted.lower);
+    try t.expect(weighted.individual.?.upper < pred.individual.?.upper);
+    try t.expectEqual(used, budget.used);
+    budget.limit = used + 32;
+    try t.expectError(error.OutOfMemory, model.joint(&.{ 1, 0, 0, 1 }, &.{ 0, 0 }));
+    try t.expectEqual(used, budget.used);
+}
+
+test "ordered QR aliases retain estimable contrasts and reject incompatible scores" {
+    const ds = try sample(&.{ "x", "duplicate", "x2", "y" });
+    defer ds.deinit();
+    for (0..8) |i| {
+        const x: f64 = @floatFromInt(i);
+        try ds.appendRow(&.{ num(x), num(2 * x), num(x * x), num(x + @mod(x, 3)) });
+    }
+    var budget = Budget{ .parent = t.allocator, .limit = 64 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    var input = try stream.Reader.open(&budget, .{ .memory = ds }, .{ .columns = &.{ 0, 1, 2, 3 } });
+    defer input.deinit();
+    var rows = try design.Reader.open(&budget, &input, .{ .response = 3, .numeric = &.{ 0, 1, 2 } });
+    defer rows.deinit();
+    var fit = try design.leastSquaresWithOptions(&rows, .{ .covariance = true });
+    defer fit.deinit();
+    try t.expect(fit.aliased[2]);
+    var model = try fit.inference(0.05);
+    defer model.deinit();
+    var matrix: [16]f64 = undefined;
+    try model.covarianceMatrix(&matrix);
+    for (fit.se, 0..) |se, j| {
+        if (j == 2) {
+            try t.expect(std.math.isNan(matrix[10]));
+            continue;
+        }
+        try t.expectApproxEqAbs(se * se, matrix[j * 4 + j], 1e-11);
+    }
+    const x = [_]f64{ 1, 3, 6, 9 };
+    const score = try model.predict(&x);
+    const test_row = try model.joint(&x, &.{0});
+    try t.expectApproxEqAbs(std.math.pow(f64, score.mean / score.se_mean, 2), test_row.statistic, 1e-10);
+    try t.expectError(error.NonEstimable, model.predict(&.{ 1, 3, 5, 9 }));
+    try t.expectError(error.NonEstimable, model.joint(&.{ 0, 1, 0, 0 }, &.{0}));
+    try t.expectError(error.NonEstimable, model.covariance(2, 2));
+    try t.expectError(error.InvalidColumn, model.covariance(4, 0));
+    try t.expectError(error.SchemaMismatch, model.covarianceMatrix(matrix[0..2]));
 }

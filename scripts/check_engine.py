@@ -82,7 +82,7 @@ def check_calculated(exe, seed):
         (Case("row_having", f"""select id,{expr} as qty from o.lines
             where flag=1 having calculated qty>15 and qty<11 order by id"""),
          f"select id,{expr} from o.lines where flag=1 and {expr}>15 and qty<11 order by id"),
-        (Case("rename", "select id,qty as f from o.lines where calculated f=3 order by id"),
+        (Case("rename", "select id,qty as f from o.lines where f=3 order by id"),
          "select id,qty from o.lines where qty=3 order by id"),
         (Case("order_case", f"""select id,{expr} as f from o.lines
             order by case when calculated f>15 then 0 else 1 end,id"""),
@@ -102,7 +102,7 @@ def check_calculated(exe, seed):
         reference_sql=f"""select id,{expr},({expr})*2,
             count(*) over(partition by mod(({expr})*2,{divisor})) from o.lines order by id""")
     cases.append((chained, chained.reference_sql))
-    cases.append((Case("calculated_exists", """select id,qty as f from o.lines
+    cases.append((Case("calculated_exists", """select id,qty+0 as f from o.lines
         where calculated f=3 and exists (select cid from o.buyers where cid=1) order by id"""),
         "select id,qty from o.lines where qty=3 order by id"))
     with dataset(exe, 1025, seed) as (folder, db):
@@ -136,6 +136,14 @@ def check_calculated(exe, seed):
 
         job = folder / "forward.sas"
         for sql, message in [
+            *((f"select {query}", "is not a CALCULATED column") for query in (
+                "qty as f,calculated f+1 as g from o.lines",
+                "qty as f from o.lines where calculated f=3",
+                "qty as f from o.lines having calculated f=3",
+                "qty as f,count(*) as n from o.lines group by calculated f",
+                "qty as f from o.lines order by calculated f",
+                "qty,calculated qty+1 as g from o.lines",
+            )),
             ("select id,calculated f+1 as g,qty*2 as f from o.lines", "CALCULATED column f is not yet defined"),
             ("select qty as f,count(*) as n from o.lines group by calculated bad+1",
              "Cannot resolve CALCULATED column in GROUP BY"),

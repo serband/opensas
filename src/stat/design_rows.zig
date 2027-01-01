@@ -15,7 +15,7 @@ pub const Effect = struct {
     /// Null keeps every level. Otherwise omit this sorted rank.
     reference: ?usize = null,
 
-    fn width(self: Effect) usize {
+    pub fn width(self: Effect) usize {
         return self.store.count - @as(usize, @intFromBool(self.reference != null));
     }
 
@@ -105,6 +105,7 @@ fn numeric(input: *stream.Reader, slot: usize) !void {
 fn validateClass(budget: *Budget, input: *stream.Reader, c: Effect) !void {
     const s = c.store;
     if (s.options.column >= input.cells.len or s.budget != budget) return error.SchemaMismatch;
+    if (s.dict.column.type != input.descriptor.columns.items[s.options.column].type) return error.SchemaMismatch;
     if (c.reference) |ref| if (ref >= s.count) return error.InvalidRank;
 }
 
@@ -118,6 +119,10 @@ fn exclude(obs: Observation, slots: []const usize, classes: []const Effect) bool
 }
 
 pub const Reader = struct {
+    // Width alone cannot identify the training design. A newly opened
+    // reader can even reuse the same address as a closed one.
+    var next_id = std.atomic.Value(usize).init(1);
+    id: usize,
     input: *stream.Reader,
     plan: Plan,
     budget: *Budget,
@@ -128,10 +133,26 @@ pub const Reader = struct {
     key: []Value = &.{},
     schema: []ct.ColSpec = &.{},
 
+    /// Reduced fits keep the original case mask. Candidate views also
+    /// borrow the source encoder so no interaction indexes are rebuilt.
+    cohort: ?Plan = null,
+    projection: ?struct { source: *Reader, map: []const ?usize } = null,
+
     /// All lists, CLASS stores and the input are borrowed. Build stores
     /// with the same complete-case mask as the model. Only multi-CLASS
     /// interactions require an extra pass to discover observed cells.
     pub fn open(budget: *Budget, input: *stream.Reader, plan: Plan) !Reader {
+        return openFor(budget, input, plan, null);
+    }
+
+    /// A selected model has a smaller scoring design, but excludes the
+    /// same observations as the original full design during its final fit.
+    pub fn openFor(budget: *Budget, input: *stream.Reader, plan: Plan, training: ?*const Reader) !Reader {
+        const cohort = if (training) |base| blk: {
+            if (base.input != input or base.budget != budget or base.plan.response != plan.response or
+                base.plan.trials != plan.trials or base.projection != null) return error.SchemaMismatch;
+            break :blk base.cohort orelse base.plan;
+        } else null;
         try numeric(input, plan.response);
         if (plan.trials) |i| try numeric(input, i);
         for (plan.numeric) |i| try numeric(input, i);
@@ -152,7 +173,7 @@ pub const Reader = struct {
             if (term.classes.len > 1) max_keys = @max(max_keys, term.classes.len);
         }
         const a = budget.allocator();
-        var self = Reader{ .input = input, .plan = plan, .width = p, .budget = budget };
+        var self = Reader{ .id = next_id.fetchAdd(1, .monotonic), .input = input, .plan = plan, .width = p, .budget = budget, .cohort = cohort };
         errdefer self.deinit();
         self.entries = try a.alloc(Entry, capacity);
         self.key = try a.alloc(Value, max_keys);
@@ -192,7 +213,7 @@ pub const Reader = struct {
     }
 
     fn eligible(self: *Reader) !?Observation {
-        const plan = self.plan;
+        const plan = self.cohort orelse self.plan;
         rows: while (try self.input.nextSelected(.{ .frequency = .truncate_positive, .weight = .positive_only })) |obs| {
             if (obs.isMissing(plan.response) or exclude(obs, plan.numeric, plan.classes)) continue;
             if (plan.trials) |i| if (obs.isMissing(i)) continue;
@@ -200,14 +221,6 @@ pub const Reader = struct {
             return obs;
         }
         return null;
-    }
-
-    fn tuple(self: *Reader, classes: []const Effect, obs: Observation) !?[]const Value {
-        for (classes, 0..) |c, i| {
-            const rank = try c.rank(obs) orelse return null;
-            self.key[i] = .{ .num = @floatFromInt(rank) };
-        }
-        return self.key[0..classes.len];
     }
 
     fn discover(self: *Reader, classes: []const Effect) !Index {
@@ -229,47 +242,25 @@ pub const Reader = struct {
         return index;
     }
 
-    fn append(self: *Reader, count: *usize, column: usize, value: f64) !void {
-        if (!std.math.isFinite(value)) return error.InvalidObservation;
-        if (value == 0) return;
-        self.entries[count.*] = .{ .column = column, .value = value };
-        count.* += 1;
-    }
-
     /// Sorted nonzero entries, valid until the next pull. Storage depends
     /// on the number of terms, independent of their expanded widths.
     pub fn nextSparse(self: *Reader) !?SparseRow {
+        if (self.projection) |view| {
+            var row = try view.source.nextSparse() orelse return null;
+            var n: usize = 0;
+            for (row.entries) |entry| {
+                const j = view.map[entry.column] orelse continue;
+                self.entries[n] = .{ .column = j, .value = entry.value };
+                n += 1;
+            }
+            row.entries = self.entries[0..n];
+            return row;
+        }
         const obs = try self.eligible() orelse return null;
         const plan = self.plan;
-        var count: usize = 0;
-        if (plan.intercept) try self.append(&count, 0, 1);
-        var pos: usize = @intFromBool(plan.intercept);
-        for (plan.numeric) |i| {
-            try self.append(&count, pos, obs.cells[i].num);
-            pos += 1;
-        }
-        for (plan.classes) |c| {
-            if (try c.rank(obs)) |rank| try self.append(&count, pos + rank, 1);
-            pos += c.width();
-        }
-        for (plan.interactions, self.blocks) |term, *block| {
-            var product: f64 = 1;
-            for (term.numeric) |i| product *= obs.cells[i].num;
-            if (!std.math.isFinite(product)) return error.InvalidObservation;
-            if (product == 0) continue;
-            const offset = switch (term.classes.len) {
-                0 => 0,
-                1 => try term.classes[0].rank(obs) orelse continue,
-                else => blk: {
-                    const key = try self.tuple(term.classes, obs) orelse continue;
-                    break :blk try block.cells.?.find(key) orelse return error.MissingLevel;
-                },
-            };
-            try self.append(&count, block.start + offset, product);
-        }
         const row = SparseRow{
             .source_number = obs.source_number,
-            .entries = self.entries[0..count],
+            .entries = try self.encoder().encode(obs),
             .y = obs.cells[plan.response].num,
             .trials = if (plan.trials) |i| obs.cells[i].num else 1,
             .frequency = obs.frequency.num,
@@ -277,6 +268,19 @@ pub const Reader = struct {
         };
         if (!std.math.isFinite(row.y) or !std.math.isFinite(row.mass()) or !std.math.isFinite(row.trials)) return error.InvalidObservation;
         return row;
+    }
+
+    pub const ScoreRow = struct { source_number: usize, entries: ?[]const Entry };
+
+    /// Keep the training encoding and physical row numbers. Scores require
+    /// predictors only. Missing predictors produce an explicit absent score.
+    pub fn nextScore(self: *Reader) !?ScoreRow {
+        const obs = try self.input.next() orelse return null;
+        return try self.encoder().score(obs);
+    }
+
+    pub fn encoder(self: *Reader) Encoder {
+        return .{ .plan = self.plan, .entries = self.entries, .blocks = self.blocks, .key = self.key };
     }
 
     pub fn ensureDense(self: *Reader) !void {
@@ -299,6 +303,78 @@ pub const Reader = struct {
     }
 };
 
+/// The same encoding for training and new input. No source cursor or
+/// response is needed. Borrowed buffers are valid for one pull.
+pub const Encoder = struct {
+    plan: Plan,
+    entries: []Entry,
+    blocks: []Block,
+    key: []Value,
+
+    fn tuple(self: Encoder, classes: []const Effect, obs: Observation) !?[]const Value {
+        var omitted = false;
+        for (classes, 0..) |c, i| {
+            // Check every level, even if another factor is the reference.
+            const rank = try c.rank(obs) orelse {
+                omitted = true;
+                continue;
+            };
+            self.key[i] = .{ .num = @floatFromInt(rank) };
+        }
+        return if (omitted) null else self.key[0..classes.len];
+    }
+
+    fn append(self: Encoder, count: *usize, column: usize, value: f64) !void {
+        if (!std.math.isFinite(value)) return error.InvalidObservation;
+        if (value == 0) return;
+        self.entries[count.*] = .{ .column = column, .value = value };
+        count.* += 1;
+    }
+
+    pub fn score(self: Encoder, obs: Observation) !Reader.ScoreRow {
+        const absent = Reader.ScoreRow{ .source_number = obs.source_number, .entries = null };
+        if (exclude(obs, self.plan.numeric, self.plan.classes)) return absent;
+        for (self.plan.interactions) |term| if (exclude(obs, term.numeric, term.classes)) return absent;
+        const entries = self.encode(obs) catch |err| switch (err) {
+            error.MissingLevel => return absent,
+            else => return err,
+        };
+        return .{ .source_number = obs.source_number, .entries = entries };
+    }
+
+    fn encode(self: Encoder, obs: Observation) ![]const Entry {
+        const plan = self.plan;
+        var count: usize = 0;
+        if (plan.intercept) try self.append(&count, 0, 1);
+        var pos: usize = @intFromBool(plan.intercept);
+        for (plan.numeric) |i| {
+            try self.append(&count, pos, obs.cells[i].num);
+            pos += 1;
+        }
+        for (plan.classes) |c| {
+            if (try c.rank(obs)) |rank| try self.append(&count, pos + rank, 1);
+            pos += c.width();
+        }
+        for (plan.interactions, self.blocks) |term, *block| {
+            var product: f64 = 1;
+            for (term.numeric) |i| product *= obs.cells[i].num;
+            if (!std.math.isFinite(product)) return error.InvalidObservation;
+            // A zero multiplier still needs valid CLASS levels when
+            // scoring. A new category cannot silently become the reference.
+            const offset = switch (term.classes.len) {
+                0 => 0,
+                1 => try term.classes[0].rank(obs) orelse continue,
+                else => blk: {
+                    const key = try self.tuple(term.classes, obs) orelse continue;
+                    break :blk try block.cells.?.find(key) orelse return error.MissingLevel;
+                },
+            };
+            try self.append(&count, block.start + offset, product);
+        }
+        return self.entries[0..count];
+    }
+};
+
 const Tuples = struct {
     reader: *Reader,
     classes: []const Effect,
@@ -313,7 +389,7 @@ const Tuples = struct {
 
     pub fn nextRawInto(self: *Tuples, dst: []u8) !bool {
         while (try self.reader.eligible()) |obs| {
-            const key = try self.reader.tuple(self.classes, obs) orelse continue;
+            const key = try self.reader.encoder().tuple(self.classes, obs) orelse continue;
             for (key, 0..) |value, i| ct.writeF64(dst[i * 8 ..], value.num);
             return true;
         }

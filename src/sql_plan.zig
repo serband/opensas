@@ -439,7 +439,8 @@ pub const Plan = struct {
         }
         const left = sides[0].ds;
         const descriptor = if (sides.len == 1) left else &plan.joined;
-        if (q.where) |span| {
+        const where = if (q.where) |raw| try Select.whereAliases(a, descriptor, q, raw) else null;
+        if (where) |span| {
             plan.calc_where = Select.calculated(span);
             if (!plan.calc_where) {
                 plan.predicate = try Select.expression(a, span) orelse return error.Ineligible;
@@ -470,7 +471,7 @@ pub const Plan = struct {
         }
         if (plan.fields.items.len == 0 or left.columns.items.len == 0) return error.Ineligible;
         if (plan.calc_where) {
-            plan.predicate = try plan.resultExpr(q.where.?);
+            plan.predicate = try plan.resultExpr(where.?);
             _ = try plan.describe(plan.predicate.?);
         }
         if (request.row_having) |span| {

@@ -28,6 +28,30 @@ pub const Information = struct {
         self.* = undefined;
     }
 
+    /// Selected inversion changes numbers only. Preserve the factor
+    /// without duplicating any lists, fill edges or column indices.
+    pub fn saveValues(self: *const Information) ![]f64 {
+        const values = try self.a.alloc(f64, self.stored);
+        var i = self.diagonal.len;
+        @memcpy(values[0..i], self.diagonal);
+        for (self.lower) |list| for (list.items) |entry| {
+            values[i] = entry.value;
+            i += 1;
+        };
+        std.debug.assert(i == values.len);
+        return values;
+    }
+
+    pub fn restoreValues(self: *Information, values: []const f64) void {
+        var i = self.diagonal.len;
+        @memcpy(self.diagonal, values[0..i]);
+        for (self.lower) |list| for (list.items) |*entry| {
+            entry.value = values[i];
+            i += 1;
+        };
+        std.debug.assert(i == values.len);
+    }
+
     pub fn clear(self: *Information) void {
         @memset(self.diagonal, 0);
         for (self.lower) |list| for (list.items) |*entry| {
@@ -92,14 +116,22 @@ pub const Information = struct {
         }
     }
 
-    pub fn solve(self: *const Information, b: []f64) !void {
+    pub fn solveTranspose(self: *const Information, b: []f64) void {
         var i = b.len;
         while (i > 0) {
             i -= 1;
             for (self.lower[i].items) |e| b[e.column] -= e.value * b[i];
         }
-        for (self.lower, b, self.diagonal) |list, *v, d| {
-            v.* /= d;
+    }
+
+    pub fn solve(self: *const Information, b: []f64) !void {
+        self.solveTranspose(b);
+        for (b, self.diagonal) |*v, d| v.* /= d;
+        try self.solveLower(b);
+    }
+
+    pub fn solveLower(self: *const Information, b: []f64) !void {
+        for (self.lower, b) |list, *v| {
             for (list.items) |e| v.* -= e.value * b[e.column];
             if (!std.math.isFinite(v.*)) return error.Overflow;
         }

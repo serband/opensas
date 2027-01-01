@@ -2735,6 +2735,7 @@ pub const StreamSelect = struct {
                 if (tkKw(tk, word)) return null;
         }
         const q = try parseQueryMode(a, body, true);
+        if (plainCalculated(q) != null) return null;
         if (q.from_opts != null or (q.from_sub == null and q.table.len == 0) or
             q.into.len != 0 or q.order_agg != null or (!q.star and q.items.len == 0)) return null;
         for (q.items) |*it| {
@@ -2806,6 +2807,7 @@ pub const StreamSelect = struct {
 
     pub const case_name = "\x01case";
     pub const calculated = hasCalc;
+    pub const whereAliases = resolveWhereRenames;
 
     // Reuse the SQL arm splitter, but bind the condition and value trees
     // only once. The evaluator selects one branch lazily on each row.
@@ -4378,6 +4380,8 @@ fn rowsMatching(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostic
 
 fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, q_in: Query) diag.Error!?Result {
     var q = q_in;
+    if (plainCalculated(q)) |tk|
+        return diags.fail(error.ParseError, tk.line, "PROC SQL: {s} is not a CALCULATED column in the immediate query.", .{tk.text});
     // GAP-sqlstataggs: unimplemented statistic aggregates (std/var/…) must not
     // fall through to the per-row expression path (silent wrong numbers — see
     // statAggCall). ponytail: guards SELECT items + HAVING; a std() buried in a
@@ -4441,6 +4445,7 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
         return null;
     }
 
+    if (q.where) |wt| q.where = try resolveWhereRenames(arena, ds, q, wt);
     // A WHERE name matching nothing must fail loud, not bind to missing and
     // silently return 0 rows (BUG-sqlwhereunknown / BUG-sqlwherecalcagg).
     if (!(try validateWhereCols(diags, ds, q))) return null;
@@ -6868,6 +6873,62 @@ fn bindSelected(pdv: *Pdv, ds: *Dataset, name: []const u8, len: ?usize, v: Value
     try bindCol(pdv, slot, if (v == .num) .num else .char, len, v);
 }
 
+// SAS 9.4 M9 accepts WHERE f=... for x AS f, but CALCULATED f
+// requires an actual expression. Check each query before rewriting aliases.
+fn plainCalculated(q: Query) ?Token {
+    for (q.items) |it| {
+        if (plainReference(q.items, it.expr_toks orelse it.case_toks orelse it.agg_arg orelse continue)) |tk| return tk;
+    }
+    for (q.group_exprs) |term| if (plainReference(q.items, term)) |tk| return tk;
+    for (q.order) |o| if (plainReference(q.items, o.case_toks orelse o.expr_toks orelse continue)) |tk| return tk;
+    if (q.where) |span| if (plainReference(q.items, span)) |tk| return tk;
+    if (q.having) |span| if (plainReference(q.items, span)) |tk| return tk;
+    return null;
+}
+
+fn plainReference(items: []const Item, span: []const Token) ?Token {
+    var i: usize = 0;
+    while (i < span.len) : (i += 1) {
+        if (span[i].tag == .lparen and atKw(span, i + 1, "select")) {
+            i = sqlCloseParen(span, i);
+            continue;
+        }
+        if (!tkKw(span[i], "calculated") or !atTag(span, i + 1, .name)) continue;
+        i += 1;
+        for (items) |it| {
+            const col = it.alias orelse if (it.col) |c| unqualify(c) else continue;
+            if (!eqi(col, span[i].text)) continue;
+            if (it.col != null and it.agg == null) return span[i];
+            break;
+        }
+    }
+    return null;
+}
+
+fn resolveWhereRenames(a: std.mem.Allocator, ds: *const Dataset, q: Query, span: []const Token) ![]const Token {
+    var out: ?[]Token = null;
+    var i: usize = 0;
+    while (i < span.len) : (i += 1) {
+        if (span[i].tag == .lparen and atKw(span, i + 1, "select")) {
+            i = sqlCloseParen(span, i);
+            continue;
+        }
+        if (tkKw(span[i], "calculated")) {
+            i += 1;
+            continue;
+        }
+        if (span[i].tag != .name or isWhereKw(span[i]) or atTag(span, i + 1, .lparen)) continue;
+        for (q.items) |it| {
+            if (it.agg != null or it.col == null or it.alias == null or !eqi(it.alias.?, span[i].text)) continue;
+            if (whereColVisible(ds, q.alias, span[i].text)) break;
+            if (out == null) out = try a.dupe(Token, span);
+            out.?[i].text = it.col.?;
+            break;
+        }
+    }
+    return out orelse span;
+}
+
 fn selectTokens(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, visible: []const Item, toks: []const Token) ![]const Token {
     if (!hasCalc(toks)) return toks;
     var out: std.ArrayList(Token) = .empty;
@@ -6924,7 +6985,7 @@ fn isWhereKw(tok: Token) bool {
 /// dataset — mirroring the names loadForEvalAlias binds per row: the stored
 /// name, its unqualified form, and `<table>.col` / `<alias>.col` for a
 /// single-table column.
-fn whereColVisible(ds: *Dataset, alias: ?[]const u8, name: []const u8) bool {
+fn whereColVisible(ds: *const Dataset, alias: ?[]const u8, name: []const u8) bool {
     for (ds.columns.items) |c| {
         if (eqi(name, c.name) or eqi(name, unqualify(c.name))) return true;
         if (std.mem.indexOfScalar(u8, c.name, '.') != null) continue;
@@ -7207,11 +7268,6 @@ fn itemNames(arena: std.mem.Allocator, q: Query) ![]const []const u8 {
 /// filtered against a fabricated value (BUG-sqlcasesubquery).
 fn bindComputed(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, ev: *eval.Evaluator, q: Query, names: []const []const u8, corr: RowCtx) diag.Error!void {
     for (q.items, 0..) |it, k| {
-        if (it.agg == null and it.col != null and it.alias != null) {
-            const j = resolveCol(corr.ds, it.col.?) orelse return colNotFound(diags, it.col.?);
-            try bindSelected(ev.pdv, corr.ds, names[k], it.length orelse corr.ds.columns.items[j].len, corr.ds.row(corr.ri)[j]);
-            continue;
-        }
         const v = if (it.case_toks) |ct|
             try evalCase(arena, lib, diags, ev, ct, corr)
         else if (it.expr_toks) |et|

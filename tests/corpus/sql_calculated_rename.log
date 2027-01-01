@@ -1,0 +1,5 @@
+DIRECT id=1 f=2
+DIRECT id=3 f=2
+COMPUTED id=1 f=2
+COMPUTED id=3 f=2
+ERROR(L20): PROC SQL: f is not a CALCULATED column in the immediate query.

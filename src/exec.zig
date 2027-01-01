@@ -3743,7 +3743,7 @@ pub const Executor = struct {
     /// text's own length. After `_infile_ = v` the buffer takes v's length,
     /// and a later record no longer than that pads only to it (`_infile_ =
     /// 'XXX'` then reading `bbb` gives `bbb`); a longer one restores the card
-    /// width. An external file's record is kept as read.
+    /// width. An external record keeps its length unless PAD is active.
     fn infileRecord(self: *Executor, li: usize, rec: []const u8) Error![]const u8 {
         if (!io.card_image) return rec;
         var w = io.effLen(li, rec);
@@ -3751,7 +3751,9 @@ pub const Executor = struct {
             if (rec.len <= l) w = l else self.infile_len = null;
         }
         if (w <= rec.len) return rec;
-        const buf = try self.arena.alloc(u8, w);
+        // A streamed _INFILE_ image only lives for this iteration.
+        // Using the step arena here retains LRECL bytes for every record.
+        const buf = try (self.pdv.value_arena orelse self.arena).alloc(u8, w);
         @memcpy(buf[0..rec.len], rec);
         @memset(buf[rec.len..], ' ');
         return buf;
@@ -13216,6 +13218,30 @@ test "BUG-multiinfilelastwins: two INFILEs keep independent cursors; EOF on the 
     try t.expect(out.indexOf("e1") == null and out.indexOf("e2") == null); // temporaries
     try t.expect(!diagsWarn(&f.diags, "never been referenced"));
     try t.expect(!diagsHave(&f.diags, "uninitialized"));
+}
+
+test "streaming PAD keeps the _INFILE_ image in row scratch" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    var x = f.exec();
+    var bytes: [6]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+    x.pdv.value_arena = scratch.allocator();
+    const saved = io.card_image;
+    const width = io.pad_len;
+    defer {
+        io.card_image = saved;
+        io.pad_len = width;
+    }
+    io.card_image = true;
+    io.pad_len = bytes.len;
+    for ([_][]const u8{ "AB12", "Q", "" }, [_][]const u8{ "AB12  ", "Q     ", "      " }) |record, expected| {
+        scratch.reset();
+        const image = try x.infileRecord(0, record);
+        try t.expect(image.ptr == &bytes);
+        try t.expectEqualStrings(expected, image);
+    }
 }
 
 test "BUG-infilelrecl: the default LRECL 32767 truncates (even past the line buffer); LENGTH= and the NOTE follow" {

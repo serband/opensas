@@ -78,8 +78,12 @@ FIRSTOBS= skips records and OBS= names the absolute last record.
 A failure after reading starts discards staged WORK rows without replay.
 
 The plan needs one external INFILE and one unconditional top-level INPUT.
-It supports FLOWOVER, MISSOVER, TRUNCOVER and STOPOVER. Held records,
-record pointers, multiple INPUT statements, arrays, PAD and mixed SET
+It supports FLOWOVER, MISSOVER, TRUNCOVER and STOPOVER. PAD uses
+LRECL as the logical length. Fixed fields can read virtual blanks.
+A reference to `_INFILE_` materializes a padded image in per-row scratch.
+PAD combined with DSD, an explicit delimiter or LINESIZE stays on
+the ordinary route. Held records, record pointers, multiple INPUT
+statements, arrays and mixed SET
 and INPUT steps stay on the ordinary route. The strict switch below can
 reject those steps before opening the input. A record buffer too large
 for MEMSIZE raises an error. Session metadata, listings and diagnostic
@@ -527,7 +531,9 @@ inner input for every outer row.
 Simple and searched CASE expressions support numeric and character
 results of known type, including conditional aggregates. CALCULATED
 can reference earlier projected expressions and filter detail rows.
-A forward reference raises an error. Detail HAVING evaluates after WHERE
+A forward reference raises an error. In SAS 9.4 M9, a simple rename
+such as `x as f` permits `where f=2`. Using `calculated f` requires a
+computed expression such as `x+0 as f`. Detail HAVING evaluates after WHERE
 using the projected aliases. A compound GROUP BY expression expands
 each input alias in parentheses before the scan. Grouping by a function
 of a value can combine different values, so projecting that value can

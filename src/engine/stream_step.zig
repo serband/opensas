@@ -97,7 +97,10 @@ pub fn supported(program: sas.ast.Program, source: Source) bool {
             seen = true;
         },
         .infile => |inf| {
-            if (source != .infile or file or inf.inline_data or inf.pad) return false;
+            if (source != .infile or file or inf.inline_data) return false;
+            // PAD uses the shared fixed-width reader and a virtual LRECL.
+            // Delimited input has a separate cursor and short-field rules.
+            if (inf.pad and (inf.dsd or inf.dlm != null or inf.linesize != null)) return false;
             file = true;
         },
         .input => |items| {

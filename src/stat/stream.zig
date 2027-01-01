@@ -13,6 +13,11 @@ pub const classes = @import("class_levels.zig");
 
 pub const glm = @import("stream_glm.zig");
 pub const design = @import("design_reader.zig");
+pub const effects = @import("model_effects.zig");
+pub const model_selection = @import("model_selection.zig");
+pub const adjustments = @import("model_adjustments.zig");
+pub const margins = @import("model_margins.zig");
+pub const FittedModel = @import("fitted_model.zig").Model;
 pub const aggregate = @import("stat_aggregate.zig");
 pub const ClassStore = @import("class_store.zig").Store;
 
@@ -222,4 +227,9 @@ test {
     _ = glm;
     _ = @import("stream_tests.zig");
     _ = @import("stream_glm_tests.zig");
+    _ = @import("model_diagnostics_tests.zig");
+    _ = @import("model_store_tests.zig");
+    _ = @import("model_effects_tests.zig");
+    _ = @import("model_adjustments_tests.zig");
+    _ = @import("model_type_iv_tests.zig");
 }

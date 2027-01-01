@@ -12,6 +12,59 @@ pub const Family = union(enum) {
     /// Known NB2 shape parameter alpha in Var(Y) = mu + alpha * mu^2.
     negative_binomial_log: f64,
 
+    pub const Response = struct { mean: f64, derivative: f64 };
+
+    /// Inverse link and slope for response-scale limits and delta errors.
+    pub fn response(self: Family, eta: f64) !Response {
+        if (!std.math.isFinite(eta)) return error.InvalidMean;
+        switch (self) {
+            .gaussian_identity => return .{ .mean = eta, .derivative = 1 },
+            .binomial_logit => {
+                const p = binomial.probability(eta);
+                return .{ .mean = p, .derivative = p * binomial.probability(-eta) };
+            },
+            else => {
+                const mu = @exp(eta);
+                if (!(mu > 0) or !std.math.isFinite(mu)) return error.InvalidMean;
+                return .{ .mean = mu, .derivative = mu };
+            },
+        }
+    }
+
+    pub const Weighted = struct { family: Family, weight: f64 };
+
+    /// GENMOD uses a precision weight for NB2, changing the shape to
+    /// weight / alpha. Unlike FREQ it does not replicate the count.
+    pub fn weighted(self: Family, weight: f64) !Weighted {
+        if (self != .negative_binomial_log) return .{ .family = self, .weight = weight };
+        const alpha = self.negative_binomial_log / weight;
+        if (!(alpha > 0) or !std.math.isFinite(alpha) or !std.math.isFinite(1 / alpha)) return error.InvalidDispersion;
+        return .{ .family = .{ .negative_binomial_log = alpha }, .weight = 1 };
+    }
+
+    pub fn canonical(self: Family) bool {
+        return switch (self) {
+            .gaussian_identity, .binomial_logit, .poisson_log => true,
+            else => false,
+        };
+    }
+
+    /// Negative derivative of the score with respect to eta. An inverse
+    /// Gaussian row can contribute negative curvature. Test definiteness
+    /// only after accumulating the whole matrix.
+    pub fn observed(self: Family, y: f64, n: f64, eta: f64) !f64 {
+        if (self.canonical()) return (try self.evaluate(y, n, eta)).information;
+        const mu = (try self.response(eta)).mean;
+        const info = switch (self) {
+            .gamma_log => y / mu,
+            .inverse_gaussian_log => (2 * (y / mu) - 1) / mu,
+            .negative_binomial_log => |a| (mu / (1 + a * mu)) * ((1 + a * y) / (1 + a * mu)),
+            else => unreachable,
+        };
+        if (!std.math.isFinite(info)) return error.InvalidMean;
+        return info;
+    }
+
     pub fn validate(self: Family, y: f64, n: f64) !void {
         switch (self) {
             .gaussian_identity => {},
@@ -99,6 +152,12 @@ fn bd(x: f64, m: f64) f64 {
 test "streamed link tails keep information and near-saturated deviances stay positive" {
     const t = std.testing;
     const binary: Family = .binomial_logit;
+    const predicted = try binary.response(50);
+    try t.expectEqual(@as(f64, 1), predicted.mean);
+    try t.expectApproxEqRel(@as(f64, 1.9287498479639178e-22), predicted.derivative, 1e-14);
+    const log: Family = .poisson_log;
+    try t.expectError(error.InvalidMean, log.response(1000));
+    try t.expectError(error.InvalidMean, log.response(-1000));
     const right = try binary.evaluate(1, 1, 50);
     const left = try binary.evaluate(0, 1, -50);
     try t.expectApproxEqRel(@as(f64, 1.9287498479639178e-22), right.information, 1e-14);
@@ -116,12 +175,13 @@ test "streamed score matches deviance derivative for each supported family" {
         .gaussian_identity,    .binomial_logit,                   .poisson_log, .gamma_log,
         .inverse_gaussian_log, .{ .negative_binomial_log = 0.5 },
     }) |family| {
-        for ([_]f64{ -0.7, 0.2, 1.25 }) |eta| {
+        for ([_]f64{ -0.7, 0.2, 1.25, 1.6 }) |eta| {
             const h = 1e-5;
             const n: f64 = if (family == .binomial_logit) 5 else 1;
             const current = try family.evaluate(2, n, eta);
             const left = try family.evaluate(2, n, eta - h);
             const right = try family.evaluate(2, n, eta + h);
+            try t.expectApproxEqAbs(try family.observed(2, n, eta), (left.score - right.score) / (2 * h), 2e-8);
             try t.expectApproxEqAbs(current.score, (left.deviance - right.deviance) / (4 * h), 2e-8);
         }
     }

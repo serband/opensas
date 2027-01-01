@@ -304,12 +304,8 @@ fn whereStmtToks(arena: std.mem.Allocator, toks: []const Token) !?[]const Token 
     return out;
 }
 
-/// Create an owned PROC SORT result without deep-copying the input rows yet.
-/// Column metadata and the small 0/1-row cases are copied now; for larger
-/// inputs the external-sort bridge replaces `rows` with freshly built owned
-/// row slices. This avoids the generic Library.put clone (the previous
-/// scratch-arena target caused a second full copy) while keeping the result
-/// independent of its source dataset.
+/// The sort moves references to existing rows. Own their storage before
+/// sorting so a filtered input or replaced member can expire at step end.
 fn buildOwnedSortTarget(lib: *Library, src: *const Dataset, name: []const u8) !*Dataset {
     const owned = try lib.createDataset(name);
     errdefer owned.deinit();
@@ -328,23 +324,32 @@ fn buildOwnedSortTarget(lib: *Library, src: *const Dataset, name: []const u8) !*
         owned.columns.items[idx].label = if (c.label) |l| try arena.dupe(u8, l) else null;
         owned.columns.items[idx].len = c.len;
     }
-    if (src.rows.items.len <= 1) {
-        for (src.rows.items) |row| {
-            const own = try arena.alloc(Value, row.len);
-            for (row, 0..) |v, ci| {
-                own[ci] = switch (v) {
-                    .num => v,
-                    .str => |s| .{ .str = try arena.dupe(u8, s) },
-                };
-            }
-            try owned.rows.append(arena, own);
-        }
-    } else {
-        // The next step is externalSort, which builds a fresh row view in this
-        // arena before the target can be published or used after this step.
-        try owned.rows.appendSlice(arena, src.rows.items);
-    }
+    try owned.rows.ensureTotalCapacity(arena, src.rowCount());
+    for (src.rows.items) |row| try owned.appendRow(row);
     return owned;
+}
+
+test "owned sort result keeps character rows when the input expires" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var lib = Library.init(arena.allocator());
+    lib.backing = t.allocator;
+    defer lib.deinit();
+    const src = try Dataset.createOwned(t.allocator, "src");
+    defer src.deinit();
+    _ = try src.addColumn("key", .num);
+    _ = try src.addColumn("text", .char);
+    try src.appendRow(&.{ .{ .num = 2 }, .{ .str = "second" } });
+    try src.appendRow(&.{ .{ .num = 1 }, .{ .str = "first" } });
+    const target = try buildOwnedSortTarget(&lib, src, "out");
+    defer target.deinit();
+    _ = try dataset_sort.sortDataset(t.allocator, t.io, target, .{
+        .keys = &.{.{ .col = 0 }}, .memory_limit = 65536,
+    });
+    try t.expect(target.row(0).ptr != src.row(1).ptr);
+    try t.expect(target.row(0)[1].str.ptr != src.row(1)[1].str.ptr);
+    try t.expectEqualStrings("first", target.row(0)[1].str);
+    try t.expectEqualStrings("second", target.row(1)[1].str);
 }
 
 test "owned sort target leaves creation dates for Library.put to stamp" {
@@ -8183,7 +8188,7 @@ pub fn runContents(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
         return;
     };
 
-    const ds = (if (in_name) |n| lib.find(n) else lastDataset(lib)) orelse {
+    const ds = (if (in_name) |n| lib.peek(n) else lastDataset(lib)) orelse {
         // BUG-procmissingrc2: missing table = user error (D-009 rc 1), not a
         // gap — the runSort (GH#8) absent-input arm: "File {s} does not
         // exist" + the runExpanded step-halt NOTE, rc 1. NOT unsupported().
@@ -8354,7 +8359,7 @@ pub fn runContents(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                 .{ .num = @floatFromInt(inspec.d) },
                 .{ .num = if (is_num) 1 else 0 }, // JUST
                 .{ .num = @floatFromInt(npos[ci]) },
-                .{ .num = @floatFromInt(ds.rows.items.len) }, // NOBS
+                .{ .num = @floatFromInt(ds.rowCount()) }, // NOBS
                 .{ .str = "V9" },
                 if (ds.crdate) |d| Value{ .num = d } else Value.missing,
                 if (ds.modate) |d| Value{ .num = d } else Value.missing,
@@ -8448,7 +8453,7 @@ fn printOneContents(arena: std.mem.Allocator, out: *std.ArrayList(u8), ds: *Data
     // STAT-DATASET-001: a special data set's TYPE= (SAS prints "Data Set Type  CORR";
     // blank for an ordinary set — omitted here like the blank Label line).
     if (ds.ds_type) |ty| try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Data Set Type  {s}\n", .{ty}));
-    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Observations   {d}\n", .{ds.rows.items.len}));
+    try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Observations   {d}\n", .{ds.rowCount()}));
     try out.appendSlice(arena, try std.fmt.allocPrint(arena, "Variables      {d}\n\n", .{nvar}));
 
     // display order: creation order under VARNUM, else alphabetic by name (SAS
@@ -8583,7 +8588,7 @@ fn dsKill(arena: std.mem.Allocator, lib: *Library, libname: ?[]const u8) void {
     // (BUG-datasetsdeletedisk); the empty stem prefix-matches every member.
     if (!work) {
         const all = std.fmt.allocPrint(arena, "{s}.", .{libname.?}) catch return;
-        _ = unlinkDisk(arena, all, true);
+        _ = unlinkDisk(arena, lib, all, true);
     }
 }
 
@@ -8599,7 +8604,7 @@ fn dsDelete(arena: std.mem.Allocator, lib: *Library, name: []const u8) bool {
     };
     // The on-disk member file too — else the EXIST disk probe (84242c4) still
     // finds it and a later SET resurrects the deleted data (BUG-datasetsdeletedisk).
-    if (unlinkDisk(arena, name, false) > 0) found = true;
+    if (unlinkDisk(arena, lib, name, false) > 0) found = true;
     return found;
 }
 
@@ -8607,12 +8612,12 @@ fn dsDelete(arena: std.mem.Allocator, lib: *Library, name: []const u8) bool {
 /// `pfx:` wildcard / KILL sweep). One-level/WORK names have no disk side.
 /// ponytail: a single-file libname (path ends .sas7bdat/.xpt) is skipped —
 /// deleting a member of a file-libname waits for a real program to need it.
-fn unlinkDisk(arena: std.mem.Allocator, name: []const u8, prefix: bool) usize {
+fn unlinkDisk(arena: std.mem.Allocator, lib: *Library, name: []const u8, prefix: bool) usize {
     const dot = std.mem.indexOfScalar(u8, name, '.') orelse return 0;
     if (eqi(name[0..dot], "work")) return 0;
     const dir = dsfns.librefDir(name[0..dot]) orelse return 0;
     if (io.endsWithIgnoreCase(dir, ".sas7bdat") or io.endsWithIgnoreCase(dir, ".xpt")) return 0;
-    return io.deleteMemberFiles(arena, dir, name[dot + 1 ..], prefix);
+    return io.deleteMemberFiles(arena, dir, name[dot + 1 ..], prefix, lib.diags);
 }
 
 /// Delete every member whose (WORK-stripped) name starts with `pfx` — the
@@ -8628,7 +8633,7 @@ fn dsDeletePrefix(arena: std.mem.Allocator, lib: *Library, pfx: []const u8) usiz
             removed += 1;
         } else i += 1;
     }
-    return removed + unlinkDisk(arena, pfx, true);
+    return removed + unlinkDisk(arena, lib, pfx, true);
 }
 
 /// Drop a leading `work.` from a (possibly two-level) dataset name — mirrors
@@ -8840,7 +8845,22 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, vie
     // BASE is mutated in place like PROC SORT's no-OUT= target — guard the
     // read-only libref BEFORE touching rows (GH#15 pattern, main.zig runSort).
     if (lib.readonlyOut(bn)) return lib.failReadonly(bn);
-    for (data.rows.items) |dr| {
+    // BASE= and DATA= can be the SAME member (`proc append base=a data=a;`
+    // doubles it in SAS 9.4): the loop below grows base.rows, which would
+    // free the very buffer it is iterating (BUG-appendselfcrash, a segfault
+    // past the first reallocation). Snapshot the source row list whenever the
+    // two buffers overlap, so exactly the rows present at entry are appended.
+    const src_rows: []const []const Value = blk: {
+        const d = data.rows.items;
+        const b = base.rows.allocatedSlice();
+        const d0 = @intFromPtr(d.ptr);
+        const b0 = @intFromPtr(b.ptr);
+        const overlap = d.len > 0 and b.len > 0 and
+            d0 < b0 + b.len * @sizeOf([]const Value) and b0 < d0 + d.len * @sizeOf([]const Value);
+        break :blk if (data == @as(*const Dataset, base) or overlap) try arena.dupe([]const Value, d) else d;
+    };
+    try base.rows.ensureUnusedCapacity(base.arena, src_rows.len);
+    for (src_rows) |dr| {
         const row = try base.arena.alloc(Value, base.columns.items.len);
         for (base.columns.items, 0..) |bc, k| {
             var v: Value = if (map[k] != null and compat[k]) dr[map[k].?] else if (bc.type == .char) .{ .str = "" } else Value.missing;
@@ -9074,6 +9094,14 @@ fn appendRun(cx: ProcCtx, proc: []const u8, bn: []const u8, raw: *Dataset, args:
     }
     if (cx.lib.encryptedMember(bn) != null or (cx.lib.find(bn) == null and dsfns.encryptedOnDisk(bn)))
         return failGap(diags, ln, "{s}: appending to encrypted member {s} is not supported", .{ proc, bn });
+    // SAS 9.4 run: a member appended to ITSELF doubles, but not under a WHERE
+    // on the DATA= side (where= option or WHERE statement) — that ERRORs and
+    // adds nothing. A where= on BASE= alone is fine (BUG-appendselfcrash).
+    if (cx.lib.find(bn) == raw and (wstmt != null or (try splitWhereOpts(arena, args.data_opts)).where.len > 0)) {
+        const q = if (std.mem.indexOfScalar(u8, raw.name, '.') == null) try std.fmt.allocPrint(arena, "WORK.{s}", .{raw.name}) else raw.name;
+        try diags.report(.err, ln, "Cannot append the file {s} to itself.", .{try std.ascii.allocUpperString(arena, q)});
+        return diags.fail(error.ExecError, ln, "File cannot be appended to itself when a WHERE statement is in effect.", .{});
+    }
     const data = (try procInputWith(arena, raw, args.data_opts, wstmt, diags, true)).ds;
     if (cx.lib.find(bn)) |base| {
         const view: ?[]const ?[]const u8 = if (args.base_opts.len > 0) try appendBaseView(arena, diags, base, args.base_opts, ln) else null;
@@ -9480,7 +9508,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                     // BUG-datasetschange F1: SAS errors when the target name is
                     // already taken — renaming anyway produced two same-named
                     // members (one shadowed/destroyed). A free target renames as before.
-                    if (lib.find(newq) != null)
+                    if (lib.peek(newq) != null)
                         return diags.fail(error.ExecError, stmt[k].line, "PROC DATASETS: cannot CHANGE {s} to {s}: a member named {s} already exists", .{ stmt[k].text, stmt[k + 2].text, stmt[k + 2].text });
                     // Under NOWARN a missing old-name is skipped silently and the
                     // remaining pairs still rename (GH#66, SAS run); without it
@@ -9488,7 +9516,7 @@ pub fn runDatasets(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) di
                     // The skip needs the member PROVABLY absent: a disk-only
                     // member we cannot rename is still a loud gap.
                     const oldq = try dsQualify(arena, libname, stmt[k].text);
-                    if (lib.encryptedMember(oldq) != null or (lib.find(oldq) == null and dsfns.encryptedOnDisk(oldq)) or dsfns.encryptedOnDisk(newq))
+                    if (lib.encryptedMember(oldq) != null or (lib.peek(oldq) == null and dsfns.encryptedOnDisk(oldq)) or dsfns.encryptedOnDisk(newq))
                         return failGap(diags, kw.line, "PROC DATASETS: CHANGE involving an encrypted member is not supported", .{});
                     if (!try dsRename(lib, oldq, newq) and !(nowarn and !dsfns.onDisk(oldq)))
                         unsupported("PROC DATASETS: CHANGE member not found");
@@ -13268,6 +13296,7 @@ pub fn decodeProcBy(arena: std.mem.Allocator, encoded: []const []const u8) error
 }
 
 pub fn lastDataset(lib: *Library) ?*Dataset {
+    if (lib.streamed_last) |last| return last.load(last.ctx, last.name);
     const n = lib.sets.items.len;
     if (n == 0) return null;
     // An implicit input has no DATA= options to supply a key.
@@ -13276,7 +13305,7 @@ pub fn lastDataset(lib: *Library) ?*Dataset {
         if (lib.diags) |d| d.report(.err, 0, "ENCRYPTKEY required for {s}. Use explicit DATA= with a key.", .{name}) catch {};
         return null;
     }
-    return lib.sets.items[n - 1];
+    return lib.find(name);
 }
 
 pub fn eqi(a: []const u8, b: []const u8) bool {

@@ -5,7 +5,8 @@
 //!   in-memory run buffer, sorts row indices stably with exact SAS comparison
 //!   (`._ < . < .A .. .Z < real numbers`, blank-padded chars, optional
 //!   `SORTSEQ=LINGUISTIC` case-fold), and writes each sorted run back into a
-//!   temporary `ColumnTable` backed by the `BufferPool` (which spills to disk).
+//!   continuous file range for packed native runs, or a temporary
+//!   `ColumnTable` backed by the `BufferPool` for columnar runs.
 //!
 //! Phase 2 (K-Way Merge, multi-pass when needed):
 //!   Repeatedly merges up to `fan_in` runs using a min-heap (tie-breaking on
@@ -37,6 +38,11 @@ pub const SortOptions = struct {
     run_memory_budget: usize,
     /// Upper cap on runs merged simultaneously in one pass.
     max_merge_fan_in: usize = 16,
+    /// Spill packed records together when the entire row fits one block.
+    /// Comparison and deduplication always use the original column schema.
+    packed_runs: bool = false,
+    /// The caller owns an empty, private spill file for this sort.
+    sequential_runs: bool = false,
 };
 
 pub const SortStats = struct {
@@ -57,7 +63,7 @@ fn computeColOffsets(allocator: std.mem.Allocator, schema: []const ColSpec) Erro
     return offs;
 }
 
-fn compareRawRows(
+pub fn compareRawRows(
     schema: []const ColSpec,
     offsets: []const usize,
     keys: []const SortKey,
@@ -79,16 +85,39 @@ fn compareRawRows(
     return .eq;
 }
 
+// Match proc.sameKey: SORTSEQ controls the ordering, while NODUPKEY
+// compares adjacent stored values without folding their case.
 fn keysEqual(
     schema: []const ColSpec,
     offsets: []const usize,
     keys: []const SortKey,
-    linguistic: bool,
     a: []const u8,
     b: []const u8,
 ) bool {
-    return compareRawRows(schema, offsets, keys, linguistic, a, b) == .eq;
+    return compareRawRows(schema, offsets, keys, false, a, b) == .eq;
 }
+
+/// Reserve merge heads and a previous row before choosing a block size.
+/// Otherwise a budget exactly divisible by the preferred block size can
+/// reject a sort which would fit with smaller blocks.
+pub fn chooseBlockSize(limit: usize, preferred: usize, ncols: usize, widest: usize, row_bytes: usize) !usize {
+    const min_blocks = @max(ncols * 3, ncols * 2 + 3);
+    const reserve = std.math.mul(usize, row_bytes +| @sizeOf(u32), 3) catch return error.MemoryBudgetTooSmall;
+    const available = (limit -| reserve) / min_blocks;
+    const minimum = std.mem.alignForward(usize, @max(@as(usize, 4096), widest), 8);
+    if (available < minimum) return error.MemoryBudgetTooSmall;
+    var size = @max(minimum, std.mem.alignForward(usize, preferred, 8));
+    while (size > available) size = @max(minimum, std.mem.alignForward(usize, size / 2, 8));
+    return size;
+}
+
+test "block choice leaves room for merge heads at an exact block boundary" {
+    try std.testing.expectEqual(32768, try chooseBlockSize(320 * 1024, 65536, 1, 8, 8));
+    try std.testing.expectEqual(4096, try chooseBlockSize(5 * 4096 + 36, 65536, 1, 8, 8));
+    try std.testing.expectError(error.MemoryBudgetTooSmall, chooseBlockSize(5 * 4096 + 35, 65536, 1, 8, 8));
+}
+
+pub const SortResult = struct { table: ColumnTable, stats: SortStats };
 
 /// Sort `input` into a newly returned `ColumnTable` owned by the caller.
 pub fn externalSort(
@@ -96,21 +125,43 @@ pub fn externalSort(
     pool: *BufferPool,
     input: *const ColumnTable,
     opts: SortOptions,
-) Error!struct { table: ColumnTable, stats: SortStats } {
-    var stats = SortStats{ .rows_in = input.row_count };
+) Error!SortResult {
+    if (input.row_count == 0)
+        return .{ .table = try ColumnTable.init(allocator, pool, input.schema), .stats = .{} };
+    var scan = try input.scanner(allocator, null);
+    defer scan.deinit();
+    var out = try ColumnTable.init(allocator, pool, input.schema);
+    errdefer out.deinit();
+    var writer = try out.writer();
+    defer writer.finish();
+    const stats = try sortRows(allocator, pool, input.schema, &scan, &writer, opts);
+    return .{ .table = out, .stats = stats };
+}
+
+/// Read packed rows directly into the sort buffer. The source supplies
+/// nextRawInto and finishIfExhausted, including for files without row counts.
+/// Only intermediate runs use temporary tables. The last pass goes directly
+/// to the caller's appendRawRow, which can write a file or a ColumnTable.
+pub fn sortRows(
+    allocator: std.mem.Allocator,
+    pool: *BufferPool,
+    schema: []const ColSpec,
+    scan: anytype,
+    destination: anytype,
+    opts: SortOptions,
+) !SortStats {
+    var stats = SortStats{};
     const orig_pool_limit = pool.memory_limit;
     defer pool.setMemoryLimit(orig_pool_limit) catch {};
 
-    // Empty input: return empty table with identical schema.
-    if (input.row_count == 0) {
-        const out = try ColumnTable.init(allocator, pool, input.schema);
-        return .{ .table = out, .stats = stats };
-    }
-
-    const row_bytes = input.row_bytes;
-    const ncols = input.schema.len;
-    if (ncols == 0) return error.SchemaMismatch;
-    const col_offsets = try computeColOffsets(allocator, input.schema);
+    const row_bytes = ct_mod.rowByteWidth(schema);
+    const packed_schema = [_]ColSpec{ColSpec.char("", row_bytes)};
+    const run_schema: []const ColSpec = if (opts.packed_runs and row_bytes <= pool.block_size) &packed_schema else schema;
+    const ncols = run_schema.len;
+    const sequential = opts.sequential_runs;
+    if (sequential and (pool.spill_file == null or pool.blocks.items.len != 0 or row_bytes > pool.block_size)) return error.SchemaMismatch;
+    if (schema.len == 0) return error.SchemaMismatch;
+    const col_offsets = try computeColOffsets(allocator, schema);
     defer allocator.free(col_offsets);
 
     // Reserve enough pool budget for input scanner + output writer (2 blocks per col).
@@ -129,8 +180,9 @@ pub fn externalSort(
     try pool.setMemoryLimit(opts.total_memory_budget - run_bytes);
 
     var runs: std.ArrayList(ColumnTable) = .empty;
-    errdefer {
-        for (runs.items) |*r| r.deinit();
+    var consumed: usize = 0;
+    defer {
+        for (runs.items[consumed..]) |*r| r.deinit();
         runs.deinit(allocator);
     }
 
@@ -141,8 +193,8 @@ pub fn externalSort(
         const indices = try allocator.alloc(u32, max_rows_per_run);
         defer allocator.free(indices);
 
-        var scan = try input.scanner(allocator, null);
-        defer scan.deinit();
+        var disk = RunWriter{ .pool = pool };
+        defer if (disk.buf.len != 0) allocator.free(disk.buf);
 
         const SortCtx = struct {
             buf: []const u8,
@@ -175,55 +227,58 @@ pub fn externalSort(
                 n += 1;
             }
             if (n == 0) break;
+            stats.rows_in += n;
 
             // Stable merge sort on indices preserves SAS tie order.
             std.sort.block(u32, indices[0..n], SortCtx{
                 .buf = run_buf,
                 .row_bytes = row_bytes,
-                .schema = input.schema,
+                .schema = schema,
                 .offsets = col_offsets,
                 .keys = opts.keys,
                 .ling = opts.linguistic,
             }, SortCtx.less);
 
-            // Release input scanner pins before writing if memory is tight.
-            const single_run_final = (scan.cur_row >= input.row_count and runs.items.len == 0);
-            if (single_run_final) scan.releasePins();
+            // Even an exactly full first run can be the only one.
+            const exhausted = try scan.finishIfExhausted();
+            stats.runs_created += 1;
+            if (exhausted and stats.runs_created == 1) {
+                var prev: ?[]const u8 = null;
+                for (indices[0..n]) |idx| {
+                    const row = run_buf[@as(usize, idx) * row_bytes ..][0..row_bytes];
+                    if (opts.nodupkey and prev != null and keysEqual(schema, col_offsets, opts.keys, prev.?, row)) {
+                        stats.duplicates_dropped += 1;
+                        continue;
+                    }
+                    try destination.appendRawRow(row);
+                    prev = row;
+                }
+                stats.rows_out = stats.rows_in - stats.duplicates_dropped;
+                return stats;
+            }
 
-            var run_tbl = try ColumnTable.init(allocator, pool, input.schema);
+            if (sequential) {
+                if (disk.buf.len == 0) disk.buf = try allocator.alloc(u8, pool.block_size);
+                for (indices[0..n]) |idx|
+                    try disk.appendRawRow(run_buf[@as(usize, idx) * row_bytes ..][0..row_bytes]);
+                if (exhausted) break;
+                continue;
+            }
+
+            var run_tbl = try ColumnTable.init(allocator, pool, run_schema);
             errdefer run_tbl.deinit();
             var w = try run_tbl.writer();
-            var prev_row: ?[]const u8 = null;
-            for (indices[0..n]) |idx| {
-                const r = run_buf[@as(usize, idx) * row_bytes .. (@as(usize, idx) + 1) * row_bytes];
-                if (single_run_final and opts.nodupkey) {
-                    if (prev_row) |p| {
-                        if (keysEqual(input.schema, col_offsets, opts.keys, opts.linguistic, p, r)) {
-                            stats.duplicates_dropped += 1;
-                            continue;
-                        }
-                    }
-                    prev_row = r;
-                }
-                try w.appendRawRow(r);
-            }
-            w.finish();
-
+            defer w.finish();
+            for (indices[0..n]) |idx|
+                try w.appendRawRow(run_buf[@as(usize, idx) * row_bytes ..][0..row_bytes]);
             try runs.append(allocator, run_tbl);
-            stats.runs_created += 1;
+            if (exhausted) break;
         }
+        if (sequential) try disk.flush();
     }
 
-    // Run buffer is now freed — restore the full BufferPool memory budget for merging!
+    if (stats.rows_in == 0) return stats;
     try pool.setMemoryLimit(orig_pool_limit);
-
-    // Fast path: everything fit in a single sorted run.
-    if (runs.items.len == 1) {
-        const out = runs.pop().?;
-        runs.deinit(allocator);
-        stats.rows_out = out.row_count;
-        return .{ .table = out, .stats = stats };
-    }
 
     // ── Phase 2: Multi-Pass K-Way Merge ──────────────────────────────────────
     // Ensure `fan_in` scanners + 1 output writer fit inside the pool's block
@@ -254,74 +309,154 @@ pub fn externalSort(
     if (fan_in < 2) return error.OutOfBufferMemory;
     try pool.setMemoryLimit(merge_pool_limit);
 
-    while (runs.items.len > 1) {
+    if (sequential) {
+        try mergeRanges(allocator, pool, schema, col_offsets, opts, &stats, max_rows_per_run, fan_in, destination);
+        stats.rows_out = stats.rows_in - stats.duplicates_dropped;
+        return stats;
+    }
+
+    while (runs.items.len > fan_in) {
         stats.merge_passes += 1;
         var next_runs: std.ArrayList(ColumnTable) = .empty;
         errdefer {
             for (next_runs.items) |*r| r.deinit();
             next_runs.deinit(allocator);
         }
-
-        const is_final_pass = runs.items.len <= fan_in;
-        var start: usize = 0;
-        while (start < runs.items.len) {
-            const end = @min(start + fan_in, runs.items.len);
-            const batch = runs.items[start..end];
+        // Transfer each batch exactly once, even if a later read/write fails.
+        while (consumed < runs.items.len) {
+            const end = @min(consumed + fan_in, runs.items.len);
+            const batch = runs.items[consumed..end];
             if (batch.len == 1) {
                 try next_runs.append(allocator, batch[0]);
-                // Zero out moved entry so cleanup doesn't double-free.
-                batch[0].col_blocks = &.{};
-                batch[0].schema = &.{};
-                batch[0].rows_per_block = &.{};
-                start = end;
-                continue;
+            } else {
+                var merged = try ColumnTable.init(allocator, pool, run_schema);
+                errdefer merged.deinit();
+                var w = try merged.writer();
+                defer w.finish();
+                try mergeBatch(allocator, batch, schema, col_offsets, opts, false, &stats, &w);
+                try next_runs.append(allocator, merged);
+                for (batch) |*r| r.deinit();
             }
-
-            var merged = try mergeBatch(
-                allocator,
-                pool,
-                batch,
-                col_offsets,
-                opts.keys,
-                opts.linguistic,
-                is_final_pass and opts.nodupkey,
-                &stats.duplicates_dropped,
-            );
-            errdefer merged.deinit();
-
-            // Immediately free input run blocks to reclaim RAM & disk slots.
-            for (batch) |*r| r.deinit();
-            try next_runs.append(allocator, merged);
-            start = end;
+            consumed = end;
         }
-
         runs.deinit(allocator);
         runs = next_runs;
+        consumed = 0;
     }
 
-    const final_tbl = runs.pop().?;
-    runs.deinit(allocator);
-    stats.rows_out = final_tbl.row_count;
-    return .{ .table = final_tbl, .stats = stats };
+    stats.merge_passes += 1;
+    try mergeBatch(allocator, runs.items, schema, col_offsets, opts, opts.nodupkey, &stats, destination);
+    stats.rows_out = stats.rows_in - stats.duplicates_dropped;
+    return stats;
+}
+
+// Runs have equal lengths except for the last one. Derive each range
+// from its position, so no block or run directory grows with row count.
+// Two alternating regions of the same anonymous file suffice for any
+// number of passes. The final merge goes directly to the caller.
+const RunWriter = struct {
+    pool: *BufferPool,
+    buf: []u8 = &.{},
+    used: usize = 0,
+    offset: u64 = 0,
+
+    fn appendRawRow(self: *RunWriter, raw: []const u8) !void {
+        if (self.buf.len - self.used < raw.len) try self.flush();
+        @memcpy(self.buf[self.used..][0..raw.len], raw);
+        self.used += raw.len;
+    }
+
+    fn flush(self: *RunWriter) !void {
+        if (self.used == 0) return;
+        const pool = self.pool;
+        const end = std.math.add(u64, self.offset, self.used) catch return error.SpillIoError;
+        pool.spill_file.?.writePositionalAll(pool.io.?, self.buf[0..self.used], self.offset) catch return error.SpillIoError;
+        self.offset = end;
+        pool.stats.spills_to_disk += 1;
+        pool.stats.bytes_written_disk += self.used;
+        pool.stats.spill_file_high_water_bytes = @max(pool.stats.spill_file_high_water_bytes, end);
+        self.used = 0;
+    }
+};
+
+const RunReader = struct {
+    pool: *BufferPool,
+    buf: []u8,
+    offset: u64,
+    left: usize,
+    pending: []const u8 = &.{},
+
+    fn nextRawInto(self: *RunReader, raw: []u8) !bool {
+        if (self.pending.len == 0) {
+            if (self.left == 0) return false;
+            const rows = @min(self.left, self.buf.len / raw.len);
+            const buf = self.buf[0 .. rows * raw.len];
+            const pool = self.pool;
+            const got = pool.spill_file.?.readPositionalAll(pool.io.?, buf, self.offset) catch return error.SpillIoError;
+            if (got != buf.len) return error.SpillIoError;
+            pool.stats.bytes_read_disk += got;
+            pool.stats.reloads_from_disk += 1;
+            self.offset += got;
+            self.left -= rows;
+            self.pending = buf;
+        }
+        @memcpy(raw, self.pending[0..raw.len]);
+        self.pending = self.pending[raw.len..];
+        return true;
+    }
+};
+
+fn mergeRanges(a: std.mem.Allocator, pool: *BufferPool, schema: []const ColSpec, offsets: []const usize, opts: SortOptions, stats: *SortStats, run_len: usize, fan_in: usize, destination: anytype) !void {
+    const width = ct_mod.rowByteWidth(schema);
+    const extent = std.math.mul(u64, width, stats.rows_in) catch return error.SpillIoError;
+    if (extent > std.math.maxInt(u64) / 2) return error.SpillIoError;
+    const k = @min(fan_in, stats.runs_created);
+    const readers = try a.alloc(RunReader, k);
+    defer a.free(readers);
+    const pages = try a.alloc(u8, (k + 1) * pool.block_size);
+    defer a.free(pages);
+    pool.stats.peak_resident_bytes = @max(pool.stats.peak_resident_bytes, pages.len);
+    var input: u64 = 0;
+    var length = run_len;
+    while (true) {
+        stats.merge_passes += 1;
+        const next_length = length *| k;
+        const last = next_length >= stats.rows_in;
+        var writer = RunWriter{ .pool = pool, .buf = pages[k * pool.block_size ..], .offset = extent - input };
+        var start: usize = 0;
+        while (start < stats.rows_in) {
+            var n: usize = 0;
+            while (n < k and start < stats.rows_in) : (n += 1) {
+                const rows = @min(length, stats.rows_in - start);
+                readers[n] = .{
+                    .pool = pool,
+                    .buf = pages[n * pool.block_size ..][0..pool.block_size],
+                    .offset = input + start * width,
+                    .left = rows,
+                };
+                start += rows;
+            }
+            if (last) return mergeScanners(a, readers[0..n], schema, offsets, opts, opts.nodupkey, stats, destination);
+            try mergeScanners(a, readers[0..n], schema, offsets, opts, false, stats, &writer);
+        }
+        try writer.flush();
+        if (writer.offset != extent - input + extent) return error.SpillIoError;
+        input = extent - input;
+        length = next_length;
+    }
 }
 
 fn mergeBatch(
     allocator: std.mem.Allocator,
-    pool: *BufferPool,
     batch: []ColumnTable,
+    schema: []const ColSpec,
     col_offsets: []const usize,
-    keys: []const SortKey,
-    linguistic: bool,
+    opts: SortOptions,
     dedup: bool,
-    duplicates_dropped: *usize,
-) Error!ColumnTable {
+    stats: *SortStats,
+    destination: anytype,
+) !void {
     const k = batch.len;
-    const schema = batch[0].schema;
-    const row_bytes = batch[0].row_bytes;
-
-    var out = try ColumnTable.init(allocator, pool, schema);
-    errdefer out.deinit();
-
     const scanners = try allocator.alloc(ct_mod.TableScanner, k);
     defer allocator.free(scanners);
     var opened: usize = 0;
@@ -333,6 +468,14 @@ fn mergeBatch(
         opened += 1;
     }
 
+    try mergeScanners(allocator, scanners, schema, col_offsets, opts, dedup, stats, destination);
+}
+
+fn mergeScanners(allocator: std.mem.Allocator, scanners: anytype, schema: []const ColSpec, col_offsets: []const usize, opts: SortOptions, dedup: bool, stats: *SortStats, destination: anytype) !void {
+    const k = scanners.len;
+    const row_bytes = ct_mod.rowByteWidth(schema);
+    const keys = opts.keys;
+    const linguistic = opts.linguistic;
     // One head-row buffer per run in the merge batch.
     const heads_buf = try allocator.alloc(u8, k * row_bytes);
     defer allocator.free(heads_buf);
@@ -387,10 +530,7 @@ fn mergeBatch(
         }
     }
 
-    var w = try out.writer();
-    defer w.finish();
-
-    const prev_buf = try allocator.alloc(u8, row_bytes);
+    const prev_buf = try allocator.alloc(u8, if (dedup) row_bytes else 0);
     defer allocator.free(prev_buf);
     var has_prev = false;
 
@@ -398,13 +538,13 @@ fn mergeBatch(
         const r = heads_buf[top.run_idx * row_bytes .. (top.run_idx + 1) * row_bytes];
         var emit = true;
         if (dedup and has_prev) {
-            if (keysEqual(schema, col_offsets, keys, linguistic, prev_buf, r)) {
+            if (keysEqual(schema, col_offsets, keys, prev_buf, r)) {
                 emit = false;
-                duplicates_dropped.* += 1;
+                stats.duplicates_dropped += 1;
             }
         }
         if (emit) {
-            try w.appendRawRow(r);
+            try destination.appendRawRow(r);
             if (dedup) {
                 @memcpy(prev_buf, r);
                 has_prev = true;
@@ -415,8 +555,6 @@ fn mergeBatch(
             try heap.push(allocator, .{ .run_idx = top.run_idx, .seq = top.seq + 1 });
         }
     }
-
-    return out;
 }
 
 test "external_sort nodupkey removes duplicates when input fills exactly one run" {
@@ -448,4 +586,39 @@ test "external_sort nodupkey removes duplicates when input fills exactly one run
     try std.testing.expectEqual(@as(usize, 0), res.stats.merge_passes);
     try std.testing.expectEqual(@as(usize, 10), out.row_count);
     try std.testing.expectEqual(@as(usize, 990), res.stats.duplicates_dropped);
+}
+
+test "NODUPKEY uses exact adjacent keys under linguistic ordering in both sort phases" {
+    const t = std.testing;
+    var pool = try BufferPool.init(t.allocator, null, null, 1024 * 1024, 4096);
+    defer pool.deinit();
+    const schema = [_]ColSpec{ColSpec.char("key", 1)};
+    var input = try ColumnTable.init(t.allocator, &pool, &schema);
+    defer input.deinit();
+    var w = try input.writer();
+    for ([_][]const u8{ "B", "a", "A", "A", "b", "b" }) |s| try w.appendRow(&.{.{ .str = s }});
+    w.finish();
+
+    for ([_]usize{ 1024, 10 }) |budget| {
+        const res = try externalSort(t.allocator, &pool, &input, .{
+            .keys = &.{.{ .col = 0 }},
+            .linguistic = true,
+            .nodupkey = true,
+            .total_memory_budget = 1024 * 1024,
+            .run_memory_budget = budget,
+            .max_merge_fan_in = 2,
+        });
+        var out = res.table;
+        defer out.deinit();
+        try t.expectEqual(budget == 10, res.stats.merge_passes > 0);
+        try t.expectEqual(2, res.stats.duplicates_dropped);
+        var scan = try out.scanner(t.allocator, null);
+        defer scan.deinit();
+        var row: [1]u8 = undefined;
+        for ("aABb") |key| {
+            try t.expect(try scan.nextRawInto(&row));
+            try t.expectEqual(key, row[0]);
+        }
+        try t.expect(!try scan.nextRawInto(&row));
+    }
 }

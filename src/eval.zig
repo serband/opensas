@@ -67,6 +67,8 @@ pub const Evaluator = struct {
     /// f64) so `lag()` of a CHARACTER variable returns the prior row's string
     /// (BUG-lagchar); DIF still coerces to numeric. Fresh per Evaluator — i.e.
     /// per DATA step — so it resets between steps but survives the iteration loop.
+    /// Stream queues own and release their payloads independently of the step arena.
+    queue_allocator: ?std.mem.Allocator = null,
     lag: std.StringHashMapUnmanaged(std.ArrayList(Value)) = .empty,
     /// Allocator for cross-iteration state (the `lag` map and its FIFOs/RNG
     /// streams): the DATA-step executor swaps `arena` to a per-row scratch
@@ -302,6 +304,15 @@ pub const Evaluator = struct {
     }
 
     fn evalCall(self: *Evaluator, site: *const ast.Expr, c: ast.Call) Error!Value {
+        // Private conditional node emitted by StreamSelect. Unselected
+        // arms must not evaluate (e.g. division by a zero denominator).
+        if (std.mem.eql(u8, c.name, "\x01case") and c.args.len >= 3 and c.args.len % 2 == 1) {
+            var i: usize = 0;
+            while (i + 1 < c.args.len) : (i += 2) {
+                if ((try self.eval(&c.args[i])).truthy()) return self.eval(&c.args[i + 1]);
+            }
+            return self.eval(&c.args[i]);
+        }
         const literal_prxparse = std.ascii.eqlIgnoreCase(c.name, "prxparse") and
             c.args.len == 1 and c.args[0] == .str;
         if (literal_prxparse) if (self.prx_literal_ids.get(site)) |id| {

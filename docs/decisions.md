@@ -29,8 +29,9 @@ header or function comment), with its guard and its check.
   forbids.
 - D-005 Preserve directory LIBNAME sources. [files: src/main.zig, src/io.zig]
   Do not write native/CSV output beside an existing `member.xpt`.
-  `writeLibOutputs` skips datasets still represented by the same object
-  recorded in `loaded_ro` (`shouldPersist` checks identity, not contents).
+  `writeLibOutputs` skips loaded inputs while `read_only_loaded` is set.
+  Clear it when SQL or a procedure modifies a member in place. Keep it
+  set for reads and updates or deletes that match no rows (GH#133).
   Directory outputs otherwise use authoritative `.sas7bdat` plus a CSV
   sidecar; `io.member_exts` reload priority is `.sas7bdat`, `.xpt`, `.csv`.
 - D-006 Hermetic suites (unit/corpus/programs) live in `zig build`; env-heavy

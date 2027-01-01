@@ -1,0 +1,399 @@
+//! Ordered lookup join. Keep left scan order and every matching right row
+//! in source order. A duplicate run can span arbitrarily many disk pages.
+//! The right projection starts with the equality columns in ON order.
+const std = @import("std");
+const batch = @import("batch.zig");
+const ct = @import("column_table.zig");
+const order = @import("order.zig");
+const SortKey = @import("external_sort.zig").SortKey;
+const Spool = @import("work.zig").Spool;
+const Value = @import("../value.zig").Value;
+const Budget = @import("budget.zig").Budget;
+
+pub const Metrics = struct {
+    rows: usize = 0,
+    runs: usize = 0,
+    sort_write: u64 = 0,
+    sort_read: u64 = 0,
+    index_write: u64 = 0,
+    index_read: u64 = 0,
+    reused_work: bool = false,
+};
+
+fn ceiling(n: usize, divisor: usize) usize {
+    return n / divisor + @as(usize, @intFromBool(n % divisor != 0));
+}
+
+pub const Index = struct {
+    spool: Spool = .{},
+    borrowed: ?std.Io.File = null,
+    schema: []const ct.ColSpec,
+    keys: usize,
+    key_bytes: usize,
+    samples: []u8 = &.{},
+    minimum: []u8 = &.{},
+    stride: usize = 1,
+    page_first: usize = 0,
+    page_rows: usize = 0,
+    cursor: usize = 0,
+    stats: Metrics = .{},
+
+    pub fn deinit(self: *Index) void {
+        self.spool.a.free(self.minimum);
+        self.spool.a.free(self.samples);
+        self.spool.deinit();
+    }
+
+    pub fn build(budget: *Budget, io: std.Io, source: batch.Source, p: batch.Projection, keys: usize) !Index {
+        if (keys == 0 or keys > p.schema.len) return error.SchemaMismatch;
+        const count = source.count() orelse return error.UnknownCount;
+        const a = budget.allocator();
+        var index = Index{
+            .schema = p.schema,
+            .keys = keys,
+            .key_bytes = ct.rowByteWidth(p.schema[0..keys]),
+        };
+        try index.spool.init(budget, io, ct.rowByteWidth(p.schema));
+        errdefer index.deinit();
+        if (count == 0) return index;
+        const capacity = index.spool.buf.len / index.spool.width;
+        if (count > capacity) {
+            // Sample only keys. A larger input increases the distance
+            // between samples once the directory reaches its memory cap.
+            const slots = @max(1, (budget.limit - budget.used) / 12 / index.key_bytes);
+            index.stride = @max(1, @min(capacity, 4096 / index.spool.width), ceiling(count, slots));
+            index.minimum = try a.alloc(u8, index.key_bytes);
+            index.samples = try a.alloc(u8, try std.math.mul(usize, index.key_bytes, ceiling(count, index.stride)));
+        }
+        const by = try a.alloc(SortKey, keys);
+        defer a.free(by);
+        for (by, 0..) |*key, i| key.* = .{ .col = i };
+        var scan = try batch.Scan.open(budget, source, p, .all, 1024);
+        defer scan.batch.deinit();
+        index.stats.rows = count;
+        if (source == .work and index.samples.len > 0 and try index.reuseWork(a, &scan, by)) return index;
+        const sorted = try order.execute(budget, io, &scan, &index, .{ .keys = by });
+        if (scan.rows != count or index.spool.rows != count) return error.IncompleteRead;
+        try index.spool.finishWrites();
+        index.stats = .{
+            .rows = count,
+            .runs = sorted.stats.runs_created,
+            .sort_write = sorted.pool.bytes_written_disk,
+            .sort_read = sorted.pool.bytes_read_disk,
+            .index_write = index.spool.written,
+        };
+        return index;
+    }
+
+    /// A WORK member already in the required layout and order can serve
+    /// as its own index. Verify every adjacent key before borrowing it.
+    fn reuseWork(self: *Index, a: std.mem.Allocator, scan: *batch.Scan, by: []const SortKey) !bool {
+        const file = scan.source.work.work_file.?;
+        const p = scan.batch.projection;
+        // A leading projection has the same offsets even if the file
+        // contains extra trailing columns. Read using its physical stride.
+        if (file.width > self.spool.buf.len) return false;
+        for (p.columns, 0..) |col, i| if (col != i) return false;
+        const prev = try a.alloc(u8, self.key_bytes);
+        defer a.free(prev);
+        const raw = self.spool.buf[0..file.width];
+        var rows = batch.Rows{ .scan = scan };
+        var n: usize = 0;
+        while (try rows.nextRawInto(raw)) : (n += 1) {
+            if (n != 0 and @import("external_sort.zig").compareRawRows(self.schema, file.offsets, by, false, prev, raw) == .gt) {
+                scan.rewind();
+                return false;
+            }
+            @memcpy(prev, raw[0..self.key_bytes]);
+            self.sample(n, raw);
+        }
+        if (n != file.rows) return error.IncompleteRead;
+        self.borrowed = file.handle;
+        self.spool.width = file.width;
+        self.spool.rows = n;
+        self.stats.reused_work = true;
+        return true;
+    }
+
+    fn sample(self: *Index, n: usize, raw: []const u8) void {
+        if (self.samples.len == 0) return;
+        if (n == 0) @memcpy(self.minimum, raw[0..self.key_bytes]);
+        if ((n + 1) % self.stride != 0 and n + 1 != self.stats.rows) return;
+        const offset = n / self.stride * self.key_bytes;
+        @memcpy(self.samples[offset..][0..self.key_bytes], raw[0..self.key_bytes]);
+    }
+
+    pub fn appendRawRow(self: *Index, raw: []const u8) !void {
+        if (raw.len != self.spool.width) return error.SchemaMismatch;
+        self.sample(self.spool.rows, raw);
+        @memcpy(try self.spool.reserve(), raw);
+    }
+
+    /// Once sealed, reuse the write buffer for reads. No second copy of
+    /// the table is needed, including when it fits entirely in this buffer.
+    fn row(self: *Index, n: usize) ![]const u8 {
+        const width = self.spool.width;
+        if (self.spool.file orelse self.borrowed) |file| {
+            if (n < self.page_first or n >= self.page_first + self.page_rows) {
+                const per_page = @min(self.spool.buf.len / width, self.stride);
+                self.page_first = n / per_page * per_page;
+                self.page_rows = @min(per_page, self.spool.rows - self.page_first);
+                const buf = self.spool.buf[0 .. self.page_rows * width];
+                const offset = try std.math.mul(u64, self.page_first, width);
+                if (try file.readPositionalAll(self.spool.io, buf, offset) != buf.len) return error.IncompleteRead;
+                self.stats.index_read += buf.len;
+            }
+        }
+        return self.spool.buf[(n - self.page_first) * width ..][0..width];
+    }
+
+    /// Borrow an endpoint of a sorted single-column relation. ANY and
+    /// ALL comparisons need only its smallest and largest values.
+    pub fn endpoint(self: *Index, last: bool) !Value {
+        const raw = try self.row(if (last) self.stats.rows - 1 else 0);
+        return if (self.schema[0].kind == .num) .{ .num = ct.readF64(raw) } else .{ .str = ct.trimTrailingSpaces(raw) };
+    }
+
+    fn compare(self: *const Index, raw: []const u8, left: []const Value) std.math.Order {
+        var pos: usize = 0;
+        for (self.schema[0..left.len], left) |c, v| {
+            const bytes = raw[pos..][0..c.width];
+            const result = switch (c.kind) {
+                .num => ct.cmpNumF64(ct.readF64(bytes), v.num),
+                .char => ct.cmpCharBytes(bytes, v.str, false),
+            };
+            if (result != .eq) return result;
+            pos += c.width;
+        }
+        return .eq;
+    }
+
+    pub fn seek(self: *Index, left: []const Value) !void {
+        const key = left[0..self.keys];
+        self.cursor = if (self.minimum.len != 0 and self.compare(self.minimum, key) == .gt)
+            self.spool.rows
+        else
+            try self.bound(key, false);
+    }
+
+    /// Lower bound (>=) or upper bound (>) on a leading key prefix.
+    /// Search the last key of each page first, even for runs of ties
+    /// spanning several pages. Only the boundary page needs a read.
+    pub fn bound(self: *Index, key: []const Value, upper: bool) !usize {
+        std.debug.assert(key.len <= self.keys);
+        if (key.len == 0) return if (upper) self.spool.rows else 0;
+        var lo: usize = 0;
+        var hi = self.spool.rows;
+        if (self.samples.len > 0) {
+            const first = self.compare(self.minimum, key);
+            if (first == .gt or (!upper and first == .eq)) return 0;
+            hi = self.samples.len / self.key_bytes;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const cmp = self.compare(self.samples[mid * self.key_bytes ..], key);
+                if (cmp == .lt or (upper and cmp == .eq))
+                    lo = mid + 1
+                else
+                    hi = mid;
+            }
+            lo = @min(self.spool.rows, lo *| self.stride);
+            hi = @min(self.spool.rows, lo +| self.stride);
+        }
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const cmp = self.compare(try self.row(mid), key);
+            if (cmp == .lt or (upper and cmp == .eq)) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    /// Character cells borrow the current index page until the next call.
+    pub fn next(self: *Index, left: []const Value, right: []Value) !bool {
+        if (self.cursor == self.spool.rows) return false;
+        const raw = try self.row(self.cursor);
+        if (self.compare(raw, left[0..self.keys]) != .eq) return false;
+        self.decode(raw, right);
+        return true;
+    }
+
+    pub fn nextUntil(self: *Index, end: usize, right: []Value) !bool {
+        if (self.cursor >= end) return false;
+        self.decode(try self.row(self.cursor), right);
+        return true;
+    }
+
+    fn decode(self: *Index, raw: []const u8, right: []Value) void {
+        self.cursor += 1;
+        var pos: usize = 0;
+        for (self.schema, right) |c, *v| {
+            const bytes = raw[pos..][0..c.width];
+            v.* = switch (c.kind) {
+                .num => .{ .num = ct.readF64(bytes) },
+                .char => .{ .str = ct.trimTrailingSpaces(bytes) },
+            };
+            pos += c.width;
+        }
+    }
+};
+
+const agg = @import("aggregate.zig");
+const Acc = agg.Accumulator;
+
+/// A capped tree over consecutive blocks of the index. A lookup reads
+/// only the incomplete blocks at its edges. All interior blocks are
+/// combined in memory without a second spill file.
+pub const RangeSummary = struct {
+    nodes: []Acc = &.{},
+    stride: usize = 1,
+    offset: usize = 0,
+
+    pub fn deinit(self: RangeSummary, a: std.mem.Allocator) void {
+        a.free(self.nodes);
+    }
+
+    fn merge(x: Acc, y: Acc) Acc {
+        if (x.frequency == 0) return y;
+        if (y.frequency == 0) return x;
+        var z = Acc{ .frequency = x.frequency + y.frequency, .n = x.n + y.n, .sum = x.sum + y.sum };
+        // SQL ignores missing values unless the whole range is missing.
+        const left = if (x.n == 0 and y.n != 0) y else x;
+        const right = if (y.n == 0 and x.n != 0) x else y;
+        z.min = if (ct.cmpNumF64(left.min, right.min) == .gt) right.min else left.min;
+        z.max = if (ct.cmpNumF64(left.max, right.max) == .lt) right.max else left.max;
+        return z;
+    }
+
+    pub fn build(index: *Index, budget: *Budget, col: usize, stat: agg.Stat) !?RangeSummary {
+        const n = index.stats.rows;
+        const available = (budget.limit - budget.used) / 12 / (2 * @sizeOf(Acc));
+        const leaves = @max(1, @min(available, ceiling(n, 32)));
+        const a = budget.allocator();
+        const self = RangeSummary{
+            .nodes = try a.alloc(Acc, 2 * leaves),
+            .stride = @max(1, ceiling(n, leaves)),
+            .offset = ct.rowByteWidth(index.schema[0..col]),
+        };
+        errdefer self.deinit(a);
+        @memset(self.nodes, .{});
+        var remaining: u64 = 1 << 53;
+        for (0..n) |i| {
+            const x = ct.readF64((try index.row(i))[self.offset..]);
+            if ((stat == .sum or stat == .mean) and !std.math.isNan(x)) {
+                // Reordering an inexact sum changes its rounding. Require
+                // every partial sum to fit an exact binary fixed point grid.
+                const scaled = @abs(x) * 65536;
+                if (scaled > @as(f64, @floatFromInt(remaining)) or @trunc(scaled) != scaled) {
+                    self.deinit(a);
+                    return null;
+                }
+                remaining -= @intFromFloat(scaled);
+            }
+            self.nodes[leaves + i / self.stride].update(x);
+        }
+        var i = leaves;
+        while (i > 1) {
+            i -= 1;
+            self.nodes[i] = merge(self.nodes[2 * i], self.nodes[2 * i + 1]);
+        }
+        return self;
+    }
+
+    pub fn reduce(self: RangeSummary, index: *Index, start: usize, end: usize) !Acc {
+        var total = Acc{};
+        var lo = start;
+        var hi = end;
+        while (lo < hi and lo % self.stride != 0) : (lo += 1)
+            total.update(ct.readF64((try index.row(lo))[self.offset..]));
+        while (lo < hi and hi % self.stride != 0) {
+            hi -= 1;
+            total.update(ct.readF64((try index.row(hi))[self.offset..]));
+        }
+        var l = lo / self.stride + self.nodes.len / 2;
+        var r = hi / self.stride + self.nodes.len / 2;
+        while (l < r) {
+            if (l % 2 == 1) {
+                total = merge(total, self.nodes[l]);
+                l += 1;
+            }
+            if (r % 2 == 1) {
+                r -= 1;
+                total = merge(total, self.nodes[r]);
+            }
+            l /= 2;
+            r /= 2;
+        }
+        return total;
+    }
+};
+
+/// RIGHT and FULL joins replay the right input in original order. All
+/// occurrences of an equality key share the bit of its first sorted row.
+/// Keep the bitmap resident when possible and page it for larger inputs.
+pub const Matches = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    buf: []u8,
+    file: ?std.Io.File = null,
+    first: usize = 0,
+    dirty: bool = false,
+
+    pub fn init(budget: *Budget, io: std.Io, rows: usize) !Matches {
+        const bytes = ceiling(rows, 8);
+        const allowance = (budget.limit - budget.used) / 8;
+        const a = budget.allocator();
+        const size = if (bytes <= allowance) bytes else @max(1, @min(4096, allowance));
+        var m = Matches{ .a = a, .io = io, .buf = try a.alloc(u8, size) };
+        errdefer m.deinit();
+        @memset(m.buf, 0);
+        if (size < bytes) {
+            m.file = try @import("buffer_pool.zig").BufferPool.anonymousFile(a, io);
+            // Initialize even the final short page, so every later page
+            // read is exact and unexpected truncation is a hard failure.
+            var offset: usize = 0;
+            while (offset < bytes) : (offset += size)
+                try m.file.?.writePositionalAll(io, m.buf, offset);
+        }
+        return m;
+    }
+
+    pub fn deinit(self: *Matches) void {
+        if (self.file) |f| f.close(self.io);
+        self.a.free(self.buf);
+    }
+
+    fn byte(self: *Matches, pos: usize) !*u8 {
+        const i = pos / 8;
+        if (i < self.first or i >= self.first + self.buf.len) {
+            const f = self.file orelse return error.IndexOutOfRange;
+            if (self.dirty) try f.writePositionalAll(self.io, self.buf, self.first);
+            self.first = i / self.buf.len * self.buf.len;
+            if (try f.readPositionalAll(self.io, self.buf, self.first) != self.buf.len) return error.IncompleteRead;
+            self.dirty = false;
+        }
+        return &self.buf[i - self.first];
+    }
+
+    pub fn clear(self: *Matches, rows: usize) !void {
+        @memset(self.buf, 0);
+        self.first = 0;
+        self.dirty = false;
+        if (self.file) |file| {
+            var offset: usize = 0;
+            while (offset < ceiling(rows, 8)) : (offset += self.buf.len)
+                try file.writePositionalAll(self.io, self.buf, offset);
+        }
+    }
+
+    pub fn mark(self: *Matches, pos: usize) !void {
+        const b = try self.byte(pos);
+        const mask = @as(u8, 1) << @as(u3, @truncate(pos));
+        if (b.* & mask == 0) {
+            b.* |= mask;
+            self.dirty = true;
+        }
+    }
+
+    pub fn contains(self: *Matches, pos: usize) !bool {
+        return (try self.byte(pos)).* & (@as(u8, 1) << @as(u3, @truncate(pos))) != 0;
+    }
+};

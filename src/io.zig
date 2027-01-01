@@ -1772,12 +1772,77 @@ pub fn readFileRaw(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
     return std.Io.Dir.cwd().readFileAlloc(rawIo(), path, a, .limited(1 << 31)) catch null;
 }
 
-pub fn hasIndex(a: std.mem.Allocator, dir: []const u8, member: []const u8) !bool {
-    for ([_][]const u8{ ".sas7bndx", ".SAS7BNDX" }) |ext| {
-        const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, member, ext });
-        if (fileExistsRaw(path)) return true;
+/// Resolve a directory LIBNAME as one case-insensitive namespace on every
+/// filesystem (GH#155). Preserve existing physical names, including suffixes.
+/// Never let directory iteration order choose between two native files.
+pub const MemberFiles = struct {
+    const suffixes = member_exts ++ [_][]const u8{ label_ext, ".sas7bndx" };
+    dir: []const u8,
+    member: []const u8,
+    found: [suffixes.len]?[]const u8 = @splat(null),
+
+    pub fn resolve(a: std.mem.Allocator, io: std.Io, dir_path: []const u8, member: []const u8) !MemberFiles {
+        var files = MemberFiles{ .dir = dir_path, .member = member };
+        var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return files,
+            else => return err,
+        };
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| try files.consider(a, entry.name);
+        return files;
     }
-    return false;
+
+    fn consider(self: *MemberFiles, a: std.mem.Allocator, name: []const u8) !void {
+        const n = self.member.len;
+        if (name.len <= n or name[n] != '.' or !eqi(name[0..n], self.member)) return;
+        for (suffixes, 0..) |ext, i| {
+            if (!eqi(name[n..], ext)) continue;
+            if (self.found[i] != null) return error.AmbiguousMember;
+            self.found[i] = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.dir, name });
+            return;
+        }
+    }
+
+    pub fn existing(self: *const MemberFiles, ext: []const u8) ?[]const u8 {
+        for (suffixes, self.found) |suffix, path| if (eqi(ext, suffix)) return path;
+        return null;
+    }
+
+    pub fn input(self: *const MemberFiles) ?[]const u8 {
+        for (self.found[0..member_exts.len]) |path| if (path) |p| return p;
+        return null;
+    }
+
+    pub fn output(self: *const MemberFiles, a: std.mem.Allocator, ext: []const u8) ![]const u8 {
+        if (self.existing(ext)) |path| return path;
+        const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ self.dir, self.member, ext });
+        const start = self.dir.len + 1;
+        _ = std.ascii.lowerString(path[start..][0..self.member.len], self.member);
+        return path;
+    }
+};
+
+test "GH#155 mixed case, extension precedence and ambiguous physical names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = MemberFiles{ .dir = "Dir", .member = "AdSL" };
+    try files.consider(a, "adsl2.sas7bdat");
+    try files.consider(a, "adsl.csv");
+    try files.consider(a, "ADsl.Sas7bdat");
+    try std.testing.expectEqualStrings("Dir/ADsl.Sas7bdat", files.input().?);
+    try std.testing.expectEqualStrings("Dir/ADsl.Sas7bdat", try files.output(a, ".sas7bdat"));
+    try std.testing.expectEqualStrings("Dir/adsl.labels", try files.output(a, label_ext));
+    try std.testing.expectError(error.AmbiguousMember, files.consider(a, "adsl.sas7bdat"));
+}
+
+pub fn hasIndex(a: std.mem.Allocator, dir: []const u8, member: []const u8) !bool {
+    const files = MemberFiles.resolve(a, rawIo(), dir, member) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    return files.existing(".sas7bndx") != null;
 }
 
 /// Whether a file exists at `path` (existence probe only, nothing is opened).
@@ -1795,14 +1860,15 @@ pub fn fileExistsRaw(path: []const u8) bool {
 /// finds the member and a later SET resurrects the deleted data
 /// (BUG-datasetsdeletedisk). Returns the number of files removed; a
 /// missing/unreadable dir is 0 (nothing to delete).
-pub fn deleteMemberFiles(a: std.mem.Allocator, dir_path: []const u8, stem: []const u8, prefix: bool) usize {
+pub fn deleteMemberFiles(a: std.mem.Allocator, dir_path: []const u8, stem: []const u8, prefix: bool, diags: ?*diag.Diagnostics) usize {
     const io = rawIo();
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return 0;
     defer dir.close(io);
     // collect first, delete after — unlinking mid-iteration may skip entries
     var victims: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     var it = dir.iterate();
-    while (it.next(io) catch null) |e| {
+    while (it.next(io) catch return 0) |e| {
         if (e.kind != .file) continue;
         const dot = std.mem.lastIndexOfScalar(u8, e.name, '.') orelse continue;
         const known = for (member_exts ++ [_][]const u8{label_ext}) |x| {
@@ -1812,7 +1878,14 @@ pub fn deleteMemberFiles(a: std.mem.Allocator, dir_path: []const u8, stem: []con
             std.ascii.startsWithIgnoreCase(e.name[0..dot], stem)
         else
             std.ascii.eqlIgnoreCase(e.name[0..dot], stem);
-        if (hit) victims.append(a, a.dupe(u8, e.name) catch continue) catch continue;
+        if (!hit) continue;
+        // Never delete both versions of a member that lookup would reject.
+        const key = std.ascii.allocLowerString(a, e.name) catch return 0;
+        if ((seen.getOrPut(a, key) catch return 0).found_existing) {
+            if (diags) |d| d.report(.err, 0, "Ambiguous library member {s} in {s}: no files deleted", .{ e.name[0..dot], dir_path }) catch {};
+            return 0;
+        }
+        victims.append(a, a.dupe(u8, e.name) catch return 0) catch return 0;
     }
     var removed: usize = 0;
     for (victims.items) |v| {

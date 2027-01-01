@@ -15,14 +15,39 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
       # One build graph: shares the opensas CLI compile across corpus/programs
       # and overlaps it with unit-test compiles (chained `test && corpus &&
       # programs` re-compiles opensas after test — different artifact).
-      - name: hermetic gate (test + corpus + programs)
-        run: zig build gate
+      - name: Build the previous CLI for a same-runner comparison
+        shell: bash
+        run: |
+          # On a pull request the first parent of the merge is the base.
+          if git cat-file -e HEAD^1:src/sql_group.zig 2>/dev/null; then
+            git worktree add --detach "$RUNNER_TEMP/engine-base" HEAD^1
+            (cd "$RUNNER_TEMP/engine-base" && zig build install)
+          fi
+      - name: Run gate, generated SQL and performance checks
+        shell: bash
+        run: |
+          python3 -B scripts/test_engine_check.py
+          args=(--seed "$GITHUB_RUN_NUMBER")
+          if [[ -d "$RUNNER_TEMP/engine-base" ]]; then
+            args+=(--reference "$RUNNER_TEMP/engine-base/zig-out/bin/opensas")
+            if [[ ! -f "$RUNNER_TEMP/engine-base/src/sql_subquery.zig" ]]; then
+              args+=(--reference-core-only)
+            elif [[ ! -f "$RUNNER_TEMP/engine-base/src/sql_set.zig" ]]; then
+              args+=(--reference-nested-only)
+            elif ! grep -q 'pub const RangeSummary' "$RUNNER_TEMP/engine-base/src/engine/join.zig"; then
+              args+=(--reference-complex-only)
+            fi
+          fi
+          zig build engine-check -- "${args[@]}"
 
   # Parallel with `test`: compile-only check for the web demo. Kept off
   # `zig build gate` / `test` so dirty-tree wasm (~26s) does not dominate the

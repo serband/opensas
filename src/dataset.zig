@@ -31,6 +31,9 @@ pub const Dataset = struct {
     name: []const u8,
     columns: std.ArrayList(Column),
     rows: std.ArrayList([]const Value),
+    /// Owned only by a published or staged WORK descriptor. Ordinary row
+    /// consumers enter through Library.find, which materializes on demand.
+    work_file: ?@import("engine/work.zig").File = null,
     label: ?[]const u8 = null, // dataset label (PROC DATASETS MODIFY (LABEL=)) — BUG-datasetsstrip
     /// Data set TYPE= attribute (STAT-DATASET-001, S154 pp.10880-10881), stored
     /// uppercase; null = an ordinary data set (ATTRC TYPE and the CONTENTS
@@ -124,6 +127,7 @@ pub const Dataset = struct {
     pub fn deinit(self: *Dataset) void {
         const oa = self.owned_arena orelse return;
         const bk = self.backing orelse return;
+        if (self.work_file) |file| file.close();
         // Copy handles to stack before deinit because `self` may reside in `oa`.
         oa.deinit();
         bk.destroy(oa);
@@ -216,6 +220,7 @@ pub const Dataset = struct {
     }
 
     pub fn rowCount(self: *const Dataset) usize {
+        if (self.work_file) |file| return file.rows;
         return self.rows.items.len;
     }
 

@@ -156,6 +156,13 @@ pub const Library = struct {
     /// input it replaced via OUT= (MEANS, FREQ, SORT DUPOUT, ...).
     step_retired: std.ArrayList(*Dataset) = .empty,
     step_active: bool = false,
+    /// A streamed output is on disk only. Load it on demand if a subsequent
+    /// procedure actually asks for the default input.
+    streamed_last: ?struct {
+        name: []const u8,
+        ctx: *anyopaque,
+        load: *const fn (*anyopaque, []const u8) ?*Dataset,
+    } = null,
     /// True after REG/GLM starts: their retained session specs keep a dataset
     /// pointer across continuation steps, so retired datasets stay alive until
     /// the run ends.
@@ -264,6 +271,18 @@ pub const Library = struct {
             }
         }
         self.step_retired.clearRetainingCapacity();
+        // A closed cursor no longer needs a retired WORK file. A retained
+        // model specification can still own references across steps.
+        if (!self.hold_retired) {
+            var i: usize = 0;
+            while (i < self.deferred_frees.items.len) {
+                const old = self.deferred_frees.items[i];
+                if (old.work_file != null and !dsfns.isOpen(old)) {
+                    _ = self.deferred_frees.swapRemove(i);
+                    old.deinit();
+                } else i += 1;
+            }
+        }
     }
 
     /// Mark that replaced datasets may be read by later continuation steps.
@@ -389,7 +408,7 @@ pub const Library = struct {
         return enc.intent;
     }
 
-    fn isWork(name: []const u8) bool {
+    pub fn isWork(name: []const u8) bool {
         return std.mem.indexOfScalar(u8, stripWork(name), '.') == null;
     }
 
@@ -530,6 +549,7 @@ pub const Library = struct {
         // data sets a step only READ. Recorded so nobody mistakes it for settled.
         // The doc's `-1` sentinel ("If the number of observations … was not
         // calculated") never applies to us — rowCount() is always known.
+        self.streamed_last = null;
         self.macro_vars.putAssumeCapacity(syslast_key, syslast_val);
         self.macro_vars.putAssumeCapacity(sysnobs_key, sysnobs_val);
     }
@@ -584,6 +604,17 @@ pub const Library = struct {
     }
 
     pub fn find(self: *Library, name: []const u8) ?*Dataset {
+        const ds = self.peek(name) orelse return null;
+        if (ds.work_file != null) @import("engine/work.zig").materialize(ds) catch |err| {
+            if (self.diags) |d| d.report(.err, 0, "Cannot read WORK member {s} ({t})", .{ name, err }) catch {};
+            return null;
+        };
+        return ds;
+    }
+
+    /// Catalog lookup without loading observations. Callers must understand
+    /// disk-backed WORK or restrict themselves to metadata.
+    pub fn peek(self: *Library, name: []const u8) ?*Dataset {
         const s = stripWork(name);
         if (self.slotOf(s)) |i| return self.sets.items[i];
         // Index miss: genuinely absent, OR an in-place PROC DATASETS rename added a
@@ -1008,7 +1039,25 @@ const LineSource = struct {
     trunc_next: bool = false,
 };
 
+/// A validated single SET can borrow one row until the next read. The
+/// output callback consumes the PDV synchronously, before scratch resets.
+pub const RowStream = struct {
+    following: ?[]const Value = null,
+    primed: bool = false,
+    first_level: usize = 0,
+    unsorted: bool = false,
+    scratch: std.mem.Allocator,
+    context: *anyopaque,
+    next: *const fn (*anyopaque, ?*const ast.Expr) Error!?[]const Value,
+    append: *const fn (*anyopaque, *const Dataset, *const Pdv, []const []const u8) Error!void,
+    names: ?[]const []const u8 = null,
+};
+
 pub const Executor = struct {
+    stream: ?RowStream = null,
+    /// Capture a generated, single WORK output without changing how the
+    /// interpreter evaluates loops, input cards or individual statements.
+    work_output: ?*@import("engine/work.zig").Capture = null,
     arena: std.mem.Allocator,
     pdv: *Pdv,
     diags: *diag.Diagnostics,
@@ -1676,14 +1725,17 @@ pub const Executor = struct {
         // Survivors are moved out first: retained char cells hop to the OTHER
         // scratch (double buffer — nothing accumulates), lag/RNG state lives in
         // ev.state_arena, hash entries dupe into the run arena at add/replace.
+        const scratch_allocator = if (self.stream) |stream| stream.scratch else std.heap.page_allocator;
         var scratch: [2]std.heap.ArenaAllocator = .{
-            std.heap.ArenaAllocator.init(std.heap.page_allocator),
-            std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            std.heap.ArenaAllocator.init(scratch_allocator),
+            std.heap.ArenaAllocator.init(scratch_allocator),
         };
         defer for (&scratch) |*s| s.deinit();
         var cur: usize = 0;
         const saved_arena = self.ev.arena;
         const saved_state = self.ev.state_arena;
+        const saved_values = self.pdv.value_arena;
+        defer self.pdv.value_arena = saved_values;
         self.ev.state_arena = self.ev.stateArena(); // pin cross-row state to the stable arena
         self.ev.arena = scratch[cur].allocator();
         defer {
@@ -1716,6 +1768,7 @@ pub const Executor = struct {
         };
 
         while (true) {
+            if (self.stream != null) self.pdv.value_arena = self.ev.arena;
             self.file = null; // FILE is executable: each iteration starts at the log
             for (self.pdv.vars.items) |*v| {
                 if (!self.isRetained(v.name)) v.value = missingOf(v.type);
@@ -1850,46 +1903,9 @@ pub const Executor = struct {
         if (out.columns.items.len == 0) try self.seedSchema(out);
         for (self.extra_outs) |x| if (x.columns.items.len == 0) try self.seedSchema(x);
 
-        // Statement-form RENAME (`rename a=b;`): relabel the output columns of EVERY
-        // output dataset — Language Reference: Concepts Table 4.6 (p.72) "Statements: effect all output
-        // data sets" and Table 4.7 (p.73) "RENAME / changes name of variables in
-        // all output data sets", like the DROP/KEEP/LABEL/FORMAT siblings already
-        // do (BUG-renamestmtmultiout: `data p q; rename a=z;` renamed only p's
-        // column). Reuse the `rename=(…)` dataset-option path so we inherit its
-        // rename-onto-existing guard (BUG-renamedup) for free (G-falsemarkers2).
-        if (self.renames.items.len > 0) {
-            var outs: std.ArrayList(*Dataset) = .empty;
-            try outs.append(self.arena, out);
-            try outs.appendSlice(self.arena, self.extra_outs);
-            for (outs.items) |o| {
-                // …except the MODIFY master, whose descriptor is frozen: renaming
-                // a variable IS a descriptor change, which Table 23.3's "Scope of
-                // changes" row rules out along with adding and deleting
-                // (modifyFrozenMaster). This loop runs AFTER the rows are written,
-                // so without the skip it relabelled columns in place and the
-                // in-place update silently came back under a different name.
-                if (self.modifyFrozenMaster(o) != null) continue;
-                // Build `rename = ( old = new … )` option tokens directly (no lexing —
-                // exec's Error set is OOM-only, so we can't `try` the lexer here).
-                var toks: std.ArrayList(lex.Token) = .empty;
-                try toks.appendSlice(self.arena, &.{
-                    .{ .tag = .name, .text = "rename" }, .{ .tag = .eq }, .{ .tag = .lparen },
-                });
-                for (self.renames.items) |p| {
-                    // Only hand renames whose OLD name is an actual output column —
-                    // one dropped by a keep/drop statement is gone from this output
-                    // but was still referenced (validateKeepDropRefs already vetted
-                    // it against the PDV), so skipping it here keeps io's option
-                    // validator from false-erroring on a name it can no longer see.
-                    if (o.indexOf(p.old) == null) continue;
-                    try toks.append(self.arena, .{ .tag = .name, .text = p.old });
-                    try toks.append(self.arena, .{ .tag = .eq });
-                    try toks.append(self.arena, .{ .tag = .name, .text = p.new });
-                }
-                try toks.append(self.arena, .{ .tag = .rparen });
-                try io.applyDatasetOptions(self.arena, o, toks.items, self.diags, false); // OUTPUT: DKROCOND=WARN
-            }
-        }
+        // A streaming writer needs the final descriptor before its first
+        // row. Empty steps still take the ordinary finalization path.
+        if (self.stream == null or self.stream.?.names == null) try self.renameOutputs(out);
 
         self.noteTruncated();
         try self.releasePutHold(); // GAP-puttrailingat: the step ends a held line
@@ -5078,6 +5094,24 @@ pub const Executor = struct {
     /// false when the sources are spent. Shared by the top-of-loop driver and the
     /// DOW inner read (dowRead).
     fn setsConsume(self: *Executor, sd: *SetState) Error!bool {
+        if (self.stream) |*stream| {
+            if (stream.unsorted) return self.diags.fail(error.ExecError, 0, "BY variables are not properly sorted", .{});
+            const peek = self.set_end_var != null or self.by_vars != null;
+            const cells = (if (stream.primed) stream.following else try stream.next(stream.context, self.where_expr)) orelse return false;
+            // Advancing the scan may recycle the whole batch, including
+            // the current strings. Keep those in this iteration's scratch.
+            for (sd.slots[0], cells) |slot, cell| {
+                const v = if (peek and cell == .str) Value{ .str = try self.ev.arena.dupe(u8, cell.str) } else cell;
+                try self.pdv.setAt(slot, v);
+            }
+            try self.stampObs(sd.dss[0]);
+            if (peek) {
+                stream.following = try stream.next(stream.context, self.where_expr);
+                stream.primed = true;
+                try self.setEndFlag(stream.following == null);
+            }
+            return true;
+        }
         // `set … by …;` — interleave the pre-sorted sources by the BY key.
         if (sd.by_cols) |bc| {
             const pick = (try self.pickInterleave(sd.dss, sd.cursors, bc)) orelse return false;
@@ -9223,6 +9257,9 @@ pub const Executor = struct {
     fn dumpErrorObs(self: *Executor) Error!void {
         const ev = self.pdv.get("_error_") orelse return;
         if (ev != .num or ev.num == 0) return;
+        const saved = self.arena;
+        if (self.stream != null) self.arena = self.ev.arena;
+        defer self.arena = saved;
         var buf: std.ArrayList(u8) = .empty;
         var need_space = false;
         var owe_blank = false;
@@ -9709,8 +9746,66 @@ pub const Executor = struct {
         for (self.extra_outs) |x| if (x.columns.items.len == 0) try self.seedSchema(x);
     }
 
+    fn renameOutputs(self: *Executor, out: *Dataset) Error!void {
+        // Statement-form RENAME (`rename a=b;`): relabel the output columns of EVERY
+        // output dataset — Language Reference: Concepts Table 4.6 (p.72) "Statements: effect all output
+        // data sets" and Table 4.7 (p.73) "RENAME / changes name of variables in
+        // all output data sets", like the DROP/KEEP/LABEL/FORMAT siblings already
+        // do (BUG-renamestmtmultiout: `data p q; rename a=z;` renamed only p's
+        // column). Reuse the `rename=(…)` dataset-option path so we inherit its
+        // rename-onto-existing guard (BUG-renamedup) for free (G-falsemarkers2).
+        if (self.renames.items.len > 0) {
+            var outs: std.ArrayList(*Dataset) = .empty;
+            try outs.append(self.arena, out);
+            try outs.appendSlice(self.arena, self.extra_outs);
+            for (outs.items) |o| {
+                // …except the MODIFY master, whose descriptor is frozen: renaming
+                // a variable IS a descriptor change, which Table 23.3's "Scope of
+                // changes" row rules out along with adding and deleting
+                // (modifyFrozenMaster). This loop runs AFTER the rows are written,
+                // so without the skip it relabelled columns in place and the
+                // in-place update silently came back under a different name.
+                if (self.modifyFrozenMaster(o) != null) continue;
+                // Build `rename = ( old = new … )` option tokens directly (no lexing —
+                // exec's Error set is OOM-only, so we can't `try` the lexer here).
+                var toks: std.ArrayList(lex.Token) = .empty;
+                try toks.appendSlice(self.arena, &.{
+                    .{ .tag = .name, .text = "rename" }, .{ .tag = .eq }, .{ .tag = .lparen },
+                });
+                for (self.renames.items) |p| {
+                    // Only hand renames whose OLD name is an actual output column —
+                    // one dropped by a keep/drop statement is gone from this output
+                    // but was still referenced (validateKeepDropRefs already vetted
+                    // it against the PDV), so skipping it here keeps io's option
+                    // validator from false-erroring on a name it can no longer see.
+                    if (o.indexOf(p.old) == null) continue;
+                    try toks.append(self.arena, .{ .tag = .name, .text = p.old });
+                    try toks.append(self.arena, .{ .tag = .eq });
+                    try toks.append(self.arena, .{ .tag = .name, .text = p.new });
+                }
+                try toks.append(self.arena, .{ .tag = .rparen });
+                try io.applyDatasetOptions(self.arena, o, toks.items, self.diags, false); // OUTPUT: DKROCOND=WARN
+            }
+        }
+    }
+
     fn output(self: *Executor, out: *Dataset) Error!void {
         if (out.columns.items.len == 0) try self.seedSchema(out);
+        if (self.stream) |*stream| {
+            if (stream.names == null) {
+                const names = try self.arena.alloc([]const u8, out.columns.items.len);
+                for (out.columns.items, names) |c, *name| name.* = c.name;
+                stream.names = names;
+                try self.renameOutputs(out);
+            }
+            return stream.append(stream.context, out, self.pdv, stream.names.?);
+        }
+        if (self.work_output) |capture| {
+            if (capture.append(out, self.pdv) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return self.diags.fail(error.ExecError, 0, "Cannot write WORK member {s} ({t})", .{ out.name, err });
+            }) return;
+        }
         try io.snapshot(out, self.pdv);
     }
 
@@ -10184,38 +10279,33 @@ pub const Executor = struct {
         self.last_names = lasts;
     }
 
-    /// Set `first.<var>` / `last.<var>` for the observation now in the PDV.
-    /// `first.<var>[k]` is 1 from the first BY level that changed vs the previous
-    /// obs on down; `last.<var>[k]` likewise vs the next obs (peeked). BY needs
-    /// sorted SET input — only the `sets` driver can look ahead, so other drivers
-    /// leave the flags unset. ponytail: no sortedness check (input assumed sorted).
+    /// In a stream, the boundary after this row is also the boundary
+    /// before the next one. Carry only its level across batch refills.
     fn applyBy(self: *Executor, d: *Driver, bys: []const []const u8) Error!void {
-        const cur = try self.arena.alloc(Value, bys.len);
+        const a = if (self.stream != null) self.ev.arena else self.arena;
+        const cur = try a.alloc(Value, bys.len);
         for (bys, 0..) |bv, k| cur[k] = self.pdv.get(bv) orelse Value.missing;
-
-        var first_level: usize = 0; // no previous obs → every level is "first"
-        if (self.prev_by) |prev| {
-            first_level = bys.len;
-            for (0..bys.len) |k| if (!valueEq(cur[k], prev[k])) {
-                first_level = k;
-                break;
-            };
+        var first_level: usize = 0;
+        var last_level: usize = 0;
+        if (self.stream) |*stream| {
+            first_level = stream.first_level;
+            if (stream.following) |cells| {
+                const nxt = try a.alloc(Value, bys.len);
+                for (bys, 0..) |bv, k| nxt[k] = cells[d.sets.dss[0].indexOf(bv).?];
+                self.truncBySet(nxt);
+                last_level = changeLevel(cur, nxt);
+                stream.unsorted = !self.by_notsorted and self.cmpBy(nxt, cur, d.sets.by_ling) == .lt;
+            }
+            stream.first_level = last_level;
+        } else {
+            if (self.prev_by) |prev| first_level = changeLevel(cur, prev);
+            if (try self.peekNextBy(d, bys)) |nxt| last_level = changeLevel(cur, nxt);
+            self.prev_by = cur;
         }
-
-        var last_level: usize = 0; // no next obs → every level is "last"
-        if (try self.peekNextBy(d, bys)) |nxt| {
-            last_level = bys.len;
-            for (0..bys.len) |k| if (!valueEq(cur[k], nxt[k])) {
-                last_level = k;
-                break;
-            };
-        }
-
         for (0..bys.len) |k| {
             try self.pdv.set(self.first_names[k], .{ .num = if (k >= first_level) 1 else 0 });
             try self.pdv.set(self.last_names[k], .{ .num = if (k >= last_level) 1 else 0 });
         }
-        self.prev_by = cur;
     }
 
     /// Interleaving SET+BY: pick the source whose current row has the smallest BY

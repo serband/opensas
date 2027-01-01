@@ -1534,6 +1534,15 @@ pub const StreamReader = struct {
         return self.metadata.ds;
     }
 
+    /// Revisit the same open file and projection after a change of plan.
+    /// All reads are positional. The next call must reload the first page.
+    pub fn rewind(self: *StreamReader) void {
+        self.cur_page = 0;
+        self.page_row = 0;
+        self.page_rows = 0;
+        self.rows_emitted = 0;
+    }
+
     pub fn declaredRowCount(self: *const StreamReader) usize {
         return self.metadata.row_count;
     }
@@ -1878,6 +1887,15 @@ pub const StreamWriter = struct {
     /// and atomically replace the destination. Existing destinations stay
     /// untouched until this final replace.
     pub fn finish(self: *StreamWriter) !void {
+        return self.commit(true);
+    }
+
+    /// New-only outputs must not replace a file that appeared during a step.
+    pub fn finishNew(self: *StreamWriter) !void {
+        return self.commit(false);
+    }
+
+    fn commit(self: *StreamWriter, replace: bool) !void {
         if (!self.opened or self.finished) return error.Damaged;
         if (self.row_in_page > 0) try self.flushPage();
         const page_count = 1 + self.pages_written;
@@ -1899,7 +1917,7 @@ pub const StreamWriter = struct {
             try self.atomic.file.writePositionalAll(self.io, &loc, self.row_size_off + 560);
         }
         try self.atomic.file.sync(self.io);
-        try self.atomic.replace(self.io);
+        if (replace) try self.atomic.replace(self.io) else try self.atomic.link(self.io);
         self.finished = true;
     }
 

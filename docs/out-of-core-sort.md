@@ -58,36 +58,48 @@ interpreter's row-oriented `Dataset` entirely for an unloaded directory-libref
 member. The fast path is:
 
 ```text
-.sas7bdat / .xpt page stream -> ColumnTable -> externalSort -> .sas7bdat page stream
+.sas7bdat / .xpt reader -> column batches -> sorted runs -> merge -> .sas7bdat writer
 ```
 
-The streaming `.sas7bdat` reader reads the header and META/MIX pages once and
-then one observation page at a time. Its writer reuses the standard metadata
-builder, streams DATA pages, and patches the final row/page counts and locations
-at finish. The `.xpt` reader/writer use the same fixed-stride raw-row interface
+The streaming `.sas7bdat` reader scans for metadata pages before decoding
+observations one page at a time. Schema binding and the batch scan use the
+same open file. Both file readers feed the [shared batch engine](shared-execution.md).
+XPORT can finish with a partial batch. The ordered row adapter keeps unread
+rows for the next sort run. A single run goes straight to the output
+writer. For larger sorts with rows up to 4 KiB, the native engine writes
+packed runs sequentially to a private file. All initial runs except the
+last have the same row count, so the merger computes their offsets without
+keeping a growing directory in memory. Intermediate passes alternate
+between two regions of the file and reuse fixed buffers. Wider records
+use columnar blocks. The final merge feeds the native SAS7BDAT
+writer directly. It reuses the standard metadata builder, streams DATA
+pages, and patches the final counts and locations at finish. The `.xpt` reader/writer use the same fixed-stride raw-row interface
 (IBM float conversion stays at the file boundary). Both support projection so
 dropped input columns are never decoded or spilled.
 
-The fast path is deliberately conservative. It is used only for an unloaded
-input member (`.sas7bdat` preferred, then `.xpt`), a directory libref output
-that is in-place or a disk `OUT=`, and supported options:
+The streaming path accepts an unloaded directory input
+(`.sas7bdat` preferred, then `.xpt`) or a [disk-backed WORK member](shared-execution.md#session-work-storage).
+It can sort in place or write to a directory or WORK with these options.
 
 - `BY`, `DESCENDING`, `_ALL_`, `_NUMERIC_`, `_CHARACTER_`;
 - `SORTSEQ=ASCII|LINGUISTIC`;
 - `NODUPKEY`, `NODUPREC`;
 - input/output dataset `KEEP=`, `DROP=`, and `RENAME=`.
 
-`WHERE=`, `OUT=_NULL_`, `DUPOUT=`, `OUT=work.x`, an already-loaded input, a
-single-file libref, encrypted input, and any unsupported option fall back to the
+`WHERE=`, `OUT=_NULL_`, `DUPOUT=`, an input held in memory, a
+single-file libref, a destination with an existing `.xpt` member, encrypted
+input, and any unsupported option fall back to the
 PR 2 Dataset bridge transparently. An encrypted input still fails with the same
 loud error before any spill or output is written.
 
-The output is a newly written native `.sas7bdat` member (including when the
+For a directory library the output is a newly written native `.sas7bdat` member (including when the
 input was `.xpt`). Its atomic replacement leaves an existing destination
 byte-for-byte untouched until the completed file is committed. Stale `.csv`
 sidecars are removed, `.labels` metadata is rewritten, and any stale in-memory
 member with the destination name is retired so a later step reloads the new
-file. Unfiltered in-place sorts do not advance `&SYSLAST`/`&SYSNOBS`, matching
+file. Subsequent OPEN calls see the replacement while existing cursors
+retain their original rows. A procedure with no DATA= can load the streamed
+output on demand. Unfiltered in-place sorts do not advance `&SYSLAST`/`&SYSNOBS`, matching
 the ordinary in-memory path.
 
 ## Current scope
@@ -95,10 +107,11 @@ the ordinary in-memory path.
 The streaming fast path above avoids materializing a `Dataset` or a whole file
 image, and the `MEMSIZE` accounting includes the reader/writer page buffers and
 raw-row scratch buffers as well as the sort engine. Cases that fall back to the
-PR 2 bridge still materialize the input via the interpreter's existing
-row-oriented storage; streaming DATA-step and general file-I/O integration are
-later GH#123 work. `MEMSIZE` is therefore not a total program-memory cap for
-fallback cases.
+Dataset bridge still materialize the input and the owned result.
+Only BY columns and eight-byte row references enter the shared sorter.
+The procedure applies duplicate handling to the restored full rows. A sequential DATA step can now supply a native input
+to the sort as described below. The budget does not bound total process
+memory or ordinary interpreter fallbacks.
 
 `MEMSIZE=` cannot be used to sort an encrypted input member: the engine would
 have to spill decrypted rows. Such a sort fails loudly; without `MEMSIZE`,
@@ -118,8 +131,104 @@ the single opt-in for this slice.
   including projection and metadata.
 - A 220,000-row, roughly 17 MB `.sas7bdat` is stream-generated under a 2 MB
   `MEMSIZE` budget; the heap-peak assertion wraps the streaming sort in a
-  counting allocator and requires the peak to stay well below the file size,
+  counting allocator and requires the peak to stay within 2 MiB,
   then re-reads the sorted file to verify count, order, tie stability, and
   metadata.
 - Corpus fixtures run `PROC SORT` with `MEMSIZE=64K` and compare the listing
   with the ordinary in-memory path.
+
+## Measuring a streaming sort
+
+From the checkout root on macOS or Linux, after building the CLI, run:
+
+```sh
+python3 scripts/bench_engine.py --rows 100000 --mib 2
+```
+
+The script creates a native template and generates an invented dataset with
+three numeric columns and a 64-byte character column. It runs the sort in a
+separate process and checks every stored value and the exact order of ties
+using a Python reader specific to this fixture. It removes the generated
+files on exit. A fallback to the ordinary path fails the benchmark.
+
+Set `OPENSAS_SORT_STATS=1` to log one line per completed streaming sort on
+stderr. It reports output rows, initial runs, merge passes, peak resident
+pool bytes, spill bytes written and read, and the highest spill file extent
+in bytes. The benchmark also reports elapsed sort time and peak process RSS.
+Pool usage excludes run buffers, page buffers and interpreter allocations.
+RSS includes the executable and allocator overhead. Spill counters measure
+logical file I/O, not physical SSD writes.
+
+## Streaming a DATA step into SORT
+
+With a directory library containing a native, uncompressed `src.sas7bdat`
+and a fresh destination, the following job writes `stage.sas7bdat` one page
+at a time. The next step sorts that file directly. The intermediate member
+is a real, reusable SAS dataset. The stages execute sequentially.
+
+```sas
+libname o '.';
+options memsize=64m;
+data o.stage;
+  set o.src;
+  where mod(id, 2) = 1;
+  measure = measure + 7;
+run;
+proc sort data=o.stage out=o.dst;
+  by k;
+run;
+```
+
+The fast path requires one sequential SET on an unloaded native directory
+member or a WORK table. The target can be WORK, a fresh native directory
+member or `DATA _NULL_`. It checks the tokens and
+the parsed statements before execution. The executor sees the source
+descriptor without an observation list. It compiles the PDV as usual,
+takes each SET observation from an ordered column batch and packs the output at each OUTPUT.
+The WHERE statement uses its own source variables. Rejected rows do not
+advance the DATA step iteration counter. Retained character data survives
+the next read even when its source buffer is reused.
+
+- Supported statements include LENGTH, RETAIN, WHERE, assignments after
+  SET, subsetting IF, IF/THEN/ELSE, DELETE, unnamed OUTPUT, KEEP, DROP,
+  RENAME, LABEL, FORMAT, INFORMAT, simple DO groups, sum statements,
+  PUT and PUTLOG. The function list is in `src/engine/stream_step.zig`.
+- SET accepts END= and NOBS=. WHERE filters before BY and END=.
+  NOBS= still reports the physical count. With BY or END= the executor
+  looks one qualifying observation ahead. FIRST. and LAST. propagate from
+  the first changing key through the remaining keys. NOTSORTED allows
+  separate runs of the same value. DESCENDING reverses the order check.
+- LAGn and DIFn advance each call site's queue only when the call executes.
+  Character queues own their bytes and release each entry on removal.
+  The filter and RETAIN initializers cannot use these queues on this path.
+- Multiple inputs, POINT=, iterative loops, dataset options, global OBS= or
+  FIRSTOBS= restrictions, previously loaded permanent inputs, existing native destinations
+  and unsupported file types use the ordinary interpreter. This can load
+  the entire file. A rerun with the same stage name therefore takes a
+  different path. A descriptor with unknown character widths also returns
+  to the ordinary writer before any temporary output opens.
+- A streaming DATA step checks its input/output pages, writer prefix,
+  batches, row buffers, queue payloads, WHERE scratch and evaluator scratch
+  against MEMSIZE. Interpreter state, the diagnostic log and session
+  descriptors are additional.
+  A program generating a message per row can grow the session log.
+- A short read or failed execution discards the temporary native file.
+  Publication refuses to replace a file created while the step ran. As
+  with streamed SORT, a native output has no CSV mirror. Label sidecars
+  are written separately after native publication.
+
+Set `OPENSAS_STEP_STATS=1` to report `rows_in`, `rows_out` and
+`buffer_bytes` on stderr or `fallback=ordinary` for a declined DATA step
+under MEMSIZE. The buffer value is now the peak of tracked allocations.
+These counters are silent by default. To exercise DATA, SORT and SUMMARY,
+their counters, fresh-process readback and independent validation,
+run the following from the checkout root.
+
+```sh
+python3 scripts/bench_engine.py --pipeline --rows 100000 --mib 2
+```
+
+This checks every surviving ID, key, adjusted measure, padded character
+value and original order within tied keys. Input generation, verification
+and the second process are outside the measurement. Throughput counts
+input rows per second. Temporary inputs and outputs are removed on exit.

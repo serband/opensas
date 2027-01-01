@@ -1,6 +1,6 @@
 //! Disk-to-disk PROC SORT for an unloaded `.sas7bdat` member under MEMSIZE.
 //!
-//! The pipeline is: streaming page decode -> ColumnTable -> external merge
+//! The pipeline is: streaming page decode -> sorted runs -> external merge
 //! sort -> streaming page encode. No full Dataset or full file image is built.
 //! The caller supplies the already-resolved input/output paths, the input and
 //! output column projections, and the output metadata (after OUT= options).
@@ -14,20 +14,20 @@ const bp_mod = @import("buffer_pool.zig");
 const ct_mod = @import("column_table.zig");
 const sort_mod = @import("external_sort.zig");
 
-const BufferPool = bp_mod.BufferPool;
-const ColumnTable = ct_mod.ColumnTable;
+const batch = @import("batch.zig");
+const destination = @import("output.zig");
+const order = @import("order.zig");
+const Budget = @import("budget.zig").Budget;
 const ColSpec = ct_mod.ColSpec;
 
-pub const Key = struct {
-    col: usize,
-    desc: bool = false,
-};
+pub const Key = sort_mod.SortKey;
 
 pub const InputFormat = enum { sas7bdat, xpt };
 
 pub const Plan = struct {
     input_path: []const u8,
     output_path: []const u8,
+    spool: ?*@import("work.zig").Spool = null,
     input_projection: []const usize,
     output_projection: []const usize,
     output_meta: *const Dataset,
@@ -40,75 +40,47 @@ pub const Plan = struct {
 };
 
 pub const Result = struct {
+    batches: usize = 0,
     rows_out: usize = 0,
     rows_in: usize = 0,
     runs_created: usize = 0,
     merge_passes: usize = 0,
     duplicates_dropped: usize = 0,
+    pool_stats: bp_mod.Stats = .{},
 };
 
-const Source = union(enum) {
-    sas: sas7bdat.StreamReader,
+pub const Reader = union(enum) {
+    work: *const Dataset,
+    sas7bdat: sas7bdat.StreamReader,
     xpt: xport.StreamReader,
 
-    const ColInfo = struct {
-        name: []const u8,
-        is_char: bool,
-        raw_width: usize,
-    };
+    pub fn open(a: std.mem.Allocator, io: std.Io, format: InputFormat, path: []const u8, name: []const u8) !Reader {
+        return switch (format) {
+            .sas7bdat => .{ .sas7bdat = try sas7bdat.StreamReader.open(a, io, path, name) },
+            .xpt => .{ .xpt = try xport.StreamReader.open(a, io, path, name) },
+        };
+    }
 
-    fn pageSize(self: *const Source) usize {
+    pub fn dataset(self: *Reader) *const Dataset {
         return switch (self.*) {
-            .sas => |r| r.pageSize(),
-            .xpt => |r| r.pageSize(),
+            .sas7bdat => |*r| r.dataset(),
+            .xpt => |*r| r.dataset,
+            .work => |ds| ds,
         };
     }
-    fn setProjection(self: *Source, proj: ?[]const usize) !void {
-        switch (self.*) {
-            .sas => return self.sas.setProjection(proj),
-            .xpt => return self.xpt.setProjection(proj),
-        }
-    }
-    fn sourceColumnCount(self: *const Source) usize {
+
+    fn source(self: *Reader) batch.Source {
         return switch (self.*) {
-            .sas => |r| r.sourceColumnCount(),
-            .xpt => |r| r.sourceColumnCount(),
+            .sas7bdat => |*r| .{ .native = r },
+            .xpt => |*r| .{ .xpt = r },
+            .work => |ds| .{ .work = ds },
         };
     }
-    fn sourceColumn(self: *const Source, i: usize) ColInfo {
-        return switch (self.*) {
-            .sas => |r| blk: {
-                const c = r.sourceColumn(i);
-                break :blk .{ .name = c.name, .is_char = c.is_char, .raw_width = c.raw_width };
-            },
-            .xpt => |r| blk: {
-                const c = r.sourceColumn(i);
-                break :blk .{ .name = c.name, .is_char = c.is_char, .raw_width = c.raw_width };
-            },
-        };
-    }
-    fn projectedRawRowBytes(self: *const Source) usize {
-        return switch (self.*) {
-            .sas => |r| r.projectedRawRowBytes(),
-            .xpt => |r| r.projectedRawRowBytes(),
-        };
-    }
-    fn nextRawRow(self: *Source, dst: []u8) !bool {
+
+    pub fn deinit(self: *Reader) void {
         switch (self.*) {
-            .sas => return self.sas.nextRawRow(dst),
-            .xpt => return self.xpt.nextRawRow(dst),
-        }
-    }
-    fn closeFile(self: *Source, io: std.Io) void {
-        switch (self.*) {
-            .sas => self.sas.closeFile(io),
-            .xpt => self.xpt.closeFile(io),
-        }
-    }
-    fn deinit(self: *Source) void {
-        switch (self.*) {
-            .sas => self.sas.deinit(),
-            .xpt => self.xpt.deinit(),
+            .work => {},
+            inline else => |*r| r.deinit(),
         }
     }
 };
@@ -130,35 +102,51 @@ fn rowsEqual(schema: []const ColSpec, offsets: []const usize, a: []const u8, b: 
     return true;
 }
 
+/// Apply NODUPREC to the full input row before projecting the output.
+const FileOutput = struct {
+    writer: *destination.Writer,
+    schema: []const ColSpec,
+    offsets: []const usize,
+    projection: []const usize,
+    projected: []u8,
+    previous: []u8,
+    count: usize = 0,
+
+    pub fn appendRawRow(self: *FileOutput, row: []const u8) !void {
+        if (self.previous.len != 0) {
+            if (self.count > 0 and rowsEqual(self.schema, self.offsets, self.previous, row)) return;
+            @memcpy(self.previous, row);
+        }
+        var off: usize = 0;
+        for (self.projection) |i| {
+            const width = self.schema[i].width;
+            @memcpy(self.projected[off..][0..width], row[self.offsets[i]..][0..width]);
+            off += width;
+        }
+        try self.writer.writeRawRow(self.projected);
+        self.count += 1;
+    }
+};
+
 /// Stream a disk-backed `.sas7bdat` to a new `.sas7bdat`. Existing destination
 /// files are replaced atomically only after the sorted output is complete.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, plan: Plan) !Result {
+    var budget = Budget{ .parent = allocator, .limit = plan.memory_limit };
+    var reader = try Reader.open(budget.allocator(), io, plan.input_format, plan.input_path, "stream.input");
+    defer reader.deinit();
+    return execute(&budget, io, &reader, plan);
+}
+
+/// The CLI binds metadata and runs the sort against the same open file.
+pub fn execute(budget: *Budget, io: std.Io, reader: *Reader, plan: Plan) !Result {
     if (plan.input_projection.len == 0 or plan.output_meta.columns.items.len == 0) return error.SchemaMismatch;
     if (plan.output_meta.rows.items.len != 0) return error.SchemaMismatch;
-
-    var reader = switch (plan.input_format) {
-        .sas7bdat => Source{ .sas = try sas7bdat.StreamReader.open(allocator, io, plan.input_path, "stream.input") },
-        .xpt => Source{ .xpt = try xport.StreamReader.open(allocator, io, plan.input_path, "stream.input") },
-    };
-    defer reader.deinit();
-    try reader.setProjection(plan.input_projection);
-
+    const allocator = budget.allocator();
     const ncols = plan.input_projection.len;
-    const schema = try allocator.alloc(ColSpec, ncols);
+    const source = reader.source();
+    const schema = try batch.fileSchema(allocator, source, plan.input_projection);
     defer allocator.free(schema);
-    var row_bytes: usize = 0;
-    var max_char_width: usize = 1;
-    for (plan.input_projection, 0..) |source_idx, i| {
-        const info = reader.sourceColumn(source_idx);
-        if (info.is_char) {
-            schema[i] = ColSpec.char(info.name, info.raw_width);
-            max_char_width = @max(max_char_width, info.raw_width);
-        } else {
-            schema[i] = ColSpec.num(info.name);
-        }
-        row_bytes = try checkedAdd(row_bytes, schema[i].width);
-    }
-    if (row_bytes != reader.projectedRawRowBytes()) return error.SchemaMismatch;
+    const row_bytes = ct_mod.rowByteWidth(schema);
 
     var out_raw_bytes: usize = 0;
     for (plan.output_projection) |view_idx| {
@@ -175,116 +163,53 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, plan: Plan) !Result {
         }
     }
 
-    var writer = try sas7bdat.StreamWriter.prepare(allocator, plan.output_meta);
+    const target: destination.Target = if (plan.spool) |s| .{ .work = s } else .{ .native = plan.output_path };
+    var writer = try destination.Writer.open(budget, io, target, plan.output_meta);
     defer writer.deinit(io);
-    if (writer.rawRowBytes() != out_raw_bytes) return error.SchemaMismatch;
+    if (writer.width != out_raw_bytes) return error.SchemaMismatch;
 
-    // Account for both single-page buffers and both raw-row scratch buffers.
-    // The writer's metadata prefix is still live during this check; after
-    // openAtomic it is released, so this is conservative but never exceeds
-    // MEMSIZE. The engine's own pool/run budget gets the remainder.
-    var overhead = try checkedAdd(reader.pageSize(), writer.getPageSize());
-    overhead = try checkedAdd(overhead, row_bytes);
-    overhead = try checkedAdd(overhead, out_raw_bytes);
-    overhead = try checkedAdd(overhead, writer.metadataBufferBytes());
-    if (plan.memory_limit <= overhead) return error.MemoryBudgetTooSmall;
-    const engine_budget = plan.memory_limit - overhead;
-
-    const min_blocks = @max(@as(usize, 5), @max(ncols * 3, ncols * 2 + 3));
-    const min_block = std.mem.alignForward(usize, @max(@as(usize, 4096), max_char_width), 8);
-    var block_size = @max(std.mem.alignForward(usize, 64 * 1024, 8), min_block);
-    while (block_size > min_block) {
-        const need = std.math.mul(usize, min_blocks, block_size) catch std.math.maxInt(usize);
-        if (need <= engine_budget) break;
-        block_size = @max(min_block, std.mem.alignForward(usize, block_size / 2, 8));
+    var scan = try batch.Scan.open(budget, source, .{ .columns = plan.input_projection, .schema = schema, .preserve_padding = true }, .all, 1024);
+    defer scan.batch.deinit();
+    const offsets = try allocator.alloc(usize, ncols);
+    defer allocator.free(offsets);
+    var offset: usize = 0;
+    for (schema, offsets) |col, *pos| {
+        pos.* = offset;
+        offset += col.width;
     }
-    const min_pool_bytes = std.math.mul(usize, min_blocks, block_size) catch return error.MemoryBudgetTooSmall;
-    const run_reserve = std.math.mul(usize, row_bytes +| 4, 3) catch return error.MemoryBudgetTooSmall;
-    const required = std.math.add(usize, min_pool_bytes, run_reserve) catch return error.MemoryBudgetTooSmall;
-    if (engine_budget < required) return error.MemoryBudgetTooSmall;
-
-    // Creating the atomic temp file here is safe: the existing destination is
-    // untouched until finish(), and deinit removes the temp on any error.
-    try writer.openAtomic(io, plan.output_path);
-
-    var pool = try BufferPool.initAuto(allocator, io, engine_budget, block_size);
-    defer pool.deinit();
-    var input = try ColumnTable.init(allocator, &pool, schema);
-    defer input.deinit();
-    {
-        var tw = try input.writer();
-        defer tw.finish();
-        const raw = try allocator.alloc(u8, row_bytes);
-        defer allocator.free(raw);
-        while (try reader.nextRawRow(raw)) try tw.appendRawRow(raw);
-    }
-    // The input handle is no longer needed; closing it lets the final atomic
-    // replace work on Windows for in-place SORT while metadata/schema stay live.
-    reader.closeFile(io);
-
-    const engine_keys = try allocator.alloc(sort_mod.SortKey, plan.keys.len);
-    defer allocator.free(engine_keys);
-    for (plan.keys, 0..) |k, i| {
-        if (k.col >= ncols) return error.SchemaMismatch;
-        engine_keys[i] = .{ .col = k.col, .desc = k.desc };
-    }
-    const external_dedup = plan.nodupkey and !plan.noduprec;
-    const run_budget = @max(@as(usize, 4) * block_size, engine_budget / 2);
-    const sorted_res = try sort_mod.externalSort(allocator, &pool, &input, .{
-        .keys = engine_keys,
-        .linguistic = plan.linguistic,
-        .nodupkey = external_dedup,
-        .total_memory_budget = engine_budget,
-        .run_memory_budget = run_budget,
-        .max_merge_fan_in = 16,
-    });
-    var sorted = sorted_res.table;
-    defer sorted.deinit();
-
-    var result = Result{
-        .rows_in = sorted_res.stats.rows_in,
-        .runs_created = sorted_res.stats.runs_created,
-        .merge_passes = sorted_res.stats.merge_passes,
-        .duplicates_dropped = sorted_res.stats.duplicates_dropped,
+    const projected = try allocator.alloc(u8, out_raw_bytes);
+    defer allocator.free(projected);
+    const previous = try allocator.alloc(u8, if (plan.noduprec) row_bytes else 0);
+    defer allocator.free(previous);
+    var output = FileOutput{
+        .writer = &writer,
+        .schema = schema,
+        .offsets = offsets,
+        .projection = plan.output_projection,
+        .projected = projected,
+        .previous = previous,
     };
-
-    const full_offsets = try allocator.alloc(usize, ncols);
-    defer allocator.free(full_offsets);
-    var full_bytes: usize = 0;
-    for (schema, 0..) |c, i| {
-        full_offsets[i] = full_bytes;
-        full_bytes = try checkedAdd(full_bytes, c.width);
+    const sorted = try order.execute(budget, io, &scan, &output, .{
+        .keys = plan.keys,
+        .linguistic = plan.linguistic,
+        .nodupkey = plan.nodupkey and !plan.noduprec,
+    });
+    const stats = sorted.stats;
+    // Windows requires closing the input before an in-place replacement.
+    switch (reader.*) {
+        .work => {},
+        inline else => |*r| r.closeFile(io),
     }
-    const full_raw = try allocator.alloc(u8, full_bytes);
-    defer allocator.free(full_raw);
-    const out_raw = try allocator.alloc(u8, out_raw_bytes);
-    defer allocator.free(out_raw);
-    const prev_raw = try allocator.alloc(u8, full_bytes);
-    defer allocator.free(prev_raw);
-    var have_prev = false;
-
-    var scan = try sorted.scanner(allocator, null);
-    defer scan.deinit();
-    while (try scan.nextRawInto(full_raw)) {
-        if (plan.noduprec and have_prev and rowsEqual(schema, full_offsets, prev_raw, full_raw)) {
-            result.duplicates_dropped += 1;
-            continue;
-        }
-        if (plan.noduprec) {
-            @memcpy(prev_raw, full_raw);
-            have_prev = true;
-        }
-        var out_off: usize = 0;
-        for (plan.output_projection) |view_idx| {
-            const w = schema[view_idx].width;
-            @memcpy(out_raw[out_off..][0..w], full_raw[full_offsets[view_idx]..][0..w]);
-            out_off += w;
-        }
-        try writer.writeRawRow(out_raw);
-        result.rows_out += 1;
-    }
-    try writer.finish();
-    return result;
+    try writer.finish(true);
+    return .{
+        .batches = scan.batches,
+        .rows_in = stats.rows_in,
+        .rows_out = output.count,
+        .runs_created = stats.runs_created,
+        .merge_passes = stats.merge_passes,
+        .duplicates_dropped = stats.rows_in - output.count,
+        .pool_stats = sorted.pool,
+    };
 }
 
 fn schemaOnly(a: std.mem.Allocator, src: *const Dataset, name: []const u8) !*Dataset {
@@ -356,6 +281,9 @@ test "stream_sort reads, sorts, and writes a disk sas7bdat without a Dataset" {
         .memory_limit = 2 * 1024 * 1024,
     });
     try t.expectEqual(@as(usize, 300), res.rows_out);
+    // A single run needs no input or output staging blocks.
+    try t.expectEqual(0, res.pool_stats.blocks_allocated);
+    try t.expectEqual(0, res.pool_stats.bytes_written_disk);
 
     const bytes = try tmp.dir.readFileAlloc(io, "out.sas7bdat", a, .limited(8 * 1024 * 1024));
     const out = try sas7bdat.read(a, bytes, "stream.out");
@@ -561,8 +489,13 @@ test "stream_sort keeps peak heap bounded on a file far larger than MEMSIZE" {
         .memory_limit = 2 * 1024 * 1024,
     });
     try t.expectEqual(nrows, res.rows_out);
+    try t.expectEqual(nrows, res.rows_in);
+    try t.expect(res.merge_passes > 0);
+    try t.expect(res.pool_stats.bytes_written_disk > 0);
+    try t.expect(res.pool_stats.peak_resident_bytes <= 2 * 1024 * 1024);
     try t.expectEqual(@as(usize, 0), state.bytes);
-    try t.expect(state.peak < 4 * 1024 * 1024);
+    try t.expect(state.peak <= 2 * 1024 * 1024);
+    try t.expectEqual((nrows + 1023) / 1024, res.batches);
     try t.expect(state.peak < file_size / 4);
 
     var sr = try sas7bdat.StreamReader.open(alloc, io, output_path, "work.bigout");
@@ -586,4 +519,43 @@ test "stream_sort keeps peak heap bounded on a file far larger than MEMSIZE" {
     try t.expectEqualStrings("Big stream", sr.dataset().label.?);
     const sds = sr.dataset();
     try t.expectEqualStrings("Sort key", sds.columns.items[sds.indexOf("key").?].label.?);
+}
+
+test "XPORT lookahead keeps the next run's first row and ignores final padding" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "small");
+    _ = try ds.addColumn("x", .num);
+    for ([_]f64{ 8, 3, 3, 1 }) |x| try ds.appendRow(&.{.{ .num = x }});
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "small.xpt", .data = try xport.write(a, &ds) });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "small.xpt", a);
+    for ([_]usize{ 24, 48 }) |budget| {
+        var src = try xport.StreamReader.open(t.allocator, t.io, path, "small");
+        defer src.deinit();
+        const schema = [_]ColSpec{ColSpec.num("x")};
+        var scan = try batch.Scan.init(t.allocator, .{ .xpt = &src }, .{ .columns = &.{0}, .schema = &schema }, .all, 3);
+        defer scan.batch.deinit();
+        var input = batch.Rows{ .scan = &scan };
+        var pool = try bp_mod.BufferPool.init(t.allocator, null, null, 65536, 4096);
+        defer pool.deinit();
+        var sorted = try ct_mod.ColumnTable.init(t.allocator, &pool, &schema);
+        defer sorted.deinit();
+        var writer = try sorted.writer();
+        defer writer.finish();
+        const stats = try sort_mod.sortRows(t.allocator, &pool, &schema, &input, &writer, .{
+            .keys = &.{.{ .col = 0 }},
+            .nodupkey = true,
+            .total_memory_budget = 65536,
+            .run_memory_budget = budget,
+        });
+        try t.expectEqual(2, scan.batches);
+        try t.expectEqual(4, stats.rows_in);
+        try t.expectEqual(3, stats.rows_out);
+        try t.expectEqual(1, stats.duplicates_dropped);
+        try t.expectEqual(budget == 24, stats.merge_passes > 0);
+    }
 }

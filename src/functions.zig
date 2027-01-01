@@ -1014,7 +1014,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
         // stays benign (silent there too).
         if (args[0] == .str and isMiss(x) and std.mem.trim(u8, args[0].str, " ").len != 0)
             try ev.setError();
-        const prev = toNum(lagFifo(ev, name, n, numVal(x))); // separate FIFO from LAG
+        const prev = toNum(try lagFifo(ev, name, n, numVal(x))); // separate FIFO from LAG
         return if (isMiss(x) or isMiss(prev)) Value.missing else numVal(x - prev);
     }
 
@@ -3888,7 +3888,7 @@ pub fn urlDecode(ev: *eval.Evaluator, s: []const u8) ![]const u8 {
 
 /// `<prefix>[n]` → depth `n` (bare name = 1), else null. `lag`→1, `lag2`→2,
 /// `dif`→1; rejects `lag0` and unrelated names (`lags`, `different`).
-fn queueDepth(name: []const u8, prefix: []const u8) ?usize {
+pub fn queueDepth(name: []const u8, prefix: []const u8) ?usize {
     if (name.len < prefix.len or !eqi(name[0..prefix.len], prefix)) return null;
     const rest = name[prefix.len..];
     if (rest.len == 0) return 1;
@@ -4097,26 +4097,30 @@ pub fn drawGamma(ev: *eval.Evaluator, seed: f64, mt: bool, a: f64) f64 {
     }
 }
 
-fn lagFifo(ev: *eval.Evaluator, name: []const u8, n: usize, v: Value) Value {
-    const key = std.fmt.allocPrint(ev.stateArena(), "{x}", .{@intFromPtr(name.ptr)}) catch return Value.missing;
-    const gop = ev.lag.getOrPut(ev.stateArena(), key) catch return Value.missing;
-    if (!gop.found_existing) gop.value_ptr.* = .empty;
+fn lagFifo(ev: *eval.Evaluator, name: []const u8, n: usize, v: Value) eval.Error!Value {
+    var buf: [2 * @sizeOf(usize)]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{x}", .{@intFromPtr(name.ptr)}) catch unreachable;
+    const gop = try ev.lag.getOrPut(ev.stateArena(), key);
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .empty;
+        gop.key_ptr.* = try ev.stateArena().dupe(u8, key);
+    }
     const fifo = gop.value_ptr;
-    // Before the queue fills (the first n obs) there is no prior value: a CHARACTER
-    // lag yields blank, a numeric lag yields numeric missing '.' (BUG-lagcharfirst).
-    const result: Value = if (fifo.items.len >= n) fifo.items[0] else switch (v) {
-        .str => .{ .str = "" },
-        .num => Value.missing,
-    };
-    // Dupe a char value into the STATE arena — the PDV cell it came from is
-    // overwritten each iteration (and may point into the per-row scratch,
-    // BUG-datastepoom), so the FIFO must own its bytes to hand them back later.
-    const stored: Value = switch (v) {
-        .str => |s| .{ .str = ev.stateArena().dupe(u8, s) catch s },
-        .num => v,
-    };
-    fifo.append(ev.stateArena(), stored) catch {};
-    if (fifo.items.len > n) _ = fifo.orderedRemove(0);
+    const a = ev.queue_allocator orelse ev.stateArena();
+    const stored: Value = if (v == .str) .{ .str = try a.dupe(u8, v.str) } else v;
+    if (fifo.items.len < n) {
+        errdefer if (stored == .str) a.free(stored.str);
+        try fifo.append(a, stored);
+        return if (v == .str) .{ .str = "" } else Value.missing;
+    }
+    const result = fifo.orderedRemove(0);
+    fifo.appendAssumeCapacity(stored);
+    // A popped value may still be used by the expression and the PDV.
+    // Copy it before releasing its queue storage.
+    if (ev.queue_allocator != null and result == .str) {
+        defer a.free(result.str);
+        return .{ .str = try ev.arena.dupe(u8, result.str) };
+    }
     return result;
 }
 

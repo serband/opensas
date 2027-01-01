@@ -470,6 +470,12 @@ pub const TableScanner = struct {
         return avail;
     }
 
+    pub fn finishIfExhausted(self: *TableScanner) Error!bool {
+        if (self.cur_row < self.table.row_count) return false;
+        self.releasePins();
+        return true;
+    }
+
     /// Release any pinned blocks between steps without closing the scanner.
     pub fn releasePins(self: *TableScanner) void {
         for (0..self.proj_cols.len) |i| {

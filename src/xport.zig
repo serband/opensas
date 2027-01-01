@@ -613,6 +613,10 @@ pub const StreamReader = struct {
         self.proj_cols = new_proj;
         self.row_scratch = new_scratch;
         self.raw_row_bytes = raw_bytes;
+        self.rewind();
+    }
+
+    pub fn rewind(self: *StreamReader) void {
         self.rows_emitted = 0;
         self.next_off = self.obs_start;
     }

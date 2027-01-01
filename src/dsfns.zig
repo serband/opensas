@@ -23,7 +23,30 @@ const OpenDs = struct {
     origin: ?*const Dataset = null,
     open: bool = true,
     cur: usize = 0, // 1-based current observation; 0 = none fetched yet
-    row: ?[]const Value = null, // the fetched row (borrowed from ds.rows)
+    row: ?[]const Value = null,
+    raw: []u8 = &.{},
+    cells: []Value = &.{},
+
+    fn dataset(self: *const OpenDs) *const Dataset {
+        return self.origin orelse self.ds;
+    }
+
+    fn position(self: *OpenDs, i: usize) f64 {
+        const source = self.dataset();
+        self.row = null;
+        if (source.work_file) |file| {
+            if (self.raw.len == 0) self.raw = arena().alloc(u8, file.width) catch return -1;
+            if (self.cells.len == 0) self.cells = arena().alloc(Value, source.columns.items.len) catch return -1;
+            file.read(i, self.raw) catch |err| {
+                if (bound) |lib| if (lib.diags) |d| d.report(.err, 0, "Cannot fetch WORK observation ({t})", .{err}) catch {};
+                return -1;
+            };
+            @import("engine/work.zig").unpack(source, self.raw, self.cells);
+            self.row = self.cells;
+        } else self.row = source.row(i);
+        self.cur = i + 1;
+        return 0;
+    }
 };
 
 var g_arena: ?std.heap.ArenaAllocator = null;
@@ -121,19 +144,9 @@ pub fn boundLibrefs() []const Libref {
     return librefs;
 }
 
-fn memberPath(dir: []const u8, member: []const u8) ?[]const u8 {
-    var buf: [1024]u8 = undefined;
-    for (sio.member_exts) |ext| {
-        const path = std.fmt.bufPrint(&buf, "{s}/{s}{s}", .{ dir, member, ext }) catch return null;
-        if (sio.fileExistsRaw(path)) return arena().dupe(u8, path) catch null;
-    }
-    return null;
-}
-
 /// The on-disk file behind `libref.member` under a bound libref: the libref's
 /// file itself when it points straight at a dataset file, else
-/// `dir/member.{sas7bdat,xpt,csv}` — probing the member as written and
-/// lower-cased (SAS names are case-insensitive; disk files usually aren't).
+/// `dir/member.{sas7bdat,xpt,csv}` using the same lookup as SET and SORT.
 /// Arena-owned path, or null. EXIST uses it as a pure probe; OPEN loads
 /// through it (GAP-opendisk).
 fn diskPath(name: []const u8) ?[]const u8 {
@@ -147,17 +160,29 @@ fn diskPath(name: []const u8) ?[]const u8 {
     if (sio.endsWithIgnoreCase(lr.dir, ".sas7bdat") or sio.endsWithIgnoreCase(lr.dir, ".xpt"))
         return if (sio.fileExistsRaw(lr.dir)) lr.dir else null;
     const member = nm[dot + 1 ..];
-    if (memberPath(lr.dir, member)) |p| return p;
-    var mbuf: [32]u8 = undefined; // SAS member names are <= 32 chars
-    if (member.len > mbuf.len) return null;
-    const lower = std.ascii.lowerString(&mbuf, member);
-    if (std.mem.eql(u8, lower, member)) return null;
-    return memberPath(lr.dir, lower);
+    const files = sio.MemberFiles.resolve(arena(), sio.rawIo(), lr.dir, member) catch |err| {
+        if (err == error.AmbiguousMember) {
+            if (bound) |lib| if (lib.diags) |d| d.report(.err, 0, "Ambiguous library member {s}", .{nm}) catch {};
+        }
+        return null;
+    };
+    return files.input();
 }
 
 /// Disk members OPEN has lazy-loaded, keyed by name — one load per member no
 /// matter how often a dataset-existence-check pattern re-opens it.
 var disk_loaded: std.ArrayList(struct { name: []const u8, ds: *Dataset }) = .empty;
+
+/// Drop the lookup after an atomic disk replacement. Existing cursors still
+/// own a view of the old rows in the per-run arena until they close.
+pub fn invalidateDiskMember(name: []const u8) void {
+    for (disk_loaded.items, 0..) |item, i| {
+        if (eqi(name, item.name)) {
+            _ = disk_loaded.swapRemove(i);
+            return;
+        }
+    }
+}
 
 /// Lazy-load a disk-only member for OPEN, into the dsfns arena — deliberately
 /// NOT into the bound Library, so writeLibOutputs/loaded_ro semantics stay
@@ -172,7 +197,9 @@ fn loadFromDisk(name: []const u8) ?*Dataset {
     const member = nm[(std.mem.lastIndexOfScalar(u8, nm, '.') orelse return null) + 1 ..];
     const ds = (sio.readByExt(a, path, bytes, member) catch return null) orelse return null;
     if (std.mem.lastIndexOfScalar(u8, path, '.')) |ext| { // data path -> sidecar path
-        const lpath = std.fmt.allocPrint(a, "{s}{s}", .{ path[0..ext], sio.label_ext }) catch return null;
+        const dir = std.fs.path.dirname(path) orelse ".";
+        const files = sio.MemberFiles.resolve(a, sio.rawIo(), dir, std.fs.path.basename(path[0..ext])) catch return null;
+        const lpath = files.output(a, sio.label_ext) catch return null;
         if (sio.readFileRaw(a, lpath)) |lb| sio.applyLabelSidecar(a, ds, lb) catch {};
     }
     disk_loaded.append(a, .{ .name = a.dupe(u8, nm) catch return null, .ds = ds }) catch return null;
@@ -181,9 +208,9 @@ fn loadFromDisk(name: []const u8) ?*Dataset {
 
 fn find(name: []const u8) ?*Dataset {
     const lib = bound orelse return null;
-    if (lib.find(name)) |ds| return ds; // handles `work.` + one-level names
+    if (lib.peek(name)) |ds| return ds; // handles `work.` + one-level names
     // fall back to the bare member (after any libref) for other librefs
-    if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| return lib.find(name[d + 1 ..]);
+    if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| return lib.peek(name[d + 1 ..]);
     return null;
 }
 
@@ -306,9 +333,9 @@ pub fn close(dsid: f64) f64 {
 /// (variables), ANY (1 when the set has rows/vars). Missing for the unknown.
 pub fn attrn(dsid: f64, attr: []const u8) f64 {
     const o = entry(dsid) orelse return miss;
-    if (eqi(attr, "NOBS") or eqi(attr, "NLOBS")) return @floatFromInt(o.ds.rows.items.len);
+    if (eqi(attr, "NOBS") or eqi(attr, "NLOBS")) return @floatFromInt(o.dataset().rowCount());
     if (eqi(attr, "NVARS")) return @floatFromInt(o.ds.columns.items.len);
-    if (eqi(attr, "ANY")) return if (o.ds.rows.items.len > 0 and o.ds.columns.items.len > 0) 1 else 0;
+    if (eqi(attr, "ANY")) return if (o.dataset().rowCount() > 0 and o.ds.columns.items.len > 0) 1 else 0;
     return miss;
 }
 
@@ -358,30 +385,33 @@ pub fn setLinks(a: std.mem.Allocator, dsid: f64, pdv: *const Pdv) !?SetBinding {
 pub fn copyLinked(dsid: f64, pdv: *Pdv, links: []const SetLink) !void {
     const o = entry(dsid) orelse return;
     const row = o.row orelse return;
-    for (links) |link| try pdv.setAt(link.slot, row[link.col_idx]);
+    for (links) |link| {
+        const v = row[link.col_idx];
+        // A WORK cursor reuses its row buffer on every FETCH, including
+        // FETCH with NOSET. Previously linked values must survive that.
+        if (o.raw.len != 0 and v == .str) {
+            try pdv.setAt(link.slot, .{ .str = try (pdv.value_arena orelse pdv.arena).dupe(u8, v.str) });
+        } else try pdv.setAt(link.slot, v);
+    }
 }
 
 /// FETCH(dsid): read the next observation into the current row. 0 on success,
 /// -1 at end of file.
 pub fn fetch(dsid: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    if (o.cur >= o.ds.rows.items.len) {
+    if (o.cur >= o.dataset().rowCount()) {
         o.row = null;
         return -1;
     }
-    o.cur += 1;
-    o.row = o.ds.rows.items[o.cur - 1];
-    return 0;
+    return o.position(o.cur);
 }
 
 /// FETCHOBS(dsid, n): read the n-th (1-based) observation. 0 on success, -1 if
 /// the observation number is out of range.
 pub fn fetchobs(dsid: f64, n: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    const i = idx(n, o.ds.rows.items.len) orelse return -1;
-    o.cur = i + 1;
-    o.row = o.ds.rows.items[i];
-    return 0;
+    const i = idx(n, o.dataset().rowCount()) orelse return -1;
+    return o.position(i);
 }
 
 /// CUROBS(dsid): the observation number of the current row, 0 if none is fetched.
@@ -494,7 +524,7 @@ pub fn note(dsid: f64) f64 {
 /// 0 on success, -1 if the marker is out of range.
 pub fn point(dsid: f64, marker: f64) f64 {
     const o = entry(dsid) orelse return -1;
-    const i = idx(marker, o.ds.rows.items.len) orelse return -1;
+    const i = idx(marker, o.dataset().rowCount()) orelse return -1;
     o.cur = i; // = n-1; next fetch increments back to n
     o.row = null;
     return 0;

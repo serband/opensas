@@ -14,8 +14,7 @@ const builtin = @import("builtin");
 var process_environ: ?*const std.process.Environ.Map = null;
 
 /// Optional caller-chosen working directory. The CLI exposes this as
-/// `--work-dir`; OpenSAS has no on-disk WORK library, so there is no implicit
-/// substitute for an explicit choice.
+/// `--work-dir` for both anonymous WORK members and operator spill files.
 var configured_work_dir: ?[]const u8 = null;
 
 pub fn setWorkDir(path: ?[]const u8) void {

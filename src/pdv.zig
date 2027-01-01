@@ -184,6 +184,8 @@ pub const Var = struct {
 };
 
 pub const Pdv = struct {
+    // Streaming steps copy retained cells before recycling the row arena.
+    value_arena: ?std.mem.Allocator = null,
     arena: std.mem.Allocator,
     vars: std.ArrayList(Var),
     /// Lowercased name → slot in `vars` (PERF-lbtimeout). `vars` is append-only,
@@ -380,7 +382,7 @@ pub const Pdv = struct {
         if (vr.type == .char and v == .num) {
             if (self.diags) |d|
                 try d.note(0, "Numeric values have been converted to character values at the places given by: (Line):(Column).", .{});
-            vr.value = .{ .str = try format.bestNum(self.arena, v.num) };
+            vr.value = .{ .str = try format.bestNum(self.value_arena orelse self.arena, v.num) };
             return;
         }
         vr.value = v;

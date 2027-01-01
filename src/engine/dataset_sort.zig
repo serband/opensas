@@ -1,28 +1,25 @@
 //! Bridge between the interpreter's row-oriented `Dataset` and the out-of-core
 //! column tables used by PROC SORT when `OPTIONS MEMSIZE=` opts in.
 //!
-//! The current interpreter still materializes a Dataset in RAM (streaming I/O
-//! and a streaming DATA step are later roadmap PRs). This bridge keeps the
-//! sort's working set — packed columns, run buffers, merge heads, and spill
-//! blocks — inside the configured memory budget, and returns a normal Dataset
-//! row view so all PROC SORT options and write-back behaviour stay unchanged.
+//! The input already lives in the session. Scan only BY keys and row IDs,
+//! then publish the reordered row references after the last successful merge.
+//! The original rows and their character cells keep their Dataset lifetime.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Dataset = @import("../dataset.zig").Dataset;
 const Value = @import("../value.zig").Value;
-const bp_mod = @import("buffer_pool.zig");
+const batch = @import("batch.zig");
+const order = @import("order.zig");
+const Budget = @import("budget.zig").Budget;
 const ct_mod = @import("column_table.zig");
 const sort_mod = @import("external_sort.zig");
 
-const BufferPool = bp_mod.BufferPool;
-const ColumnTable = ct_mod.ColumnTable;
 const ColSpec = ct_mod.ColSpec;
+pub const SortKey = sort_mod.SortKey;
 
-pub const SortKey = struct {
-    col: usize,
-    desc: bool = false,
-};
+/// Installed once by the CLI, silent in the library and WASM by default.
+pub var trace_plan = false;
 
 pub const Options = struct {
     keys: []const SortKey,
@@ -40,118 +37,74 @@ pub fn engineAllocator() std.mem.Allocator {
         std.heap.smp_allocator;
 }
 
-/// Sort `ds.rows` in place through the external merge sorter and refresh the
-/// row slices in `ds.arena`. `ds.columns` and its metadata remain untouched.
+const Reorder = struct {
+    ds: *Dataset,
+    rows: std.ArrayList([]const Value) = .empty,
+
+    pub fn appendRawRow(self: *Reorder, row: []const u8) !void {
+        const id = std.mem.readInt(u64, row[row.len - 8 ..][0..8], .little);
+        if (id >= self.ds.rowCount() or self.rows.items.len >= self.ds.rowCount()) return error.SchemaMismatch;
+        self.rows.appendAssumeCapacity(self.ds.row(@intCast(id)));
+    }
+};
+
 pub fn sortDataset(allocator: std.mem.Allocator, io_opt: ?std.Io, ds: *Dataset, opts: Options) !sort_mod.SortStats {
-    if (ds.rows.items.len <= 1) return .{ .rows_in = ds.rows.items.len, .rows_out = ds.rows.items.len };
+    if (ds.rowCount() <= 1) return .{ .rows_in = ds.rowCount(), .rows_out = ds.rowCount() };
+    var budget = Budget{ .parent = allocator, .limit = opts.memory_limit };
+    defer std.debug.assert(budget.used == 0);
+    return execute(&budget, io_opt, ds, opts) catch |err| {
+        if (err == error.OutOfMemory and budget.exceeded) return error.MemoryBudgetTooSmall;
+        return err;
+    };
+}
 
-    const ncols = ds.columns.items.len;
-    const schema = try allocator.alloc(ColSpec, ncols);
-    defer allocator.free(schema);
-
-    // Pick fixed strides: numeric is always 8 bytes; character uses the longest
-    // stored cell (at least one byte). A declared $32767 column whose actual
-    // values are short must not inflate every spill block to 32 KiB.
-    var max_cell_width: usize = 8;
-    var row_bytes: usize = 0;
-    for (ds.columns.items, 0..) |col, ci| {
-        switch (col.type) {
-            .num => {
-                schema[ci] = ColSpec.num(col.name);
-                row_bytes = std.math.add(usize, row_bytes, 8) catch return error.MemoryBudgetTooSmall;
-            },
-            .char => {
-                var width: usize = 1;
-                for (ds.rows.items) |row| {
-                    if (row[ci] == .str) width = @max(width, row[ci].str.len);
-                }
-                schema[ci] = ColSpec.char(col.name, width);
-                max_cell_width = @max(max_cell_width, width);
-                row_bytes = std.math.add(usize, row_bytes, width) catch return error.MemoryBudgetTooSmall;
-            },
+fn execute(budget: *Budget, io: ?std.Io, ds: *Dataset, opts: Options) !sort_mod.SortStats {
+    const a = budget.allocator();
+    const n = opts.keys.len;
+    const schema = try a.alloc(ColSpec, n + 1);
+    defer a.free(schema);
+    const columns = try a.alloc(usize, n + 1);
+    defer a.free(columns);
+    const keys = try a.alloc(SortKey, n);
+    defer a.free(keys);
+    for (opts.keys, 0..) |key, i| {
+        if (key.col >= ds.columns.items.len) return error.SchemaMismatch;
+        const col = ds.columns.items[key.col];
+        columns[i] = key.col;
+        keys[i] = .{ .col = i, .desc = key.desc };
+        if (col.type == .num) {
+            schema[i] = ColSpec.num(col.name);
+        } else {
+            // A declared $32767 key may only hold a few bytes.
+            var width: usize = 1;
+            for (ds.rows.items) |row| {
+                if (row[key.col] != .str) return error.SchemaMismatch;
+                width = @max(width, row[key.col].str.len);
+            }
+            schema[i] = ColSpec.char(col.name, width);
         }
     }
+    columns[n] = batch.Projection.row_id;
+    schema[n] = ColSpec.num("");
+    var scan = try batch.Scan.open(budget, .{ .memory = ds }, .{ .columns = columns, .schema = schema }, .all, 1024);
+    defer scan.batch.deinit();
 
-    // The pool's mandatory workspace (scanner + writer blocks per column) can
-    // exceed a tight budget with wide schemas; fall back to 4 KiB blocks before
-    // declaring the requested budget too small.
-    // A merge of at least two runs pins k input scanners plus one output writer,
-    // so the pool needs (k+1)*ncols blocks; generation needs 2*ncols+2. Pick a
-    // block size that fits both before declaring the budget too small, without
-    // shrinking below one cell (a wide character column must still fit a block).
-    const min_blocks = @max(@as(usize, 5), @max(ncols * 3, ncols * 2 + 3));
-    const min_block = std.mem.alignForward(usize, @max(@as(usize, 4096), max_cell_width), 8);
-    var block_size = @max(std.mem.alignForward(usize, @max(opts.block_size, 4096), 8), min_block);
-    // Halve rather than snapping directly to 4 KiB: a medium budget shouldn't
-    // turn every column into a separate 4 KiB write/pin. Overflow counts as
-    // "does not fit" and also shrinks the block.
-    while (block_size > min_block) {
-        const need = std.math.mul(usize, min_blocks, block_size) catch std.math.maxInt(usize);
-        if (need <= opts.memory_limit) break;
-        block_size = @max(min_block, std.mem.alignForward(usize, block_size / 2, 8));
-    }
-    const min_pool_bytes = std.math.mul(usize, min_blocks, block_size) catch return error.MemoryBudgetTooSmall;
-    // externalSort needs a run buffer (at least one row + its index) plus the
-    // merge head/previous-row buffers. Reserve three row slots so the minimum
-    // accepted budget covers both phases; externalSort enforces the exact split.
-    const run_reserve = std.math.mul(usize, row_bytes +| 4, 3) catch return error.MemoryBudgetTooSmall;
-    const required = std.math.add(usize, min_pool_bytes, run_reserve) catch return error.MemoryBudgetTooSmall;
-    if (opts.memory_limit < required) return error.MemoryBudgetTooSmall;
-
-    var pool = try BufferPool.initAuto(allocator, io_opt, opts.memory_limit, block_size);
-    defer pool.deinit();
-    var input = try ColumnTable.init(allocator, &pool, schema);
-    defer input.deinit();
-    {
-        var writer = try input.writer();
-        defer writer.finish();
-        for (ds.rows.items) |row| try writer.appendRow(row);
-    }
-
-    const engine_keys = try allocator.alloc(sort_mod.SortKey, opts.keys.len);
-    defer allocator.free(engine_keys);
-    for (opts.keys, 0..) |k, i| engine_keys[i] = .{ .col = k.col, .desc = k.desc };
-
-    const run_budget = @max(@as(usize, 4) * block_size, opts.memory_limit / 2);
-    const result = try sort_mod.externalSort(allocator, &pool, &input, .{
-        .keys = engine_keys,
+    // The replacement view belongs to the session just like the original.
+    // PROC SORT applies NODUPREC, NODUPKEY and DUPOUT to the complete rows.
+    var dest = Reorder{ .ds = ds };
+    errdefer dest.rows.deinit(ds.arena);
+    try dest.rows.ensureTotalCapacity(ds.arena, ds.rowCount());
+    const result = try order.execute(budget, io, &scan, &dest, .{
+        .keys = keys,
         .linguistic = opts.linguistic,
-        // NODUPKEY remains in PROC SORT's existing row pass so DUPOUT=,
-        // NODUPREC, and all current option interactions stay byte-identical.
-        .nodupkey = false,
-        .total_memory_budget = opts.memory_limit,
-        .run_memory_budget = run_budget,
-        .max_merge_fan_in = 16,
+        .block_size = opts.block_size,
     });
-    var sorted = result.table;
-    defer sorted.deinit();
-
-    var scan = try sorted.scanner(allocator, null);
-    defer scan.deinit();
-    const values = try allocator.alloc(Value, ncols);
-    defer allocator.free(values);
-
-    // Build the replacement row view completely before publishing it. A failed
-    // scan/duplication leaves the caller's existing rows intact rather than
-    // truncating the dataset. The old row objects remain in ds.arena and are
-    // reclaimed with the Dataset (or at step end for an owned in-place target).
-    var new_rows: std.ArrayList([]const Value) = .empty;
-    errdefer new_rows.deinit(ds.arena);
-    try new_rows.ensureTotalCapacity(ds.arena, sorted.row_count);
-    while (try scan.nextRow(values)) {
-        const row = try ds.arena.alloc(Value, ncols);
-        for (values, 0..) |v, ci| {
-            row[ci] = switch (v) {
-                .num => v,
-                .str => |s| .{ .str = try ds.arena.dupe(u8, s) },
-            };
-        }
-        new_rows.appendAssumeCapacity(row);
-    }
-    var old_rows = ds.rows;
-    ds.rows = new_rows;
-    new_rows = .empty;
-    old_rows.deinit(ds.arena);
+    if (dest.rows.items.len != ds.rowCount()) return error.IncompleteRead;
+    ds.rows.deinit(ds.arena);
+    ds.rows = dest.rows;
+    if (trace_plan) std.debug.print("OPENSAS_PLAN scan=memory columns={d} op=sort sink=memory rows={d} batches={d} output={d} limit={d} peak={d} runs={d} passes={d} spill_write={d} spill_read={d}\n", .{
+        n, scan.rows, scan.batches, ds.rowCount(), budget.limit, budget.peak, result.stats.runs_created, result.stats.merge_passes, result.pool.bytes_written_disk, result.pool.bytes_read_disk,
+    });
     return result.stats;
 }
 
@@ -222,7 +175,7 @@ test "dataset_sort fits wide character cells with smaller blocks under a tight b
     }
 }
 
-test "dataset_sort accepts the exact minimum budget with a sub-block remainder" {
+test "dataset_sort fits a many-column table in the previous minimum budget" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -239,9 +192,8 @@ test "dataset_sort accepts the exact minimum budget with a sub-block remainder" 
     }
 
     const keys = [_]SortKey{.{ .col = 0 }};
-    // 10 numeric columns => 30 pool blocks plus three (row + index) slots.
-    // The 252-byte remainder is real budget and must remain available to the
-    // Phase 2 merge-head reserve instead of being rounded away.
+    // The original 10-column bridge needed 30 blocks and three row slots.
+    // Only the BY key and row ID enter the sorter now.
     const memory_limit = 30 * 4096 + 3 * (80 + 4);
     const stats = try sortDataset(a, null, &ds, .{
         .keys = &keys,
@@ -249,6 +201,7 @@ test "dataset_sort accepts the exact minimum budget with a sub-block remainder" 
         .block_size = 4096,
     });
     try std.testing.expectEqual(@as(usize, 2000), stats.rows_out);
-    try std.testing.expect(stats.runs_created > 1);
-    try std.testing.expect(stats.merge_passes >= 1);
+    try std.testing.expectEqual(1, stats.runs_created);
+    try std.testing.expectEqual(0, stats.merge_passes);
+    for (ds.rows.items[1..], 0..) |row_out, i| try std.testing.expect(ds.row(i)[0].num <= row_out[0].num);
 }

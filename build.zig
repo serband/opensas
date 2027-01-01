@@ -259,6 +259,15 @@ pub fn build(b: *std.Build) void {
     }
     gate_step.dependOn(cli_step);
 
+    // Run after the gate so test compiles cannot distort query timings.
+    // Keep the portable gate independent of Python and native OS counters.
+    const check_engine = b.addSystemCommand(&.{ "python3", "-B", "scripts/check_engine.py", "--build", @tagName(optimize), "--exe" });
+    check_engine.addArtifactArg(exe);
+    if (b.args) |args| check_engine.addArgs(args);
+    check_engine.step.dependOn(gate_step);
+    const engine_step = b.step("engine-check", "Run gate, generated queries and engine performance checks (macOS/Linux)");
+    engine_step.dependOn(&check_engine.step);
+
     // Web demo: `zig build wasm` compiles the interpreter to wasm32-wasi (a
     // reactor — no main; wasm.zig exports alloc/run/outPtr/…) and drops
     // web/opensas.wasm next to web/index.html. Serve `web/` statically to demo.

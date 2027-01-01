@@ -181,6 +181,17 @@ pub const BufferPool = struct {
         return bp;
     }
 
+    /// Use the identical directory policy and unlink-before-write guarantee
+    /// for session WORK. No pool blocks are allocated. Only the handle moves.
+    pub fn anonymousFile(a: std.mem.Allocator, io: std.Io) Error!std.Io.File {
+        var pool = try initAuto(a, io, 0, 4096);
+        defer pool.deinit();
+        const file = pool.spill_file orelse return error.SpillIoError;
+        std.debug.assert(pool.spill_unlinked);
+        pool.spill_file = null;
+        return file;
+    }
+
     /// Pick a spill directory from the system policy: explicit work dir,
     /// TMPDIR/TEMP, then the platform temp directory. An explicit work dir is
     /// fail-closed: if it cannot be opened or used, do not silently spill to a

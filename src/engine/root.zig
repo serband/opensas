@@ -7,8 +7,7 @@
 //!   3. `external_sort`— stable K-way external merge sort (SAS 9.4 ordering)
 //!   4. `dataset_sort` — bridge from interpreter Datasets to externalSort
 //!
-//! PROC SORT is the caller in this slice. Hash aggregation, SQL/MEANS wiring,
-//! and streaming I/O are separate GH#123 follow-ups.
+//! DATA, SORT, SQL and grouped plans share scans, budgets and ordered row adapters.
 
 const std = @import("std");
 const Value = @import("../value.zig").Value;
@@ -19,6 +18,13 @@ pub const column_table = @import("column_table.zig");
 pub const external_sort = @import("external_sort.zig");
 pub const dataset_sort = @import("dataset_sort.zig");
 pub const spill = @import("spill.zig");
+pub const Budget = @import("budget.zig").Budget;
+pub const batch = @import("batch.zig");
+pub const order = @import("order.zig");
+pub const work = @import("work.zig");
+pub const output = @import("output.zig");
+pub const join = @import("join.zig");
+pub const aggregate = @import("aggregate.zig");
 pub const stream_sort = @import("stream_sort.zig");
 
 pub const BufferPool = buffer_pool.BufferPool;
@@ -309,4 +315,122 @@ test "external_sort matches sas.proc.sortRows across multi-pass spilling" {
     defer deduped.deinit();
     // "a" and "a  " are equal under SAS blank-padding rules -> 6 distinct groups.
     try std.testing.expectEqual(@as(usize, 6), deduped.row_count);
+}
+
+test "one grouped plan survives vector boundaries, signed zero and forced multi-pass spill" {
+    const t = std.testing;
+    const Dataset = @import("../dataset.zig").Dataset;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ds = Dataset.init(arena.allocator(), "input");
+    _ = try ds.addColumn("measure", .num);
+    _ = try ds.addColumn("unused", .char);
+    _ = try ds.addColumn("key", .num);
+    // Each key is spread across widely separated batches. A skipped batch
+    // of missing keys must not act like EOF. Include a skewed zero group.
+    for ("_.ABCDEFGHIJKLMNOPQRSTUVWXYZ") |letter| {
+        try ds.appendRow(&.{ Value.missing, .{ .str = "x" }, Value.specialMissing(letter) });
+    }
+    for (0..24) |pass| {
+        for (0..1301) |i| {
+            const key: f64 = if (i == 0 and pass == 0) -0.0 else @floatFromInt(i);
+            const x: Value = if (i == 1 or pass == 0) Value.specialMissing('A') else .{ .num = @floatFromInt(pass) };
+            try ds.appendRow(&.{ x, .{ .str = "x" }, .{ .num = key } });
+        }
+    }
+    for (0..100) |_| try ds.appendRow(&.{ Value.missing, .{ .str = "x" }, .{ .num = 0 } });
+    const Check = struct {
+        count: usize = 0,
+        pub fn emit(self: *@This(), key: []const u8, acc: aggregate.Accumulator) !void {
+            try std.testing.expectEqual(@as(f64, @floatFromInt(self.count)), column_table.readF64(key));
+            try std.testing.expectEqual(@as(usize, if (self.count == 0) 124 else 24), acc.frequency);
+            if (self.count == 1) {
+                try std.testing.expectEqual(0, acc.n);
+                for ([_]aggregate.Stat{ .sum, .min, .max, .mean }) |s| try std.testing.expect(std.math.isNan(acc.get(s)));
+            } else {
+                try std.testing.expectEqual(23, acc.n);
+                try std.testing.expectEqual(276.0, acc.get(.sum));
+                try std.testing.expectEqual(12.0, acc.get(.mean));
+                try std.testing.expectEqual(1.0, acc.get(.min));
+                try std.testing.expectEqual(23.0, acc.get(.max));
+            }
+            self.count += 1;
+        }
+    };
+    var plan = aggregate.Plan.bind(&ds, "key", "measure", false).?;
+    for ([_]usize{ 1, 7, 1024 }, [_]usize{ 2048, 2048, 128 }) |capacity, kib| {
+        var budget = Budget{ .parent = t.allocator, .limit = kib * 1024 };
+        var check = Check{};
+        plan.max_batch = capacity;
+        const metrics = try plan.execute(&budget, t.io, .{ .memory = &ds }, &check);
+        try t.expectEqual(1301, check.count);
+        try t.expectEqual(31324, metrics.selected);
+        try t.expectEqual(0, budget.used);
+        try t.expect(budget.peak <= budget.limit);
+        if (kib == 128) {
+            try t.expect(metrics.strategy == .sorted and metrics.passes >= 2 and metrics.spill_write > 0);
+        } else {
+            try t.expect(metrics.strategy == .hash and metrics.spill_write == 0);
+        }
+    }
+}
+
+test "WORK keeps a full first buffer in RAM and spills on the next observation" {
+    const t = std.testing;
+    const Dataset = @import("../dataset.zig").Dataset;
+    for ([_]usize{ 0, 8, 9, 17 }) |n| {
+        var budget = Budget{ .parent = t.allocator, .limit = 1024 };
+        defer std.debug.assert(budget.used == 0);
+        var spool = work.Spool{};
+        try spool.init(&budget, t.io, 16);
+        defer spool.deinit();
+        const ds = try Dataset.createOwned(t.allocator, "work.sample");
+        defer ds.deinit();
+        _ = try ds.addColumn("key", .num);
+        _ = try ds.addColumn("text", .char);
+        ds.setLen("text", 8);
+        for (0..n) |i| {
+            const row = try spool.reserve();
+            column_table.writeF64(row, if (i == 0) Value.specialMissing('Z').num else @floatFromInt(i));
+            column_table.writeCharPadded(row[8..], if (i == 0) "first" else "later");
+        }
+        try spool.install(ds);
+        try t.expectEqual(n, ds.rowCount());
+        try t.expectEqual(n > 8, ds.work_file != null);
+        try t.expectEqual(if (n > 8) n * 16 else 0, spool.written);
+        try t.expect(spool.file == null);
+        if (ds.work_file) |file| {
+            try t.expectEqual(0, ds.rows.items.len);
+            var raw: [16]u8 = undefined;
+            try file.read(n - 1, &raw);
+            try t.expectEqual(@as(f64, @floatFromInt(n - 1)), column_table.readF64(&raw));
+            try t.expectError(error.Damaged, file.read(n, &raw));
+            if (n == 17) {
+                try file.handle.setLength(t.io, n * 16 - 1);
+                try t.expectError(error.Damaged, work.materialize(ds));
+                try t.expectEqual(0, ds.rows.items.len);
+                try t.expect(ds.work_file != null);
+                continue;
+            }
+            try work.materialize(ds);
+        }
+        try t.expectEqual(n, ds.rows.items.len);
+        if (n > 0) {
+            try t.expectEqual(@as(u8, 'Z'), Value.missingChar(ds.row(0)[0].num));
+            try t.expectEqualStrings("first", ds.row(0)[1].str);
+            try t.expectEqualStrings("later", ds.row(n - 1)[1].str);
+        }
+    }
+}
+
+test "outer join match bits survive page eviction and bound memory" {
+    const t = std.testing;
+    var budget = Budget{ .parent = t.allocator, .limit = 32768 };
+    defer t.expectEqual(0, budget.used) catch unreachable;
+    var matches = try join.Matches.init(&budget, t.io, 120003);
+    defer matches.deinit();
+    try t.expect(matches.file != null);
+    for ([_]usize{ 0, 32767, 32768, 120002, 15 }) |i| try matches.mark(i);
+    for ([_]usize{ 32768, 15, 120002, 32767, 0 }) |i| try t.expect(try matches.contains(i));
+    for ([_]usize{ 1, 32766, 32769, 120001, 14 }) |i| try t.expect(!try matches.contains(i));
 }

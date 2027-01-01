@@ -10,7 +10,12 @@ const schema = @import("model_store_schema.zig");
 const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const magic = "OpenSASFit";
-const version = 1;
+// Version 2 adds the identities of dropped columns after a deficient
+// sparse factor. Full-rank and least-squares payloads are unchanged.
+// Version 3 records the fixed offset mapping and extended GLM families.
+// Version 4 adds the logistic penalty. Use earlier revisions for
+// unchanged payloads so older readers can still score ordinary fits.
+const version = 4;
 
 pub fn save(model: *Model, io: std.Io, dir: std.Io.Dir, path: []const u8, replace: bool) !void {
     var file = try dir.createFileAtomic(io, path, .{ .replace = replace });
@@ -19,9 +24,18 @@ pub fn save(model: *Model, io: std.Io, dir: std.Io.Dir, path: []const u8, replac
     var writer = file.file.writerStreaming(io, &buffer);
     var out = Output{ .w = &writer.interface };
     try out.bytes(magic);
-    try out.byte(version);
+    const extended = model.fit.firth_penalty != null or model.encoding.plan.offset != null or model.fit.alpha_se != null or switch (model.fit.family) {
+        .poisson_identity, .gamma_inverse, .gaussian_log => true,
+        else => false,
+    };
+    try out.byte(if (model.fit.firth_penalty != null) version else if (extended) 3 else 2);
     try writeFit(&out, &model.fit);
-    try schema.write(&out, model);
+    if (model.fit.firth_penalty) |penalty| try out.number(penalty);
+    if (model.fit.alpha_se) |se| {
+        try out.number(se);
+        for (model.fit.factor.?.sparse.joint) |u| try out.number(u);
+    }
+    try schema.write(&out, model, extended);
     var digest: [32]u8 = undefined;
     out.hash.final(&digest);
     try out.w.writeAll(&digest);
@@ -40,10 +54,11 @@ pub fn restore(budget: *Budget, io: std.Io, dir: std.Io.Dir, path: []const u8) !
     var prefix: [magic.len]u8 = undefined;
     try input.bytes(&prefix);
     if (!std.mem.eql(u8, &prefix, magic)) return error.IncompatibleStore;
-    if (try input.byte() != version) return error.VersionMismatch;
-    var fit = try readFit(&input, budget.allocator());
+    const revision = try input.byte();
+    if (revision < 1 or revision > version) return error.VersionMismatch;
+    var fit = try readFit(&input, budget.allocator(), revision);
     // readModel takes ownership only on success.
-    var result = schema.readModel(&input, budget, io, fit) catch |err| {
+    var result = schema.readModel(&input, budget, io, fit, revision >= 3) catch |err| {
         fit.deinit();
         return err;
     };
@@ -178,6 +193,9 @@ fn writeFit(out: *Output, fit: *const design.Fit) !void {
         .gamma_log => 3,
         .inverse_gaussian_log => 4,
         .negative_binomial_log => 5,
+        .poisson_identity => 6,
+        .gamma_inverse => 7,
+        .gaussian_log => 8,
     });
     if (fit.family == .negative_binomial_log) try out.number(fit.family.negative_binomial_log);
     if (fit.family == .binomial_logit) try out.number(fit.trials.?);
@@ -207,6 +225,7 @@ fn writeFit(out: *Output, fit: *const design.Fit) !void {
             for (qr.r) |v| try out.number(v);
         },
         .sparse => |info| {
+            if (fit.rank + info.dependencies.len != fit.beta.len) return error.SchemaMismatch;
             for (info.diagonal, info.lower) |d, list| {
                 try out.number(d);
                 try out.count(list.items.len);
@@ -215,11 +234,19 @@ fn writeFit(out: *Output, fit: *const design.Fit) !void {
                     try out.number(e.value);
                 }
             }
+            for (info.scales) |scale| try out.number(scale);
+            for (info.dependencies) |d| {
+                try out.count(d.coefficients.items.len);
+                for (d.coefficients.items) |e| {
+                    try out.count(e.column);
+                    try out.number(e.value);
+                }
+            }
         },
     }
 }
 
-fn readFit(input: *Input, a: Allocator) !design.Fit {
+fn readFit(input: *Input, a: Allocator, revision: u8) !design.Fit {
     const p = try input.length(17);
     if (p == 0) return error.CorruptStore;
     var fit = try design.Fit.init(a, p);
@@ -238,6 +265,9 @@ fn readFit(input: *Input, a: Allocator) !design.Fit {
         3 => .gamma_log,
         4 => .inverse_gaussian_log,
         5 => .{ .negative_binomial_log = try input.positive() },
+        6 => if (revision >= 3) .poisson_identity else return error.CorruptStore,
+        7 => if (revision >= 3) .gamma_inverse else return error.CorruptStore,
+        8 => if (revision >= 3) .gaussian_log else return error.CorruptStore,
         else => return error.CorruptStore,
     };
     if (fit.family == .binomial_logit) {
@@ -248,7 +278,7 @@ fn readFit(input: *Input, a: Allocator) !design.Fit {
         if (fit.family != .gaussian_identity or fit.n <= @as(f64, @floatFromInt(fit.rank))) return error.CorruptStore;
         fit.criterion = .{ .sse = try input.nonnegative() };
     } else {
-        if (fit.rank != p) return error.CorruptStore;
+        if (fit.rank == 0 or (revision == 1 and fit.rank != p)) return error.CorruptStore;
         fit.criterion = .{ .pearson = try input.nonnegative() };
         fit.deviance = try input.nonnegative();
     }
@@ -271,6 +301,23 @@ fn readFit(input: *Input, a: Allocator) !design.Fit {
     }
     if (rank != fit.rank) return error.CorruptStore;
     fit.factor = if (fit.criterion == .sse) try readQr(input, &fit) else try readSparse(input, &fit);
+    if (revision == 4) {
+        if (fit.family != .binomial_logit or fit.rank != p or fit.dispersion != 1 or
+            fit.likelihood == null or fit.likelihood.?.scale_estimated) return error.CorruptStore;
+        fit.firth_penalty = try input.number();
+    }
+    if (fit.family == .negative_binomial_log and fit.likelihood != null and fit.likelihood.?.scale_estimated) {
+        if (revision < 3 or fit.dispersion != 1) return error.CorruptStore;
+        fit.alpha_se = try input.positive();
+        if (fit.information == .observed) {
+            const info = &fit.factor.?.sparse;
+            info.joint = try a.alloc(f64, p);
+            for (info.joint, fit.aliased) |*u, alias| {
+                u.* = try input.number();
+                if (alias and u.* != 0) return error.CorruptStore;
+            }
+        }
+    }
     return fit;
 }
 
@@ -304,14 +351,31 @@ fn readSparse(input: *Input, fit: *design.Fit) !Factor {
     for (info.diagonal, info.lower, 0..) |*d, *list, i| {
         d.* = try input.positive();
         const n = try input.length(16);
-        if (n > i) return error.CorruptStore;
+        if (n > i or (fit.aliased[i] and (n != 0 or d.* != 1))) return error.CorruptStore;
         try list.ensureTotalCapacityPrecise(fit.a, n);
         for (0..n) |j| {
             const col = try input.index(i);
-            if (j != 0 and col <= list.items[j - 1].column) return error.CorruptStore;
+            if (fit.aliased[col] or (j != 0 and col <= list.items[j - 1].column)) return error.CorruptStore;
             list.appendAssumeCapacity(.{ .column = col, .value = try input.number() });
         }
         info.stored += n;
+    }
+    try info.initDependencies(fit.beta.len - fit.rank);
+    for (info.scales) |*scale| scale.* = try input.positive();
+    var used: usize = 0;
+    for (fit.aliased, 0..) |alias, i| {
+        if (!alias) continue;
+        const d = &info.dependencies[used];
+        used += 1;
+        d.column = i;
+        const n = try input.length(16);
+        if (n > i) return error.CorruptStore;
+        try d.coefficients.ensureTotalCapacityPrecise(fit.a, n);
+        for (0..n) |j| {
+            const col = try input.index(i);
+            if (fit.aliased[col] or (j != 0 and col <= d.coefficients.items[j - 1].column)) return error.CorruptStore;
+            d.coefficients.appendAssumeCapacity(.{ .column = col, .value = try input.number() });
+        }
     }
     fit.information_entries = info.stored;
     return .{ .sparse = info };

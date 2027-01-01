@@ -96,6 +96,41 @@ fn extended(io: std.Io, budget: *sas.engine.Budget, reader: *stats.Reader, mode:
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.Writer.initStreaming(.stdout(), io, &buf);
     const out = &writer.interface;
+    if (std.mem.eql(u8, mode, "path")) {
+        const levels = try stats.ClassStore.build(budget, io, reader, .{ .column = 1 });
+        defer levels.deinit();
+        const spec = if (std.mem.eql(u8, name, "numeric"))
+            stats.design.Plan{ .response = 3, .numeric = &.{ 2, 1 } }
+        else
+            stats.design.Plan{ .response = 3, .numeric = &.{2}, .classes = &.{.{ .store = levels, .reference = 0 }} };
+        var rows = try stats.design.Reader.open(budget, reader, spec);
+        defer rows.deinit();
+        const split = stats.partition.Plan{ .roles = .{ .column = 0 }, .folds = .{ .split = 3 } };
+        var path = try stats.regularization.fit(&rows, .{
+            .l1 = &.{ 4000, 250, 40, 0 },
+            .l2 = 0.25,
+            .partition = split,
+            .choose = .cv,
+            .tolerance = 1e-13,
+        });
+        defer path.deinit();
+        for (path.points) |point| try out.print("R {d} {d} {d}\n", .{ point.l1, point.sse, point.cv_sse.? });
+        try out.print("B {d} {d} {d} {d} {d} {d}\n", .{
+            path.chosen,                               path.beta[0],                             path.beta[1], path.beta[2],
+            (try path.assess(&rows, .validate)).ase(), (try path.assess(&rows, .testing)).ase(),
+        });
+        var choice = try stats.model_selection.select(&rows, .least_squares, .{
+            .partition = split,
+            .direction = .forward,
+            .choose = .cv,
+            .stop = .none,
+            .criterion = .validate,
+        });
+        defer choice.deinit();
+        for (choice.steps.items) |step|
+            try out.print("F {d} {d} {d}\n", .{ step.index, step.measures.validation_loss.?.ase(), step.measures.cv_loss.?.sse });
+        return out.flush();
+    }
     if (std.mem.eql(u8, mode, "selection")) {
         var rows = try stats.design.Reader.open(budget, reader, .{ .response = 3, .numeric = &.{ 0, 1, 2 } });
         defer rows.deinit();
@@ -118,6 +153,36 @@ fn extended(io: std.Io, budget: *sas.engine.Budget, reader: *stats.Reader, mode:
         defer first.deinit();
         const second = try stats.ClassStore.build(budget, io, reader, .{ .column = 1 });
         defer second.deinit();
+        if (std.mem.eql(u8, name, "three")) {
+            const third = try stats.ClassStore.build(budget, io, reader, .{ .column = 2 });
+            defer third.deinit();
+            const abc = [_]stats.design.Effect{
+                .{ .store = first, .reference = 1 },
+                .{ .store = second, .reference = 0 },
+                .{ .store = third, .reference = 1 },
+            };
+            var rows = try stats.design.Reader.open(budget, reader, .{
+                .response = 3,
+                .classes = &abc,
+                .interactions = &.{
+                    .{ .classes = abc[0..2] },
+                    .{ .classes = &.{ abc[0], abc[2] } },
+                    .{ .classes = abc[1..] },
+                    .{ .classes = &abc },
+                },
+            });
+            defer rows.deinit();
+            const live = budget.used;
+            budget.peak = live;
+            var fit = try stats.design.leastSquaresWithOptions(&rows, .{ .covariance = true });
+            defer fit.deinit();
+            for ([_]usize{ 0, 3 }) |i| {
+                const result = try stats.effects.testEffect(&rows, &fit, .type_iv, i);
+                try out.print("V {d} {d} {d}\n", .{ i, result.df, result.ss.? });
+            }
+            try out.print("P {d}\n", .{budget.peak - live});
+            return out.flush();
+        }
         const classes = [_]stats.design.Effect{ .{ .store = first, .reference = 1 }, .{ .store = second, .reference = 0 } };
         var rows = try stats.design.Reader.open(budget, reader, .{ .response = 3, .classes = &classes, .interactions = &.{.{ .classes = &classes }} });
         defer rows.deinit();
@@ -215,6 +280,34 @@ fn extended(io: std.Io, budget: *sas.engine.Budget, reader: *stats.Reader, mode:
         try out.print("T {d} {d} {d} {d} {d}\n", .{ summary.leverage_sum, summary.press.?, summary.root_mse.?, summary.r_square.?, summary.adjusted_r_square.? });
         return out.flush();
     }
+    if (std.mem.eql(u8, mode, "inference")) {
+        const firth = std.mem.eql(u8, name, "firth");
+        var rows = try stats.design.Reader.open(budget, reader, .{
+            .response = 3,
+            .numeric = &.{2},
+            .trials = if (firth) 0 else null,
+        });
+        defer rows.deinit();
+        var fit = try stats.glm.fit(&rows, .{
+            .family = if (firth) .binomial_logit else .poisson_log,
+            .firth = firth,
+            .covariance = true,
+        });
+        defer fit.deinit();
+        if (firth) {
+            try out.print("F {d} {d} {d}\n", .{ fit.beta[0], fit.beta[1], fit.se[1] });
+        } else {
+            const ci = try stats.profile.interval(&rows, &fit, .{ .coefficient = 1 }, .{ .tolerance = 1e-10 });
+            try out.print("P {d} {d} {d}\n", .{ ci.estimate, ci.lower, ci.upper });
+            for ([_]?usize{ null, 1 }) |subject| {
+                var v: [1]f64 = undefined;
+                _ = try stats.robust.covariance(&rows, &fit, io, subject, &.{ 0, 1 }, &v);
+                try out.print("V {d}\n", .{v[0]});
+            }
+        }
+        if (rows.x.len != 0) return error.UnexpectedDenseRow;
+        return out.flush();
+    }
     if (std.mem.eql(u8, mode, "glm")) {
         try glmCases(io, budget, reader, out, name);
         return out.flush();
@@ -290,7 +383,23 @@ fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *
     const wide = scoring or std.mem.eql(u8, name, "wide");
     const cross = std.mem.eql(u8, name, "cross");
     const binary = std.mem.eql(u8, name, "binary");
-    const family: stats.glm.Family = if (wide or cross or binary) .binomial_logit else if (std.mem.eql(u8, name, "gamma")) .gamma_log else if (std.mem.eql(u8, name, "inverse")) .inverse_gaussian_log else if (std.mem.eql(u8, name, "nb")) .{ .negative_binomial_log = 0.5 } else return error.BadArguments;
+    const joint = std.mem.eql(u8, name, "nb_ml");
+    const family: stats.glm.Family = if (wide or cross or binary)
+        .binomial_logit
+    else if (std.mem.eql(u8, name, "gamma"))
+        .gamma_log
+    else if (std.mem.eql(u8, name, "inverse"))
+        .inverse_gaussian_log
+    else if (std.mem.eql(u8, name, "reciprocal"))
+        .gamma_inverse
+    else if (std.mem.eql(u8, name, "identity"))
+        .poisson_identity
+    else if (std.mem.eql(u8, name, "normal_log"))
+        .gaussian_log
+    else if (joint or std.mem.eql(u8, name, "nb"))
+        .{ .negative_binomial_log = 0.5 }
+    else
+        return error.BadArguments;
     const levels = if (wide or cross) try stats.ClassStore.build(budget, io, input, .{
         .column = 1,
         .ordering = .internal,
@@ -302,6 +411,7 @@ fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *
     var reader = try stats.design.Reader.open(budget, input, .{
         .response = 3,
         .trials = if (cross or wide) 0 else null,
+        .offset = if (joint) .{ .exposure = 1 } else null,
         .numeric = if (wide) &.{} else &.{2},
         .classes = if (levels != null) &effects else &.{},
         .interactions = if (cross) &interaction else &.{},
@@ -313,6 +423,7 @@ fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *
     var fit = try stats.glm.fit(&reader, .{
         .family = family,
         .covariance = scoring or cross or observed,
+        .dispersion = if (joint) .maximum_likelihood else .unit,
         .information = if (observed) .observed else .expected,
     });
     defer fit.deinit();
@@ -323,6 +434,10 @@ fn glmCases(io: std.Io, budget: *sas.engine.Budget, input: *stats.Reader, out: *
         const ic = try fit.criteria(.genmod);
         var inf = try fit.inference(0.05);
         defer inf.deinit();
+        if (joint) {
+            const alpha = try fit.negativeBinomialAlpha(0.05);
+            try out.print("A {d} {d} {d} {d}\n", .{ alpha.estimate, alpha.se, try inf.alphaCovariance(0), try inf.alphaCovariance(1) });
+        }
         try out.print("O {d} {d} {d} {d} {d} {d}\n", .{
             fit.likelihood.?.full,    ic.aic,                   ic.bic,
             try inf.covariance(0, 0), try inf.covariance(0, 1), try inf.covariance(1, 1),

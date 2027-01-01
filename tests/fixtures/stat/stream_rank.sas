@@ -1,0 +1,37 @@
+/* The numeric predictor z duplicates x. CLASS has all three levels.
+   Compare predictions and standard errors on the linear predictor scale. */
+%put OSVERSION=&sysvlong4;
+data work.osrank;
+  do g=1 to 3; do x=-1 to 1;
+    z=2*x; n=20; event=3+g*2+x*2+mod(g+x,3); output;
+  end; end;
+run;
+%macro rankfit(id,response,options);
+proc genmod data=work.osrank;
+  class g;
+  model &response=g x z / &options;
+  lsmeans g / diff;
+  ods output ParameterEstimates=work.ospar LSMeans=work.osgm Diffs=work.osgd;
+  %if &id=1 %then %do;
+    ods output ModelANOVA=work.ost3;
+  %end;
+  output out=work.osout pred=mu stdxbeta=se;
+run;
+data _null_; set work.ospar;
+  put "OSP&id " parameter estimate best18. '|' stderr best18.;
+run;
+data _null_; set work.osgm;
+  put "OSG&id " g estimate best18. '|' stderr best18.;
+run;
+data _null_; set work.osgd;
+  put "OSF&id " g _g estimate best18. '|' stderr best18.;
+run;
+data _null_; set work.osout;
+  put "OSY&id " g x mu best18. '|' se best18.;
+run;
+%mend;
+%rankfit(1,event/n,dist=bin link=logit covb type3 wald);
+%rankfit(2,event,dist=poisson link=log);
+data _null_; set work.ost3;
+  put 'OST3 ' source df chisq best18. '|' probchisq best18.;
+run;

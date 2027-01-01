@@ -8,6 +8,10 @@ Work from the top. An open box means work remains on the specific check, even wh
 
 For each change, use synthetic inputs. Compare language semantics with SAS 9.4 where available. For numerical work also use an independent calculation. For execution changes require a traced strict run with a small memory limit, a larger run and failure cleanup. Include reproducible seeds and check disk traffic as well as memory. Run the build gate, supplemental corpus and relevant statistical and engine checks before handing off a batch. Keep publication separate.
 
+### Resuming a checkpoint
+
+Check the active branch, current commit and uncommitted files before editing. The first open box below is the next task. Read the preceding checkpoint and the corresponding section in [engine checks](engine-testing.md), then use its fixture to reproduce the existing behavior. Keep previous work intact. At the end of a batch update the boxes, results, known differences from SAS and the next concrete check. A checked box describes only the scope recorded here.
+
 ## Starting position
 
 - **Already reachable through SAS syntax** — eligible DATA steps, SORT, SUMMARY, MEANS and SQL use shared scanning, spilled sorting and grouping, file-backed WORK and staged output. The exact supported shapes are in [shared execution](shared-execution.md). Other statements can still use ordinary execution.
@@ -52,26 +56,53 @@ The [statistical checks](engine-testing.md#type-iv-effect-tests) describe the fi
 
 ## 2. Complete the shared model calculations
 
-- [ ] B01 Resolve cyclic tables with no direct comparison to the final level. Extend Type IV to higher-order missing cells. Compare A, AB and ABC hypotheses with SAS E4, including designs with no common slice.
-- [ ] B02 Cover explicitly nested and partly crossed effects with unequal subgroup counts. Test where Types II, III and IV differ.
-- [ ] B03 Check mixed continuous and categorical Type IV hypotheses, repeated powers and unequal slopes against SAS.
-- [ ] B04 Match Dunnett–Hsu for correlated adjusted means outside the exact shared-factor case. Compare probability and simultaneous coverage to an independent integral.
-- [ ] B05 Add Nelson comparisons to the average LS-mean with the correct covariance for each difference.
-- [ ] B06 Support one-sided control comparisons. Check direction, swapped levels and one-sided limits.
-- [ ] B07 Add step-down adjustments with ties and non-estimable pairs. Verify family membership and monotonicity.
-- [ ] B08 Add observed margins and population options for missing responses. Compare default, AT, BYLEVEL and observed weighting on the same data.
-- [ ] B09 Produce SLICE tests and within-slice comparison families for crossed designs. Test absent slices and multiple denominators.
-- [ ] B10 Extend rank-deficient GLM fitting. Preserve the mapping back to original effects for covariance, tests and saved-model scoring.
-- [ ] B11 Add explicit offsets and exposure handling to shared fitting and scoring. Reject invalid exposures and check held-out predictions.
-- [ ] B12 Compare additional family and link pairs with SAS, including boundaries, failed steps, dispersion and deviance.
-- [ ] B13 Estimate negative-binomial dispersion jointly. Validate parameter counts, covariance, likelihood and confidence limits.
-- [ ] B14 Add profile-likelihood intervals and constrained fits. Check boundary failures and nonconvergence reporting.
-- [ ] B15 Add robust and cluster covariance using bounded score reductions. Compare weighted and repeated subjects.
-- [ ] B16 Test separation diagnostics and penalized logistic fitting on separated and near-separated samples.
-- [ ] B17 Support explicit model hierarchy policies, forced effects and selection stopping rules across PROC conventions.
-- [ ] B18 Implement partition-aware selection and cross-validation. Keep folds deterministic across batch sizes and replay.
-- [ ] B19 Add regularization paths and validation scores. Compare dense and sparse designs and avoid retaining a row per observation.
+- [x] B01 Resolve cyclic tables with no direct comparison to the final level. Extend Type IV to higher-order missing cells. Compare A, AB and ABC hypotheses with SAS E4, including designs with no common slice.
+- [x] B02 Cover explicitly nested and partly crossed effects with unequal subgroup counts. Test where Types II, III and IV differ.
+- [x] B03 Check mixed continuous and categorical Type IV hypotheses, repeated powers and unequal slopes against SAS.
+- [x] B04 Match Dunnett–Hsu for correlated adjusted means outside the exact shared-factor case. Compare probability and simultaneous coverage to an independent integral.
+- [x] B05 Add Nelson comparisons to the average LS-mean with the correct covariance for each difference.
+- [x] B06 Support one-sided control comparisons. Check direction, swapped levels and one-sided limits.
+- [x] B07 Add step-down adjustments with ties and non-estimable pairs. Verify family membership and monotonicity.
+- [x] B08 Add observed margins and population options for missing responses. Compare default, AT, BYLEVEL and observed weighting on the same data.
+- [x] B09 Produce SLICE tests and within-slice comparison families for crossed designs. Test absent slices and multiple denominators.
+- [x] B10 Extend rank-deficient GLM fitting. Preserve the mapping back to original effects for covariance, tests and saved-model scoring.
+- [x] B11 Add explicit offsets and exposure handling to shared fitting and scoring. Reject invalid exposures and check held-out predictions.
+- [x] B12 Compare additional family and link pairs with SAS, including boundaries, failed steps, dispersion and deviance.
+- [x] B13 Estimate negative-binomial dispersion jointly. Validate parameter counts, covariance, likelihood and confidence limits.
+- [x] B14 Add profile-likelihood intervals and constrained fits. Check boundary failures and nonconvergence reporting.
+- [x] B15 Add robust and cluster covariance using bounded score reductions. Compare weighted and repeated subjects.
+- [x] B16 Test separation diagnostics and penalized logistic fitting on separated and near-separated samples.
+- [x] B17 Support explicit model hierarchy policies, forced effects and selection stopping rules across PROC conventions.
+- [x] B18 Implement partition-aware selection and cross-validation. Keep folds deterministic across batch sizes and replay.
+- [x] B19 Add regularization paths and validation scores. Compare dense and sparse designs and avoid retaining a row per observation.
 - [ ] B20 Preserve supported user formats and required covariate summaries in stored models. Test previous file versions and scoring after session restart.
+
+### Model checkpoint
+
+- B01–B03 cover [29 extended GLM cases](../tests/fixtures/stat/stream_type_iv_extended.sas) on SAS OnDemand 9.4 M9, including missing three-way cells, unequal nested subgroups and group-specific slopes. The [engine checks](engine-testing.md#type-iv-effect-tests) describe the supported designs and memory costs.
+- B04 covers [16 Dunnett–Hsu comparisons](../tests/fixtures/stat/stream_dunnett_hsu.sas) and four independently integrated cutoffs. The exact shared-factor calculation remains available.
+- B05 covers [19 Nelson designs](../tests/fixtures/stat/stream_nelson.sas) with two to twelve means, including correlated estimates and reversed level order. The three-mean approximation and an extreme five-mean tail [differ from M9](engine-testing.md#comparisons-against-the-average).
+- B06–B07 cover [one-sided and step-down comparisons](../tests/fixtures/stat/stream_control_steps.sas) in GLIMMIX on SAS OnDemand 9.4 M9. These include reversed controls, ties, zero differences and 10 estimable pairs out of 36. The [comparison tests](engine-testing.md#directional-and-step-down-comparisons) check adjusted probabilities and limits.
+- B08 adds [observed margins](engine-testing.md#observed-margins-and-missing-responses) and explicit missing-response populations. PROC MIXED and GLIMMIX agreed on the shared examples. Partially fixed OM crosses currently cover two CLASS factors with matching main effects.
+- B09 adds [slice tests and comparison families](engine-testing.md#tests-and-differences-within-slices). The [SAS program](../tests/fixtures/stat/stream_population.sas) exercises missing cells and two denominators. A separate engine test covers an entirely absent slice.
+- B10 adds [ordered GLM rank detection](engine-testing.md#rank-deficient-generalized-linear-models) and preserves the column relations in saved models. [GENMOD](../tests/fixtures/stat/stream_rank.sas) supplies logistic and Poisson reference scores. The optional QR screen requires temporary memory quadratic in model width.
+- B11 adds [fixed offsets and log exposure](engine-testing.md#offsets-and-exposure) to fitting, diagnostics and scoring. The [GENMOD program](../tests/fixtures/stat/stream_offsets.sas) checks held-out counts, missing offsets and a no-offset control. The engine also checks saved models with reordered inputs.
+- B12 adds [Poisson identity, Gamma reciprocal and Gaussian log](engine-testing.md#additional-links-and-convergence). The engine recovered an invalid trial step and matched SAS OnDemand 9.4 M9. A one-iteration limit failed as expected.
+- B13 adds [joint NB2 dispersion estimation](engine-testing.md#estimating-negative-binomial-dispersion). The M9 checks cover FREQ, WEIGHT, exposure, log-scale Wald limits and observed covariance. At the Poisson boundary the engine returns an explicit error. M9 warned about convergence. The [randomized checks](../scripts/test_stat_cases.py) cover the full joint likelihood and covariance at two budgets.
+- B14 adds [single-parameter profile limits](engine-testing.md#profile-likelihood-intervals) for full-rank GLMs. GENMOD with CICONV=1e-10 and independent R roots agree on the NB2 slope and dispersion. Failed constraints, invalid means and exhausted searches leave the accepted fit available.
+- B15 adds [independent and clustered covariance](engine-testing.md#robust-and-clustered-covariance). The weighted Poisson checks match GENMOD for singleton and repeated subjects. Unsorted subjects use an external sort under memory pressure. The current scope is HC0 and CR0 with one raw subject column.
+- B16 adds [separation diagnostics and Firth logistic fitting](engine-testing.md#separation-and-firth-logistic-fits). The [M9 program](../tests/fixtures/stat/stream_profiles.sas) covers complete, quasi-complete and near separation. Firth requires full rank. Saved models retain the penalty.
+- B17 adds [hierarchy and stopping rules](engine-testing.md#hierarchy-and-stopping-rules), locked and removable starting effects, and joint LOGISTIC moves. The [SAS OnDemand M9 fixture](../tests/fixtures/stat/stream_selection.sas) distinguishes a purely numeric interaction from one involving a CLASS variable under SINGLECLASS.
+- B18 adds [training, validation, test and cross-validation masks](engine-testing.md#partitions-and-cross-validation). M9 selected x on validation and x plus z on cross-validation. The 14-row BLOCK(4) check puts the two extra rows in the first two folds. Training must contain all declared CLASS levels and encoded crossings.
+- B19 adds [Gaussian LASSO, ridge and elastic-net paths](engine-testing.md#gaussian-regularization-paths) on a supplied grid. Eight SAS LASSO and elastic-net fits and an independent dense calculation check the sparse solver. With a fixed design, peak engine allocation was 11,917 bytes for both 2,048 and 16,384 WORK rows under 96 KiB. A physical-RAM stress test remains open.
+- The [memory check](engine-testing.md#memory-as-the-observation-count-grows) measured 10,698 bytes of peak engine allocation with 4,096 and 65,536 rows under 96 KiB. The design width stayed fixed. The input exceeded the engine budget. A physical-RAM stress run remains unverified.
+- These are shared engine calculations. Integrating each PROC and its output belongs to phase H.
+- The B19 checkpoint passed 3,662 unit tests, 12 programs, 3,837 main cases and 1,126 supplemental cases. Both statistical runs passed 30 reference cases each with seeds 94 and 3306. The [generated path checks](../scripts/test_stat_cases.py) passed 52 additional seed runs. Seed 94 matched 130 SQL and 36 INFILE cases. The [paired B16 and B19 timings](engine-testing.md#b17-to-b19-timing-comparison) found no confirmed regression across 29 SQL workloads.
+- The B16 checkpoint passed 3,654 unit tests, 12 programs, 3,837 main cases and 1,126 supplemental cases. Both statistical runs passed 30 reference cases each with seeds 94 and 3306. The new profile, covariance and Firth checks also passed 52 seeds (1–50, 2127 and 3306). Seed 94 matched 130 SQL and 36 INFILE cases. The saved timing baseline flagged all 13 initial SQL workloads. A fresh B13 build was also slower than those historical times. Alternating B13 and B16 showed [no confirmed regression across 29 workloads](engine-testing.md#b14-to-b16-timing-comparison). The historical slowdown remains unexplained.
+
+### Next model check
+
+Start B20 with [model storage](../src/stat/model_store.zig) and [schema checks](../src/stat/model_store_schema.zig). Train a model on synthetic CLASS levels merged by a user-defined format. Restart without the original catalog, reload and compare scores and at-means predictions with the original session and SAS OnDemand. Exercise existing model versions, a changed catalog and a missing format before deciding which metadata to persist.
 
 ## 3. Make resource and failure behavior predictable
 

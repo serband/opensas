@@ -11,6 +11,7 @@ const functions = @import("../functions.zig");
 const design_rows = @import("design_rows.zig");
 pub const Reader = design_rows.Reader;
 pub const Plan = design_rows.Plan;
+pub const Offset = design_rows.Offset;
 pub const Row = design_rows.Row;
 pub const SparseRow = design_rows.SparseRow;
 pub const Entry = design_rows.Entry;
@@ -26,6 +27,12 @@ pub const Fit = struct {
     trials: ?f64 = null,
     deviance: ?f64 = null,
     dispersion: f64 = 1,
+    /// ML uncertainty of the NB2 variance parameter, separate from the
+    /// GLM scale (which remains one).
+    alpha_se: ?f64 = null,
+    /// Half log determinant at the Firth optimum. Raw likelihoods stay separate.
+    firth_penalty: ?f64 = null,
+    pearson_scale: bool = false,
     family: @import("glm_family.zig").Family = .gaussian_identity,
     factor: ?model.Factor = null,
     information: likelihood_stats.Information = .expected,
@@ -56,6 +63,19 @@ pub const Fit = struct {
         self.* = undefined;
     }
 
+    pub const Alpha = struct { estimate: f64, se: f64, lower: f64, upper: f64 };
+
+    /// Log-scale Wald limits, back-transformed to positive dispersion.
+    pub fn negativeBinomialAlpha(self: *const Fit, significance: f64) !Alpha {
+        const se = self.alpha_se orelse return error.InvalidDispersion;
+        const value = self.family.negative_binomial_log;
+        const margin = (try self.coefficientTests(significance)).critical * (se / value);
+        const lo = @exp(@log(value) - margin);
+        const hi = @exp(@log(value) + margin);
+        if (!(lo > 0) or !std.math.isFinite(hi)) return error.Overflow;
+        return .{ .estimate = value, .se = se, .lower = lo, .upper = hi };
+    }
+
     pub fn criteria(self: *const Fit, convention: likelihood_stats.Convention) !likelihood_stats.Criteria {
         const stats = self.likelihood orelse return error.LikelihoodUnavailable;
         return stats.criteria(self, convention);
@@ -65,14 +85,20 @@ pub const Fit = struct {
     /// OLS uses residual degrees of freedom including FREQ. Fisher scoring
     /// uses asymptotic normal limits on the linear predictor scale.
     pub fn coefficientTests(self: *const Fit, alpha: f64) !CoefficientTests {
-        const tail = alpha / 2;
-        if (!(tail > 0 and alpha < 1)) return error.InvalidAlpha;
         const df: ?f64 = switch (self.criterion) {
             .sse => self.n - @as(f64, @floatFromInt(self.rank)),
             .pearson => null,
         };
+        return self.testsWithDenominator(alpha, df);
+    }
+
+    /// A slice may supply effect-specific degrees of freedom. Use this
+    /// denominator for both the pointwise and simultaneous critical values.
+    pub fn testsWithDenominator(self: *const Fit, alpha: f64, df: ?f64) !CoefficientTests {
+        const tail = alpha / 2;
+        if (!(tail > 0 and alpha < 1)) return error.InvalidAlpha;
         const critical = if (df) |d| blk: {
-            if (!(d > 0)) return error.NoResidualDegrees;
+            if (!(d > 0) or !std.math.isFinite(d)) return error.NoResidualDegrees;
             break :blk -univ.tQuantile(tail, d);
         } else -(functions.distQuantile(.normal, tail, &.{}) orelse return error.InvalidAlpha);
         if (!(critical > 0) or !std.math.isFinite(critical)) return error.InvalidAlpha;
@@ -147,6 +173,62 @@ fn rotate(r: []f64, z: []f64, x: []f64, response: f64) !void {
     }
 }
 
+/// Use the same scaled, ordered QR as REG to screen a GLM design.
+/// Compress one sparse observation at a time. Only the dependency
+/// coefficients survive the screen, never the square scratch matrices.
+pub fn orderedRank(reader: *Reader, fit: *Fit, store: ?*@import("sparse_information.zig").Information) !void {
+    const p = reader.width;
+    var arena = std.heap.ArenaAllocator.init(fit.a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const r = try tmp.alloc(f64, try std.math.mul(usize, p, p));
+    const z = try tmp.alloc(f64, p);
+    const x = try tmp.alloc(f64, p);
+    const scratch = try tmp.alloc(f64, p);
+    const qr = try reg.Qr.init(tmp, p, p);
+    @memset(r, 0);
+    @memset(z, 0);
+    reader.rewind();
+    defer reader.rewind();
+    var seen: usize = 0;
+    while (try reader.nextSparse()) |row| {
+        seen += 1;
+        const root = @sqrt(row.mass());
+        @memset(x, 0);
+        for (row.entries) |entry| x[entry.column] = root * entry.value;
+        try rotate(r, z, x, 0);
+    }
+    if (seen != fit.rows) return error.IncompleteRead;
+    @memset(x, 1);
+    fit.rank = try qr.solve(r, z, x, seen, scratch, fit.aliased);
+    if (fit.rank == 0 or (reader.plan.intercept and fit.aliased[0])) return error.Singular;
+    const info = store orelse return;
+    if (fit.rank == p) return;
+    try info.initDependencies(p - fit.rank);
+    @memcpy(info.scales, qr.scales);
+    var active: usize = 0;
+    for (fit.aliased, 0..) |alias, j| {
+        if (!alias) {
+            active += 1;
+            continue;
+        }
+        // Solve R_active c = R_j in the original normalized coordinates.
+        const dep = &info.dependencies[j - active];
+        dep.column = j;
+        var k = active;
+        while (k > 0) {
+            k -= 1;
+            var sum: reg.Sum = .{};
+            for (k + 1..active) |i| sum.add(qr.r[k * p + qr.active[i]] * scratch[i]);
+            scratch[k] = (qr.r[k * p + j] - sum.total()) / qr.r[k * p + qr.active[k]];
+        }
+        for (qr.active[0..active], scratch[0..active]) |col, coef| {
+            if (!std.math.isFinite(coef)) return error.Overflow;
+            if (coef != 0) try dep.coefficients.append(fit.a, .{ .column = col, .value = coef });
+        }
+    }
+}
+
 /// Solve the reduced p-by-p system with REG's ordered, scaled QR. This
 /// preserves the first-independent-column rule even for interior aliases.
 pub fn leastSquares(reader: *Reader) !Fit {
@@ -155,6 +237,7 @@ pub fn leastSquares(reader: *Reader) !Fit {
 
 pub fn leastSquaresWithOptions(reader: *Reader, opts: struct { covariance: bool = false }) !Fit {
     if (reader.plan.trials != null) return error.SchemaMismatch;
+    if (reader.plan.offset) |o| if (o == .exposure) return error.InvalidExposure;
     const p = reader.width;
     const pp = try std.math.mul(usize, p, p);
     const a = reader.budget.allocator();
@@ -181,7 +264,7 @@ pub fn leastSquaresWithOptions(reader: *Reader, opts: struct { covariance: bool 
         likelihood.add(.gaussian_identity, row.y, 1, row.frequency, row.weight);
         const scale = @sqrt(row.mass());
         for (reader.x) |*v| v.* *= scale;
-        try rotate(r, z, reader.x, row.y * scale);
+        try rotate(r, z, reader.x, (row.y - row.offset) * scale);
     }
     if (fit.rows == 0) return error.NoObservations;
     fit.n = frequency.total();
@@ -191,7 +274,7 @@ pub fn leastSquaresWithOptions(reader: *Reader, opts: struct { covariance: bool 
     var residual: reg.Sum = .{};
     var seen: usize = 0;
     while (try reader.next()) |row| {
-        const e = @sqrt(row.mass()) * (row.y - reg.dot(row.x, fit.beta));
+        const e = @sqrt(row.mass()) * (row.y - row.offset - reg.dot(row.x, fit.beta));
         residual.add(e * e);
         seen += 1;
     }

@@ -12,10 +12,16 @@ pub const groups = @import("by_groups.zig");
 pub const classes = @import("class_levels.zig");
 
 pub const glm = @import("stream_glm.zig");
+pub const profile = @import("model_profile.zig");
+pub const robust = @import("model_robust.zig");
 pub const design = @import("design_reader.zig");
 pub const effects = @import("model_effects.zig");
+pub const partition = @import("model_partition.zig");
+pub const validation = @import("model_validation.zig");
+pub const regularization = @import("model_regularization.zig");
 pub const model_selection = @import("model_selection.zig");
 pub const adjustments = @import("model_adjustments.zig");
+pub const Slice = @import("model_slice.zig").Slice;
 pub const margins = @import("model_margins.zig");
 pub const FittedModel = @import("fitted_model.zig").Model;
 pub const aggregate = @import("stat_aggregate.zig");
@@ -230,6 +236,11 @@ test {
     _ = @import("model_diagnostics_tests.zig");
     _ = @import("model_store_tests.zig");
     _ = @import("model_effects_tests.zig");
+    _ = @import("model_population_tests.zig");
+    _ = @import("model_rank_tests.zig");
+    _ = @import("model_offset_tests.zig");
+    _ = @import("stream_inference_tests.zig");
+    _ = @import("model_path_tests.zig");
     _ = @import("model_adjustments_tests.zig");
     _ = @import("model_type_iv_tests.zig");
 }

@@ -175,9 +175,24 @@ pub fn testEffect(enc: Encoder, fit: *const design.Fit, index: usize) !Test {
             @memcpy(space.data, qr.r);
             break :blk qr.scales;
         },
-        .sparse => blk: {
-            if (fit.rank != p) return error.NonEstimable;
+        .sparse => |info| blk: {
+            if (fit.rank + info.dependencies.len != p) return error.NonEstimable;
             @memset(space.data, 0);
+            if (fit.rank != p) {
+                const position = try a.alloc(usize, p);
+                defer a.free(position);
+                var k: usize = 0;
+                for (fit.aliased, 0..) |alias, i| {
+                    if (alias) continue;
+                    position[i] = k;
+                    space.row(k)[i] = 1;
+                    k += 1;
+                }
+                for (info.dependencies) |d| {
+                    for (d.coefficients.items) |coef| space.row(position[coef.column])[d.column] = coef.value;
+                }
+                break :blk info.scales;
+            }
             for (0..p) |i| space.row(i)[i] = 1;
             break :blk null;
         },

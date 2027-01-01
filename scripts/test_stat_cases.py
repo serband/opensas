@@ -452,7 +452,7 @@ def check_observed(runner, path, seed):
     # Differentiate the full density numerically, independent of the
     # saturated log likelihood and analytic derivatives used in Zig.
     rng = random.Random(seed)
-    for name in ("gamma", "inverse", "nb"):
+    for name in ("gamma", "inverse", "nb", "reciprocal", "identity", "normal_log"):
         rows = [(0, 0, rng.uniform(-2, 2), rng.randint(0 if name == "nb" else 1, 9),
                  rng.randint(1, 3), rng.randint(1, 4)) for _ in range(41)]
         n = sum(r[4] for r in rows)
@@ -460,8 +460,13 @@ def check_observed(runner, path, seed):
         def loglik(a, b):
             terms = []
             for _, _, x, y, f, w in rows:
-                mu = math.exp(a + x * b)
-                if name == "gamma":
+                eta = a + x * b
+                mu = eta if name == "identity" else 1/eta if name == "reciprocal" else math.exp(eta)
+                if name == "identity":
+                    ll = w * (y * math.log(mu) - mu - math.lgamma(y + 1))
+                elif name == "normal_log":
+                    ll = .5 * (math.log(w / (2 * math.pi)) - w * (y - mu)**2)
+                elif name in ("gamma", "reciprocal"):
                     ll = (w * math.log(w / mu) - math.lgamma(w)
                           + (w - 1) * math.log(y) - w * y / mu)
                 elif name == "inverse":
@@ -479,7 +484,7 @@ def check_observed(runner, path, seed):
             a, b = (float(row[2]) for row in result[1:3])
             ll = loglik(a, b)
             compare([result[-1][:4]], [("O", ll, 4 - 2*ll, 2*math.log(n) - 2*ll)])
-            h = .0003
+            h = .00002 if name == "reciprocal" else .0003
             aa = (2*ll - loglik(a+h, b) - loglik(a-h, b)) / h**2
             bb = (2*ll - loglik(a, b+h) - loglik(a, b-h)) / h**2
             ab = (loglik(a+h, b-h) + loglik(a-h, b+h)
@@ -491,6 +496,95 @@ def check_observed(runner, path, seed):
                                         for x, y in zip(got, want)):
                 raise AssertionError((name, seed, kib, got, want))
     print("Weighted likelihood and observed covariance matched numerical derivatives")
+
+
+def check_inference(runner, path, seed):
+    # Two levels give scalar references without an optimizer or a matrix library.
+    rng = random.Random(seed)
+    rows = [(10, subject, x, rng.randrange(9), rng.randint(1, 3), rng.randint(1, 3))
+            for subject in range(180) for x in range(2)]
+    rng.shuffle(rows)
+    mass = [sum(f*w for _, _, j, _, f, w in rows if j == x) for x in range(2)]
+    events = [sum(f*w*y for _, _, j, y, f, w in rows if j == x) for x in range(2)]
+    means = [y/n for y, n in zip(events, mass)]
+    slope = math.log(means[1]/means[0])
+
+    def profile(b):
+        return events[1]*b - sum(events)*math.log(mass[0] + mass[1]*math.exp(b))
+
+    def endpoint(direction):
+        target = profile(slope) - 3.841458820694124/2
+        inside, outside = slope, slope + direction
+        for _ in range(60):
+            b = (inside + outside)/2
+            if profile(b) > target:
+                inside = b
+            else:
+                outside = b
+        return b
+
+    independent = 0.0
+    subjects = {}
+    for _, key, x, y, f, w in rows:
+        score = (2*x-1)*w*(y-means[x])/events[x]
+        independent += f*score**2
+        subjects[key] = subjects.get(key, 0) + f*score
+    clustered = math.fsum(z*z for z in subjects.values())
+    expected = [("P", slope, endpoint(-1), endpoint(1)), ("V", independent), ("V", clustered)]
+    separated = [(n, key, x, x*n, f, w) for n, key, x, _, f, w in rows]
+    odds = [math.log(2*10*n + 1) for n in mass]
+    variance = sum((10*n+1)**2/(10*n*0.5*(10*n+0.5)) for n in mass)
+    for kib in (96, 8192):
+        compare(invoke(runner, path, rows, kib, "inference", "poisson"), expected)
+        compare(invoke(runner, path, separated, kib, "inference", "firth"),
+                [("F", -odds[0], sum(odds), math.sqrt(variance))])
+    print("Profiles, independent and clustered scores, and Firth matched two-level references")
+
+
+def check_joint_nb(runner, path, seed):
+    # Each mean has both zero and high counts to keep the maximum interior.
+    # 360 rows spill at 96 KiB. Column 1 holds the original exposure.
+    rng = random.Random(seed)
+    rows = [(0, rng.randint(1, 4), rng.uniform(-1, 1), rng.choice((0, 1, 2, 12, 24)),
+             rng.randint(1, 3), rng.randint(1, 3)) for _ in range(360)]
+    n = sum(r[4] for r in rows)
+
+    def density(a, b, alpha):
+        terms = []
+        for _, exposure, x, y, f, w in rows:
+            r = w / alpha
+            mu = exposure * math.exp(a + b*x)
+            terms.append(f * (math.lgamma(y+r) - math.lgamma(r) - math.lgamma(y+1)
+                              + r*math.log(r/(r+mu)) + y*math.log(mu/(r+mu))))
+        return math.fsum(terms)
+
+    for kib in (96, 8192):
+        result = invoke(runner, path, rows, kib, "glm", "observed_nb_ml")
+        a, b = (float(row[2]) for row in result[1:3])
+        alpha, se, ac, bc = map(float, result[3][1:])
+        aa, ab, bb = map(float, result[4][4:])
+        covariance = ((aa, ab, ac), (ab, bb, bc), (ac, bc, se*se))
+        ll = density(a, b, alpha)
+        compare([result[4][:4]], [("O", ll, 6 - 2*ll, 3*math.log(n) - 2*ll)])
+        h = .0004
+
+        def shift(i, u, j=0, v=0):
+            p = [a, b, alpha]
+            p[i] += u
+            p[j] += v
+            return density(*p)
+
+        for i in range(3):
+            gradient = (shift(i, h) - shift(i, -h)) / (2*h)
+            if abs(gradient) > .0001:
+                raise AssertionError((seed, kib, "NB2 score", i, gradient))
+            info = [(shift(i,h,j,-h) + shift(i,-h,j,h) - shift(i,h,j,h)
+                     - shift(i,-h,j,-h)) / (4*h*h) for j in range(3)]
+            for j in range(3):
+                product = sum(info[k]*covariance[k][j] for k in range(3))
+                if abs(product - (i == j)) > 3e-6:
+                    raise AssertionError((seed, kib, "NB2 information times covariance", i, j, product))
+    print("Exposure, FREQ and WEIGHT matched the joint NB2 score and inverse Hessian")
 
 
 def check_effects(runner, path, seed):
@@ -673,6 +767,147 @@ def check_type_iv(runner, path, seed):
     print("Weighted Type IV shared-cell tests matched at both budgets")
 
 
+def check_three(runner, path, seed):
+    # Keep the final A and B levels intact; omit cells only in the first C slice.
+    rng = random.Random(seed)
+    omit = rng.sample([(a, b) for a in range(2) for b in range(2)],
+                      rng.randint(1, 3))
+    rows, means, inv = [], {}, {}
+    for a in range(3):
+        for b in range(3):
+            for c in range(2):
+                if c == 0 and (a, b) in omit:
+                    continue
+                group = [(a, b, c, rng.uniform(-5, 5), rng.randint(1, 3),
+                          rng.randint(1, 4)) for _ in range(rng.randint(3, 8))]
+                rows.extend(group)
+                mass = sum(f*w for _, _, _, _, f, w in group)
+                inv[a, b, c] = 1 / mass
+                means[a, b, c] = sum(y*f*w for _, _, _, y, f, w in group) * inv[a, b, c]
+    rng.shuffle(rows)
+
+    def joint(vectors):
+        rhs = [sum(w*means[cell] for cell, w in v.items()) for v in vectors]
+        sol, k = rhs[:], len(vectors)
+        cov = [[sum(a*vectors[j].get(cell, 0)*inv[cell]
+                    for cell, a in vectors[i].items())
+                for j in range(k)] for i in range(k)]
+        for i in range(k):
+            p = max(range(i, k), key=lambda r: abs(cov[r][i]))
+            cov[i], cov[p], sol[i], sol[p] = cov[p], cov[i], sol[p], sol[i]
+            q = cov[i][i]
+            cov[i] = [v/q for v in cov[i]]
+            sol[i] /= q
+            for r in range(k):
+                if r != i:
+                    q = cov[r][i]
+                    cov[r] = [v - q*w for v, w in zip(cov[r], cov[i])]
+                    sol[r] -= q*sol[i]
+        return sum(d*s for d, s in zip(rhs, sol))
+
+    a_vec = []
+    for a in (0, 1):
+        shared = [(b, c) for b in range(3) for c in range(2)
+                  if (a, b, c) in means and (2, b, c) in means]
+        n, v = len(shared), {}
+        for b, c in shared:
+            v[a, b, c] = 1/n
+            v[2, b, c] = -1/n
+        a_vec.append(v)
+    ab_vec = []
+    for a in (0, 1):
+        for b in (0, 1):
+            common = [c for c in range(2) if all((i, j, c) in means
+                      for i, j in ((a, b), (a, 2), (2, b), (2, 2)))]
+            n, v = len(common), {}
+            for c in common:
+                v[a, b, c] = 1/n
+                v[a, 2, c] = -1/n
+                v[2, b, c] = -1/n
+                v[2, 2, c] = 1/n
+            ab_vec.append(v)
+    ss_a, ss_ab = joint(a_vec), joint(ab_vec)
+    for kib in (96, 8192):
+        peaks = []
+        for copies in (1, 40):
+            out = invoke(runner, path, rows*copies, kib, "effects", "three")
+            tag, peak = out.pop()
+            assert tag == "P" and 0 < int(peak) <= kib*1024
+            peaks.append(int(peak))
+            compare(out, [("V", 0, 2, copies*ss_a),
+                          ("V", 3, 4, copies*ss_ab)])
+        assert peaks[0] == peaks[1], peaks
+    print("Weighted three-way Type IV A and AB tests matched at both budgets")
+
+
+def check_paths(runner, path, seed):
+    """Dense two-variable KKT solution, independent of the sparse iteration."""
+    rng = random.Random(seed + 170000)
+    rows = []
+    groups = [[], [], []]
+    for i in range(360):
+        role = rng.choice((0, 0, 0, 0, 1, 2))
+        z = rng.randrange(2)
+        x = rng.uniform(-2, 3) + z
+        y = 4 + 2 * x + (1 if not role else -0.75) * z + rng.gauss(0, 1)
+        f, w = rng.choice((1, 2.9, 3)), rng.choice((0.5, 1, 2))
+        if i % 23 == 0:
+            x = None
+        elif i % 37 == 0:
+            w = 0
+        else:
+            groups[role].append((x, z, y, int(f), w * int(f)))
+        rows.append((role, z, x, y, f, w))
+    train, valid, test = groups
+
+    def loss(data, b, average=False):
+        s = math.fsum(m * (y - b[0] - b[1]*x - b[2]*z)**2 for x, z, y, _, m in data)
+        return s / math.fsum(row[-1] for row in data) if average else s
+
+    def solve(data, l1, l2, active=(0, 1)):
+        mass = math.fsum(r[-1] for r in data)
+        n = sum(r[3] for r in data)
+        mean = [math.fsum(r[j]*r[-1] for r in data) / mass for j in range(3)]
+        def cross(i, j):
+            return math.fsum((r[i]-mean[i])*(r[j]-mean[j])*r[-1] for r in data)
+        a, d, c = cross(0, 0), cross(1, 1), cross(0, 1)
+        u, v = cross(0, 2), cross(1, 2)
+        t, h = l1 * math.sqrt(a/(n-1)), l1 * math.sqrt(d/(n-1))
+        a, d = (1+l2)*a, (1+l2)*d
+        # Enumerate the two slopes' possible signs and solve each face.
+        for i in ((0, 1, -1) if 0 in active else (0,)):
+            for j in ((0, 1, -1) if 1 in active else (0,)):
+                p, q = u-i*t, v-j*h
+                if i and j:
+                    b, e = (p*d-q*c)/(a*d-c*c), (q*a-p*c)/(a*d-c*c)
+                else:
+                    b, e = p/a if i else 0, q/d if j else 0
+                if i*b < 0 or j*e < 0:
+                    continue
+                if not i and 0 in active and abs(u-c*e) > t:
+                    continue
+                if not j and 1 in active and abs(v-c*b) > h:
+                    continue
+                return mean[2]-mean[0]*b-mean[1]*e, b, e
+        raise AssertionError("no KKT face")
+
+    def cv(*args):
+        return math.fsum(loss(train[k::3], solve([r for i, r in enumerate(train) if i % 3 != k], *args))
+                         for k in range(3))
+
+    grid = (4000, 250, 40, 0)
+    betas = [solve(train, l1, 0.25) for l1 in grid]
+    want = [('R', l1, loss(train, b), cv(l1, 0.25)) for l1, b in zip(grid, betas)]
+    best = min(range(len(grid)), key=lambda j: want[j][-1])
+    b = betas[best]
+    want.append(('B', best, *b, loss(valid, b, True), loss(test, b, True)))
+    first = min((0, 1), key=lambda j: loss(valid, solve(train, 0, 0, (j,))))
+    for j, active in ((first, (first,)), (1-first, (0, 1))):
+        want.append(('F', j, loss(valid, solve(train, 0, 0, active), True), cv(0, 0, active)))
+    for kib, encoding in ((96, "class"), (8192, "numeric")):
+        compare(invoke(runner, path, rows, kib, "path", encoding), want)
+
+
 def check_selection(runner, path, seed):
     # Independent normal-equation refits. The original design determines
     # complete cases, including when the third predictor leaves the model.
@@ -782,9 +1017,13 @@ def main():
             check_effects(runner, path, args.seed)
             check_gaps(runner, path, args.seed)
             check_type_iv(runner, path, args.seed)
+            check_three(runner, path, args.seed)
             check_selection(runner, path, args.seed)
+            check_paths(runner, path, args.seed)
             check_persistence(runner, path)
             check_observed(runner, path, args.seed)
+            check_joint_nb(runner, path, args.seed)
+            check_inference(runner, path, args.seed)
     label = f"replay={args.replay}" if args.replay else f"seed={args.seed}"
     print(f"Statistical streams matched {checked} reference cases, {label}")
 

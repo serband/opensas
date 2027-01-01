@@ -1,9 +1,27 @@
-//! Equal-cell estimated marginal means. One pass computes numeric
-//! averages. Each request evaluates a contrast without a grid of rows.
+//! Equal-cell and empirical marginal means over a replayable design.
+//! Construct contrasts without expanding a grid of observations.
 const std = @import("std");
 const rows = @import("design_rows.zig");
 const Sum = @import("reg_fit.zig").Sum;
 pub const Setting = struct { column: usize, value: f64 };
+
+const empirical = @import("model_population.zig");
+pub const Options = struct {
+    at: ?[]const Setting = null,
+    singular: f64 = 1e-4,
+    weighting: enum { equal, observed, bylevel } = .equal,
+    // In SAS the default numeric products use the fit sample. AT
+    // means and observed proportions also include unused responses.
+    population: enum { automatic, estimation, predictors } = .automatic,
+
+    fn includeMissing(self: Options, observed: bool) bool {
+        return switch (self.population) {
+            .automatic => observed or self.at != null,
+            .estimation => false,
+            .predictors => true,
+        };
+    }
+};
 
 fn used(plan: rows.Plan, col: usize) bool {
     for (plan.numeric) |s| if (s == col) return true;
@@ -23,7 +41,7 @@ fn atValue(at: ?[]const Setting, col: usize) ?f64 {
     return null;
 }
 
-fn averages(a: std.mem.Allocator, reader: *rows.Reader, at: ?[]const Setting) ![]f64 {
+fn averages(a: std.mem.Allocator, reader: *rows.Reader, at: ?[]const Setting, include_missing: bool) ![]f64 {
     const plan = reader.plan;
     const n = plan.numeric.len + plan.classes.len + plan.interactions.len;
     if (at) |list| try validate(plan, list);
@@ -38,9 +56,10 @@ fn averages(a: std.mem.Allocator, reader: *rows.Reader, at: ?[]const Setting) ![
     var den: Sum = .{};
     reader.rewind();
     defer reader.rewind();
-    while (try reader.nextSparse()) |row| {
-        const cells = reader.input.cells;
-        const w = if (at_mode) row.mass() else row.frequency;
+    while (try reader.nextPopulation(include_missing)) |row| {
+        const cells = row.cells;
+        const w = row.frequency.num * (if (at_mode) row.weight.num else 1);
+        if (!std.math.isFinite(w)) return error.InvalidObservation;
         den.add(w);
         var k: usize = 0;
         for (plan.numeric) |slot| {
@@ -112,15 +131,36 @@ pub const Margins = struct {
     values: []f64,
     work: []f64,
     ranks: []usize,
+    population: ?empirical.Population = null,
 
     /// Null uses the FREQ-weighted mean of each covariate product.
     /// AT (including an empty list) uses products of weighted means
-    /// for factors without an explicit setting. Both use the fit cohort.
+    /// for factors without an explicit setting.
     pub fn init(reader: *design.Reader, fit: *const design.Fit, at: ?[]const Setting, alpha: f64) !Margins {
+        return initWithOptions(reader, fit, .{ .at = at }, alpha);
+    }
+
+    /// Observed margins borrow the reader for subsequent coefficient
+    /// requests. BYLEVEL overrides AT, as in PROC MIXED and GLIMMIX.
+    pub fn initWithOptions(reader: *design.Reader, fit: *const design.Fit, options: Options, alpha: f64) !Margins {
         if (reader.id != fit.design_id or reader.width != fit.beta.len or reader.projection != null) return error.SchemaMismatch;
-        const values = try averages(fit.a, reader, at);
+        if (!(options.singular > 0 and options.singular < 1)) return error.InvalidTolerance;
+        const bylevel = options.weighting == .bylevel;
+        // BYLEVEL obtains every moment from the requested subgroup.
+        const values = if (bylevel) blk: {
+            const slots = try fit.a.alloc(f64, terms.count(reader.plan));
+            @memset(slots, 1);
+            break :blk slots;
+        } else try averages(fit.a, reader, options.at, options.includeMissing(false));
         errdefer fit.a.free(values);
-        return open(reader.encoder(), fit, values, alpha);
+        var table = try open(reader.encoder(), fit, values, alpha);
+        if (options.weighting != .equal) table.population = .{
+            .reader = reader,
+            .bylevel = bylevel,
+            .include_missing = options.includeMissing(true),
+            .singular = options.singular,
+        };
+        return table;
     }
 
     /// A stored model has no training rows. Supply all numeric values.
@@ -161,13 +201,12 @@ pub const Margins = struct {
         self.* = undefined;
     }
 
-    /// Return the linear coefficients L. Unspecified CLASS factors
-    /// receive equal weight, independent of the observed cell counts.
+    /// Return the linear coefficients L under the chosen population.
     pub fn coefficients(self: *Margins, fixed: []const Level, out: []f64) !void {
         return self.build(fixed, null, out);
     }
 
-    fn validateLevels(self: *Margins, fixed: []const Level) !void {
+    pub fn validateLevels(self: *Margins, fixed: []const Level) !void {
         const enc = self.encoder;
         for (fixed, 0..) |level, i| {
             for (fixed[0..i]) |other| if (other.column == level.column) return error.InvalidSetting;
@@ -220,6 +259,17 @@ pub const Margins = struct {
         if (out.len != self.inf.fit.beta.len) return error.SchemaMismatch;
         try self.validateLevels(left);
         if (right) |list| try self.validateLevels(list);
+        if (self.population) |pop| {
+            try pop.coefficients(self, left, out);
+            if (right) |list| {
+                const a = self.inf.fit.a;
+                const other = try a.alloc(f64, out.len);
+                defer a.free(other);
+                try pop.coefficients(self, list, other);
+                for (out, other) |*x, y| x.* -= y;
+            }
+            return;
+        }
         @memset(out, 0);
         if (enc.plan.intercept and right == null) out[0] = 1;
         for (self.values, 0..) |product, i| {

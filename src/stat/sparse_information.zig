@@ -11,6 +11,60 @@ pub const Information = struct {
     diagonal: []f64,
     lower: []List,
     stored: usize,
+    // In scaled coordinates X[d] = sum(X[j] * c[j]) over earlier
+    // active columns. The identities do not depend on the Fisher weights.
+    dependencies: []Dependency = &.{},
+    scales: []f64 = &.{},
+    // Standardized information cross-column for an estimated nuisance
+    // parameter. The rank-one correction generally has dense support.
+    joint: []f64 = &.{},
+
+    /// Apply the symmetric square root of I + u u' in factor coordinates.
+    /// Use the same transform on each side of a covariance product.
+    pub fn projectJoint(self: *const Information, v: []f64) void {
+        if (self.joint.len == 0) return;
+        const dot = @import("reg_fit.zig").dot;
+        const scale = dot(self.joint, v) / (1 + @sqrt(1 + dot(self.joint, self.joint)));
+        for (v, self.joint) |*x, u| x.* += scale * u;
+    }
+
+    pub const Dependency = struct {
+        column: usize,
+        coefficients: List = .empty,
+    };
+
+    pub fn initDependencies(self: *Information, count: usize) !void {
+        self.dependencies = try self.a.alloc(Dependency, count);
+        @memset(self.dependencies, .{ .column = 0 });
+        if (count != 0) self.scales = try self.a.alloc(f64, self.diagonal.len);
+    }
+
+    /// Check the original linear function before removing the zeroed
+    /// coefficients. The sparse factor uses unit pivots in unused slots.
+    pub fn reduce(self: *const Information, row: []f64, check: bool) !void {
+        if (self.dependencies.len == 0) return;
+        var norm: f64 = 0;
+        if (check) {
+            for (row, self.scales) |x, scale| norm = @max(norm, @abs(x / scale));
+            if (!std.math.isFinite(norm)) return error.Overflow;
+        }
+        for (self.dependencies) |d| {
+            if (check) {
+                var sum: Sum = .{};
+                const target = row[d.column] / self.scales[d.column];
+                var magnitude = @abs(target);
+                for (d.coefficients.items) |c| {
+                    const term = c.value * (row[c.column] / self.scales[c.column]);
+                    sum.add(term);
+                    magnitude += @abs(term);
+                }
+                const delta = target - sum.total();
+                if (!std.math.isFinite(delta) or !std.math.isFinite(magnitude)) return error.Overflow;
+                if (@abs(delta) > 1e-9 * magnitude + 64 * std.math.floatEps(f64) * norm) return error.NonEstimable;
+            }
+            row[d.column] = 0;
+        }
+    }
 
     pub fn init(a: std.mem.Allocator, p: usize) !Information {
         const d = try a.alloc(f64, p);
@@ -22,6 +76,10 @@ pub const Information = struct {
     }
 
     pub fn deinit(self: *Information) void {
+        for (self.dependencies) |*d| d.coefficients.deinit(self.a);
+        self.a.free(self.dependencies);
+        self.a.free(self.scales);
+        self.a.free(self.joint);
         for (self.lower) |*list| list.deinit(self.a);
         self.a.free(self.lower);
         self.a.free(self.diagonal);
@@ -143,6 +201,19 @@ pub const Information = struct {
         const at = position(edges, @min(i, j));
         std.debug.assert(at < edges.len and edges[at].column == @min(i, j));
         return edges[at].value;
+    }
+
+    /// After selected inversion, the support of each full-rank training
+    /// row is a clique. Count both halves of the symmetric quadratic form.
+    pub fn trainingVariance(self: *const Information, entries: []const Entry) !f64 {
+        var sum: Sum = .{};
+        for (entries, 0..) |x, i| {
+            sum.add(x.value * x.value * self.diagonal[x.column]);
+            for (entries[0..i]) |y| sum.add(2 * x.value * y.value * self.selected(x.column, y.column));
+        }
+        const v = sum.total();
+        if (!std.math.isFinite(v) or v < 0) return error.Overflow;
+        return v;
     }
 
     /// Replace the factor by just those entries of its inverse on the

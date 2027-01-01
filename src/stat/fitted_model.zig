@@ -71,6 +71,7 @@ pub const Model = struct {
         encoding.plan.classes = try a.dupe(design.Effect, plan.classes);
         encoding.plan.interactions = terms;
         mark(predictors, columns, plan.numeric, plan.classes);
+        if (plan.offset) |o| predictors[o.column()] = columns[o.column()];
         for (terms) |*term| {
             term.numeric = try a.dupe(usize, term.numeric);
             term.classes = try a.dupe(design.Effect, term.classes);
@@ -170,7 +171,7 @@ pub const Scorer = struct {
         const row = try self.encoding.score(stream.selection.Observation.init(self.cells, obs.source_number, .{}));
         var score = Score{ .source_number = row.source_number, .prediction = null };
         const entries = row.entries orelse return score;
-        score.prediction = self.inference.predictSparse(entries) catch |err| switch (err) {
+        score.prediction = self.inference.predictSparseOffset(entries, row.offset) catch |err| switch (err) {
             error.NonEstimable => null,
             else => return err,
         };

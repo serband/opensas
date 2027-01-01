@@ -178,7 +178,7 @@ fn writeTerms(out: *wire.Output, stores: []const *Store, numeric: []const usize,
     }
 }
 
-pub fn write(out: *wire.Output, model: *Model) !void {
+pub fn write(out: *wire.Output, model: *Model, extended: bool) !void {
     const a = model.fit.a;
     const plan = model.encoding.plan;
     try out.count(model.predictors.len);
@@ -195,6 +195,13 @@ pub fn write(out: *wire.Output, model: *Model) !void {
     for (plan.interactions) |term| try collect(a, &stores, term.classes);
     try out.count(stores.items.len);
     for (stores.items) |store| try writeStore(out, store);
+    if (extended) {
+        try out.flag(plan.offset != null);
+        if (plan.offset) |o| {
+            try out.flag(o == .exposure);
+            try out.count(o.column());
+        }
+    }
     try out.flag(plan.intercept);
     try writeTerms(out, stores.items, plan.numeric, plan.classes);
     try out.count(plan.interactions.len);
@@ -244,7 +251,7 @@ fn readCells(input: *wire.Input, budget: *Budget, io: std.Io, schema: []const ct
     return index;
 }
 
-pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fit) !Model {
+pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fit, extended: bool) !Model {
     const a = budget.allocator();
     var storage = std.heap.ArenaAllocator.init(a);
     errdefer storage.deinit();
@@ -262,6 +269,13 @@ pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fi
         slot.* = try readStore(input, budget, io, predictors);
         built += 1;
     }
+    const offset: ?design.Offset = if (extended and try input.flag()) blk: {
+        const exposure = try input.flag();
+        const i = try input.index(predictors.len);
+        const col = predictors[i] orelse return error.CorruptStore;
+        if (col.type != .num or (exposure and !fit.family.logLink())) return error.CorruptStore;
+        break :blk if (exposure) .{ .exposure = i } else .{ .linear = i };
+    } else null;
     const intercept = try input.flag();
     const main = try readTerms(input, arena, stores, predictors);
     var width = try std.math.add(usize, main.numeric.len, @intFromBool(intercept));
@@ -311,7 +325,7 @@ pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fi
             .entries = entries,
             .blocks = blocks,
             .key = key,
-            .plan = .{ .response = 0, .numeric = main.numeric, .classes = main.classes, .interactions = terms, .intercept = intercept },
+            .plan = .{ .response = 0, .offset = offset, .numeric = main.numeric, .classes = main.classes, .interactions = terms, .intercept = intercept },
         },
     };
 }

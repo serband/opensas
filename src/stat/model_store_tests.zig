@@ -155,7 +155,7 @@ test "persistent model reloads after releasing all training state and matches SA
     @memset(data[11..19], 0xff);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = data });
     try t.expectError(error.CorruptStore, Model.restore(&budget, t.io, tmp.dir, "bad"));
-    data[10] += 1;
+    data[10] = 255;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = data });
     try t.expectError(error.VersionMismatch, Model.restore(&budget, t.io, tmp.dir, "bad"));
 }

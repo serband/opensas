@@ -26,6 +26,12 @@ fn scale(rng: std.Random, df: f64) f64 {
 // shares both the Gaussian vector and the chi scale across all pairs,
 // even when their coefficients are zero or the family is singular.
 pub fn update(samples: []f64, seed: u64, df: ?f64, factor: *const Factor, row: []f64) !void {
+    return updateSigned(samples, seed, df, factor, row, 0);
+}
+
+/// A zero direction requests the absolute maximum. Signed maxima
+/// must start at negative infinity and use the same draw for every row.
+pub fn updateSigned(samples: []f64, seed: u64, df: ?f64, factor: *const Factor, row: []f64, direction: f64) !void {
     const norm = @sqrt(try factor.project(row, false));
     if (!(norm > 0)) return error.ZeroVariance;
     for (row) |*x| x.* /= norm;
@@ -34,7 +40,8 @@ pub fn update(samples: []f64, seed: u64, df: ?f64, factor: *const Factor, row: [
     for (samples) |*m| {
         var z: f64 = 0;
         for (row) |x| z += x * rng.floatNorm(f64);
-        const value = if (df) |nu| @abs(z) / scale(rng, nu) else @abs(z);
+        const score = if (direction == 0) @abs(z) else direction * z;
+        const value = if (df) |nu| score / scale(rng, nu) else score;
         if (!std.math.isFinite(value)) return error.Overflow;
         m.* = @max(m.*, value);
     }

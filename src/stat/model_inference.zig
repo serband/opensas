@@ -69,8 +69,10 @@ pub const Factor = union(enum) {
                 @memset(v[k..], 0);
             },
             .sparse => |*info| {
+                try info.reduce(v, check_aliases);
                 info.solveTranspose(v);
                 for (v, info.diagonal) |*x, d| x.* /= @sqrt(d);
+                info.projectJoint(v);
             },
         }
         for (v) |x| if (!std.math.isFinite(x)) return error.Overflow;
@@ -97,6 +99,7 @@ pub const Factor = union(enum) {
     fn adjoint(self: *const Factor, v: []f64) !void {
         switch (self.*) {
             .sparse => |*info| {
+                info.projectJoint(v);
                 for (v, info.diagonal) |*x, d| x.* /= @sqrt(d);
                 try info.solveLower(v);
             },
@@ -167,6 +170,18 @@ pub const Inference = struct {
         const y = x * self.fit.dispersion;
         if (!std.math.isFinite(y)) return error.Overflow;
         return y;
+    }
+
+    /// Covariance of a coefficient with NB2 alpha on its original scale.
+    pub fn alphaCovariance(self: *Inference, i: usize) !f64 {
+        const se = self.fit.alpha_se orelse return error.InvalidDispersion;
+        if (i >= self.work.len) return error.InvalidColumn;
+        if (self.fit.aliased[i]) return error.NonEstimable;
+        const info = &self.fit.factor.?.sparse;
+        if (info.joint.len == 0) return 0;
+        for (self.work, info.joint, info.diagonal) |*x, u, d| x.* = u / @sqrt(d);
+        try info.solveLower(self.work);
+        return self.scaled(-se * self.work[i]);
     }
 
     /// Coefficient covariance under the fit's ordered alias convention.
@@ -282,39 +297,53 @@ pub const Inference = struct {
 
     /// The future observation weight changes only its individual interval.
     pub fn predictWeighted(self: *Inference, x: []const f64, weight: f64) !Prediction {
+        return self.predictOffset(x, weight, 0);
+    }
+
+    /// Supply the known contribution on the linear predictor scale.
+    pub fn predictOffset(self: *Inference, x: []const f64, weight: f64, offset: f64) !Prediction {
         if (x.len != self.work.len) return error.SchemaMismatch;
         if (!(weight > 0) or !std.math.isFinite(weight)) return error.InvalidWeight;
         for (x) |v| if (!std.math.isFinite(v)) return error.InvalidObservation;
         @memcpy(self.work, x);
-        return self.score(weight);
+        return self.score(weight, offset);
     }
 
     pub fn predictSparse(self: *Inference, entries: []const design.Entry) !Prediction {
+        return self.predictSparseOffset(entries, 0);
+    }
+
+    pub fn predictSparseOffset(self: *Inference, entries: []const design.Entry, offset: f64) !Prediction {
         @memset(self.work, 0);
         for (entries, 0..) |e, i| {
             if (e.column >= self.work.len or (i != 0 and entries[i - 1].column >= e.column)) return error.InvalidColumn;
             if (!std.math.isFinite(e.value)) return error.InvalidObservation;
             self.work[e.column] = e.value;
         }
-        return self.score(1);
+        return self.score(1, offset);
     }
 
-    fn score(self: *Inference, weight: f64) !Prediction {
-        const eta = reg.dot(self.work, self.fit.beta);
+    fn score(self: *Inference, weight: f64, offset: f64) !Prediction {
+        const eta = offset + reg.dot(self.work, self.fit.beta);
         const family = self.fit.family;
         const response = try family.response(eta);
         try self.fit.factor.?.transform(self.work, true);
         const se = @sqrt(self.fit.dispersion) * length(self.work);
         const margin = self.tests.critical * se;
-        const delta = response.derivative * se;
+        const delta = @abs(response.derivative) * se;
         if (!std.math.isFinite(delta)) return error.Overflow;
+        // Intersect the linear interval with the link domain before
+        // inversion. The reciprocal reverses endpoints and has no finite
+        // upper bound if the interval reaches zero.
+        const lo = if (family == .gamma_inverse and eta <= margin) std.math.inf(f64) else if (family == .poisson_identity and eta <= margin) 0 else (try family.response(eta - margin)).mean;
+        const hi = (try family.response(eta + margin)).mean;
         var prediction = Prediction{
             .eta = eta,
             .se_eta = se,
             .mean = response.mean,
             .se_mean = delta,
-            .lower = (try family.response(eta - margin)).mean,
-            .upper = (try family.response(eta + margin)).mean,
+            .lower = @min(lo, hi),
+            .upper = @max(lo, hi),
         };
         if (self.tests.df != null) {
             const width = self.tests.critical * std.math.hypot(se, @sqrt(self.fit.dispersion / weight));

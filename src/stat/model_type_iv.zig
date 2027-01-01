@@ -106,7 +106,7 @@ fn difference(enc: Encoder, index: usize, groups: []const Group, cells: []const 
     }
     // A bridge into a cyclic component with no common anchor needs
     // another construction. Never substitute Type III for this case.
-    if (shared == 0) return error.UnsupportedTypeIV;
+    if (shared == 0) return error.NoCommonSlice;
     const main = terms.get(enc.plan, enc.blocks, index);
     const ref = main.classes[0].reference;
     for ([_]usize{ pair.left, pair.right }, [_]f64{ 1, -1 }) |level, sign| {

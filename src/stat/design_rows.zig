@@ -36,7 +36,30 @@ pub const Interaction = struct {
     classes: []const Effect = &.{},
 };
 
+/// A fixed predictor, with no fitted coefficient. Exposure is on the
+/// original scale and is valid only for a log link.
+pub const Offset = union(enum) {
+    linear: usize,
+    exposure: usize,
+
+    pub fn column(self: Offset) usize {
+        return switch (self) {
+            inline else => |slot| slot,
+        };
+    }
+
+    fn value(self: Offset, obs: Observation) !f64 {
+        const raw = obs.cells[self.column()].num;
+        if (!std.math.isFinite(raw)) return error.InvalidObservation;
+        return switch (self) {
+            .linear => raw,
+            .exposure => if (raw > 0) @log(raw) else error.InvalidExposure,
+        };
+    }
+};
+
 pub const Plan = struct {
+    offset: ?Offset = null,
     response: usize,
     trials: ?usize = null,
     numeric: []const usize = &.{},
@@ -49,6 +72,7 @@ pub const Entry = struct { column: usize, value: f64 };
 
 pub const SparseRow = struct {
     source_number: usize,
+    offset: f64 = 0,
     entries: []const Entry,
     y: f64,
     trials: f64,
@@ -57,6 +81,10 @@ pub const SparseRow = struct {
 
     pub fn mass(self: SparseRow) f64 {
         return self.frequency * self.weight;
+    }
+
+    pub fn linearPredictor(self: SparseRow, beta: []const f64) f64 {
+        return self.offset + self.dot(beta);
     }
 
     pub fn dot(self: SparseRow, beta: []const f64) f64 {
@@ -68,6 +96,7 @@ pub const SparseRow = struct {
 
 pub const Row = struct {
     source_number: usize,
+    offset: f64 = 0,
     x: []const f64,
     y: f64,
     frequency: f64,
@@ -136,7 +165,16 @@ pub const Reader = struct {
     /// Reduced fits keep the original case mask. Candidate views also
     /// borrow the source encoder so no interaction indexes are rebuilt.
     cohort: ?Plan = null,
-    projection: ?struct { source: *Reader, map: []const ?usize } = null,
+    mask: ?@import("model_partition.zig").Mask = null,
+    projection: ?struct {
+        source: *Reader,
+        map: []const ?usize,
+        fixed: ?struct { column: usize, value: f64 } = null,
+    } = null,
+
+    pub fn hasOffset(self: *const Reader) bool {
+        return self.plan.offset != null or (self.projection != null and self.projection.?.fixed != null);
+    }
 
     /// All lists, CLASS stores and the input are borrowed. Build stores
     /// with the same complete-case mask as the model. Only multi-CLASS
@@ -150,10 +188,11 @@ pub const Reader = struct {
     pub fn openFor(budget: *Budget, input: *stream.Reader, plan: Plan, training: ?*const Reader) !Reader {
         const cohort = if (training) |base| blk: {
             if (base.input != input or base.budget != budget or base.plan.response != plan.response or
-                base.plan.trials != plan.trials or base.projection != null) return error.SchemaMismatch;
+                base.plan.trials != plan.trials or !std.meta.eql(base.plan.offset, plan.offset) or base.projection != null) return error.SchemaMismatch;
             break :blk base.cohort orelse base.plan;
         } else null;
         try numeric(input, plan.response);
+        if (plan.offset) |o| try numeric(input, o.column());
         if (plan.trials) |i| try numeric(input, i);
         for (plan.numeric) |i| try numeric(input, i);
         var p = try std.math.add(usize, plan.numeric.len, @intFromBool(plan.intercept));
@@ -174,6 +213,7 @@ pub const Reader = struct {
         }
         const a = budget.allocator();
         var self = Reader{ .id = next_id.fetchAdd(1, .monotonic), .input = input, .plan = plan, .width = p, .budget = budget, .cohort = cohort };
+        if (training) |base| self.mask = base.mask;
         errdefer self.deinit();
         self.entries = try a.alloc(Entry, capacity);
         self.key = try a.alloc(Value, max_keys);
@@ -209,15 +249,29 @@ pub const Reader = struct {
     }
 
     pub fn rewind(self: *Reader) void {
+        if (self.projection) |view| return view.source.rewind();
+        if (self.mask) |*mask| mask.position = 0;
         self.input.rewind();
     }
 
     fn eligible(self: *Reader) !?Observation {
+        return self.nextPopulation(false);
+    }
+
+    /// Replay the same predictors and selection rules as the fit. An
+    /// observed margin can also use rows with no measured response.
+    pub fn nextPopulation(self: *Reader, include_missing: bool) !?Observation {
+        if (self.projection != null) return error.SchemaMismatch;
         const plan = self.cohort orelse self.plan;
         rows: while (try self.input.nextSelected(.{ .frequency = .truncate_positive, .weight = .positive_only })) |obs| {
-            if (obs.isMissing(plan.response) or exclude(obs, plan.numeric, plan.classes)) continue;
-            if (plan.trials) |i| if (obs.isMissing(i)) continue;
+            if (exclude(obs, plan.numeric, plan.classes)) continue;
+            if (plan.offset) |o| if (obs.isMissing(o.column())) continue;
+            if (!include_missing) {
+                if (obs.isMissing(plan.response)) continue;
+                if (plan.trials) |i| if (obs.isMissing(i)) continue;
+            }
             for (plan.interactions) |term| if (exclude(obs, term.numeric, term.classes)) continue :rows;
+            if (self.mask) |*mask| if (!try mask.accepts(obs)) continue;
             return obs;
         }
         return null;
@@ -249,7 +303,13 @@ pub const Reader = struct {
             var row = try view.source.nextSparse() orelse return null;
             var n: usize = 0;
             for (row.entries) |entry| {
-                const j = view.map[entry.column] orelse continue;
+                const j = view.map[entry.column] orelse {
+                    if (view.fixed) |fixed| if (fixed.column == entry.column) {
+                        row.offset += fixed.value * entry.value;
+                        if (!std.math.isFinite(row.offset)) return error.InvalidOffset;
+                    };
+                    continue;
+                };
                 self.entries[n] = .{ .column = j, .value = entry.value };
                 n += 1;
             }
@@ -261,6 +321,7 @@ pub const Reader = struct {
         const row = SparseRow{
             .source_number = obs.source_number,
             .entries = try self.encoder().encode(obs),
+            .offset = if (plan.offset) |o| try o.value(obs) else 0,
             .y = obs.cells[plan.response].num,
             .trials = if (plan.trials) |i| obs.cells[i].num else 1,
             .frequency = obs.frequency.num,
@@ -270,7 +331,7 @@ pub const Reader = struct {
         return row;
     }
 
-    pub const ScoreRow = struct { source_number: usize, entries: ?[]const Entry };
+    pub const ScoreRow = struct { source_number: usize, offset: f64 = 0, entries: ?[]const Entry };
 
     /// Keep the training encoding and physical row numbers. Scores require
     /// predictors only. Missing predictors produce an explicit absent score.
@@ -296,6 +357,7 @@ pub const Reader = struct {
             .source_number = row.source_number,
             .x = self.x,
             .y = row.y,
+            .offset = row.offset,
             .frequency = row.frequency,
             .weight = row.weight,
             .trials = row.trials,
@@ -335,11 +397,28 @@ pub const Encoder = struct {
         const absent = Reader.ScoreRow{ .source_number = obs.source_number, .entries = null };
         if (exclude(obs, self.plan.numeric, self.plan.classes)) return absent;
         for (self.plan.interactions) |term| if (exclude(obs, term.numeric, term.classes)) return absent;
+        const offset = if (self.plan.offset) |o| blk: {
+            if (obs.isMissing(o.column())) return absent;
+            break :blk try o.value(obs);
+        } else 0;
         const entries = self.encode(obs) catch |err| switch (err) {
             error.MissingLevel => return absent,
             else => return err,
         };
-        return .{ .source_number = obs.source_number, .entries = entries };
+        return .{ .source_number = obs.source_number, .offset = offset, .entries = entries };
+    }
+
+    /// Null denotes an omitted reference. An unknown tuple must
+    /// remain distinguishable from a row containing that reference.
+    pub fn classOffset(self: Encoder, classes: []const Effect, block: ?*Block, obs: Observation) !?usize {
+        return switch (classes.len) {
+            0 => 0,
+            1 => try classes[0].rank(obs),
+            else => blk: {
+                const key = try self.tuple(classes, obs) orelse return null;
+                break :blk try block.?.cells.?.find(key) orelse return error.MissingLevel;
+            },
+        };
     }
 
     fn encode(self: Encoder, obs: Observation) ![]const Entry {
@@ -361,14 +440,7 @@ pub const Encoder = struct {
             if (!std.math.isFinite(product)) return error.InvalidObservation;
             // A zero multiplier still needs valid CLASS levels when
             // scoring. A new category cannot silently become the reference.
-            const offset = switch (term.classes.len) {
-                0 => 0,
-                1 => try term.classes[0].rank(obs) orelse continue,
-                else => blk: {
-                    const key = try self.tuple(term.classes, obs) orelse continue;
-                    break :blk try block.cells.?.find(key) orelse return error.MissingLevel;
-                },
-            };
+            const offset = try self.classOffset(term.classes, block, obs) orelse continue;
             try self.append(&count, block.start + offset, product);
         }
         return self.entries[0..count];

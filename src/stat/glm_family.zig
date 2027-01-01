@@ -5,12 +5,22 @@ const binomial = @import("genmod_binomial.zig");
 
 pub const Family = union(enum) {
     gaussian_identity,
+    gaussian_log,
+    poisson_identity,
+    gamma_inverse,
     binomial_logit,
     poisson_log,
     gamma_log,
     inverse_gaussian_log,
-    /// Known NB2 shape parameter alpha in Var(Y) = mu + alpha * mu^2.
+    /// Fixed NB2 alpha or ML starting value in Var(Y) = mu + alpha * mu^2.
     negative_binomial_log: f64,
+
+    pub fn logLink(self: Family) bool {
+        return switch (self) {
+            .poisson_log, .gamma_log, .inverse_gaussian_log, .negative_binomial_log, .gaussian_log => true,
+            else => false,
+        };
+    }
 
     pub const Response = struct { mean: f64, derivative: f64 };
 
@@ -19,6 +29,13 @@ pub const Family = union(enum) {
         if (!std.math.isFinite(eta)) return error.InvalidMean;
         switch (self) {
             .gaussian_identity => return .{ .mean = eta, .derivative = 1 },
+            .poisson_identity => return if (eta > 0) .{ .mean = eta, .derivative = 1 } else error.InvalidMean,
+            .gamma_inverse => {
+                if (!(eta > 0)) return error.InvalidMean;
+                const mu = 1 / eta;
+                if (!std.math.isFinite(mu * mu) or mu * mu == 0) return error.InvalidMean;
+                return .{ .mean = mu, .derivative = -mu * mu };
+            },
             .binomial_logit => {
                 const p = binomial.probability(eta);
                 return .{ .mean = p, .derivative = p * binomial.probability(-eta) };
@@ -44,7 +61,7 @@ pub const Family = union(enum) {
 
     pub fn canonical(self: Family) bool {
         return switch (self) {
-            .gaussian_identity, .binomial_logit, .poisson_log => true,
+            .gaussian_identity, .binomial_logit, .poisson_log, .gamma_inverse => true,
             else => false,
         };
     }
@@ -57,6 +74,8 @@ pub const Family = union(enum) {
         const mu = (try self.response(eta)).mean;
         const info = switch (self) {
             .gamma_log => y / mu,
+            .poisson_identity => (y / mu) / mu,
+            .gaussian_log => mu * (2 * mu - y),
             .inverse_gaussian_log => (2 * (y / mu) - 1) / mu,
             .negative_binomial_log => |a| (mu / (1 + a * mu)) * ((1 + a * y) / (1 + a * mu)),
             else => unreachable,
@@ -67,14 +86,14 @@ pub const Family = union(enum) {
 
     pub fn validate(self: Family, y: f64, n: f64) !void {
         switch (self) {
-            .gaussian_identity => {},
+            .gaussian_identity, .gaussian_log => {},
             .binomial_logit => {
                 if (!binomial.validObservation(y, n) or y != @trunc(y) or n != @trunc(n))
                     return error.InvalidBinomial;
             },
-            .poisson_log => if (y < 0) return error.NegativeResponse,
+            .poisson_log, .poisson_identity => if (y < 0) return error.NegativeResponse,
             .negative_binomial_log => if (y < 0 or @trunc(y) != y) return error.InvalidCount,
-            .gamma_log, .inverse_gaussian_log => if (!(y > 0)) return error.NonPositiveResponse,
+            .gamma_log, .gamma_inverse, .inverse_gaussian_log => if (!(y > 0)) return error.NonPositiveResponse,
         }
     }
 
@@ -86,6 +105,8 @@ pub const Family = union(enum) {
             return @log(sum) - @log(total - sum);
         }
         if (sum <= 0) return error.InvalidStart;
+        if (self == .poisson_identity) return sum / total;
+        if (self == .gamma_inverse) return total / sum;
         return @log(sum) - @log(total);
     }
 
@@ -103,11 +124,13 @@ pub const Family = union(enum) {
             const residual = y - eta;
             return point(residual, 1, residual * residual);
         }
-        const mu = @exp(eta);
-        if (!(mu > 0) or !std.math.isFinite(mu)) return error.InvalidMean;
+        const mu = (try self.response(eta)).mean;
         const diff = y - mu;
         return switch (self) {
             .poisson_log => point(diff, mu, 2 * bd(y, mu)),
+            .poisson_identity => point(diff / mu, 1 / mu, 2 * bd(y, mu)),
+            .gaussian_log => point(diff * mu, mu * mu, diff * diff),
+            .gamma_inverse => point(-diff, mu * mu, 2 * (bd(mu, y) / mu)),
             .gamma_log => point(diff / mu, 1, 2 * (bd(mu, y) / mu)),
             .inverse_gaussian_log => point(diff / mu / mu, 1 / mu, (diff / mu) * (diff / mu) / y),
             .negative_binomial_log => |alpha| blk: {

@@ -16,6 +16,7 @@ pub const Snapshot = struct {
     criteria: ?design.likelihood_stats.Criteria = null,
 
     pub fn capture(fit: *const design.Fit, convention: design.likelihood_stats.Convention) !Snapshot {
+        if (fit.firth_penalty != null) return error.InvalidComparison;
         const criteria = if (fit.likelihood != null) try fit.criteria(convention) else null;
         return .{
             .rank = fit.rank,
@@ -176,7 +177,7 @@ pub fn trial(base: *design.Reader, active: []const bool, method: Method, convent
         },
     };
     defer fit.deinit();
-    if (method == .least_squares) {
+    if (method == .least_squares or beta.len != 0) {
         if (beta.len != map.len) return error.SchemaMismatch;
         for (beta, map) |*b, col| b.* = if (col) |j| fit.beta[j] else 0;
     }

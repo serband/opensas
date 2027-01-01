@@ -22,6 +22,7 @@ pub fn testEffect(reader: *design.Reader, fit: *const design.Fit, kind: Kind, in
         if (!ll.scale_estimated and fit.dispersion != 1) return error.InvalidDispersion;
         break :blk .{ .glm = .{
             .family = fit.family,
+            .rank_policy = if (fit.rank < fit.beta.len) .ordered else .full,
             .dispersion = if (ll.scale_estimated) .maximum_likelihood else .unit,
         } };
     };
@@ -65,15 +66,51 @@ fn typeIV(enc: Encoder, fit: *const design.Fit, index: usize) !Test {
     // A complete factorial spans one independent column per cell.
     // Full column rank alone cannot establish that under sparse coding.
     const plan = enc.plan;
-    if (!plan.intercept or plan.numeric.len != 0 or !try crossed(enc)) return error.UnsupportedTypeIV;
+    if (!plan.intercept) return error.UnsupportedTypeIV;
+    if (plan.numeric.len != 0) return slopeIV(enc, fit, index);
     for (plan.interactions) |term| {
         if (term.numeric.len != 0) return error.UnsupportedTypeIV;
     }
+    const general = @import("model_type_iv_cells.zig").testEffect;
+    if (!try crossed(enc)) return general(enc, fit, index);
     var cells: usize = 1;
     for (plan.classes) |c| cells = try std.math.mul(usize, cells, c.store.count);
     if (fit.rank == cells) return typeIII(enc, fit, index);
-    if (plan.classes.len != 2 or plan.interactions.len != 1 or index > 1) return error.UnsupportedTypeIV;
-    return @import("model_type_iv.zig").twoWay(enc, fit, index);
+    if (plan.classes.len == 2 and plan.interactions.len == 1 and index < 2) {
+        return @import("model_type_iv.zig").twoWay(enc, fit, index) catch |err| switch (err) {
+            error.NoCommonSlice => general(enc, fit, index),
+            else => err,
+        };
+    }
+    return general(enc, fit, index);
+}
+
+// A complete one-factor slope model has one intercept per CLASS level,
+// plus one coefficient per distinct power (or one per level when crossed).
+// Missing or aliased slopes require a different construction.
+fn slopeIV(enc: Encoder, fit: *const design.Fit, index: usize) !Test {
+    const plan = enc.plan;
+    if (plan.classes.len != 1 or !try crossed(enc)) return error.UnsupportedTypeIV;
+    const factor = plan.classes[0];
+    const levels = factor.store.count;
+    var rank = try std.math.add(usize, levels, plan.numeric.len);
+    const target = terms.get(plan, enc.blocks, index);
+    var curvature: ?usize = null;
+    for (plan.interactions, 0..) |t, j| {
+        if (t.numeric.len == 0 or t.numeric.len > 2 or
+            (t.numeric.len == 2 and t.numeric[0] != t.numeric[1])) return error.UnsupportedTypeIV;
+        if (t.classes.len == 0) {
+            rank = try std.math.add(usize, rank, 1);
+            continue;
+        }
+        if (t.classes.len != 1 or t.classes[0].store != factor.store or levels == 0) return error.UnsupportedTypeIV;
+        rank = try std.math.add(usize, rank, levels - 1);
+        if (target.numeric.len == 1 and t.numeric.len == 2 and t.numeric[0] == target.numeric[0])
+            curvature = plan.numeric.len + plan.classes.len + j;
+    }
+    if (fit.rank != rank) return error.UnsupportedTypeIV;
+    const n = terms.count(plan);
+    return equalCells(enc, fit, index, n, curvature);
 }
 
 fn typeIII(enc: Encoder, fit: *const design.Fit, index: usize) !Test {
@@ -83,7 +120,7 @@ fn typeIII(enc: Encoder, fit: *const design.Fit, index: usize) !Test {
     // vector of level means. Nesting can also change the tested rank.
     if (!try crossed(enc))
         return @import("model_estimable.zig").testEffect(enc, fit, index);
-    return equalCells(enc, fit, index, n) catch |err| switch (err) {
+    return equalCells(enc, fit, index, n, null) catch |err| switch (err) {
         error.NonEstimable, error.EmptyHypothesis => @import("model_estimable.zig").testEffect(enc, fit, index),
         else => err,
     };
@@ -115,7 +152,7 @@ fn crossed(enc: Encoder) !bool {
     return complete;
 }
 
-fn equalCells(enc: Encoder, fit: *const design.Fit, index: usize, n: usize) !Test {
+fn equalCells(enc: Encoder, fit: *const design.Fit, index: usize, n: usize, curvature: ?usize) !Test {
     const target = terms.get(enc.plan, enc.blocks, index);
     const p = fit.beta.len;
     const a = fit.a;
@@ -133,6 +170,20 @@ fn equalCells(enc: Encoder, fit: *const design.Fit, index: usize, n: usize) !Tes
     @memset(zeros, 0);
     for (0..n) |i| {
         const term = terms.get(enc.plan, enc.blocks, i);
+        if (curvature == i) {
+            // SAS E4 for X with both X*A and X*X*A distributes the free
+            // coefficient over the first k-1 quadratic slopes and balances
+            // it at the last ordered level. An independent Z=X*X does not
+            // share the X slot. The reference is only a coding choice.
+            const levels = term.classes[0].store.count;
+            const share = 1 / @as(f64, @floatFromInt(levels));
+            for (0..term.width) |off| {
+                var r: [1]usize = undefined;
+                try terms.ranks(enc.plan, enc.blocks, i, off, &r);
+                l[term.start + off] = if (r[0] == levels - 1) share - 1 else share;
+            }
+            continue;
+        }
         if (i != index and !terms.containsForTest(term, target)) continue;
         // Include *only* terms with the same continuous factors. Thus
         // a group difference is tested at x=0 even with unequal slopes.

@@ -112,12 +112,17 @@ pub const Diagnostics = struct {
         if (self.count >= self.fit.rows) return error.IncompleteRead;
         const fit = self.fit;
         try fit.family.validate(obs.y, obs.trials);
-        const eta = obs.dot(fit.beta);
+        const eta = obs.linearPredictor(fit.beta);
         const adjusted = try fit.family.weighted(obs.weight);
         const point = try adjusted.family.evaluate(obs.y, obs.trials, eta);
         const mean = (try fit.family.response(eta)).mean;
         @memset(self.work, 0);
-        for (obs.entries) |entry| self.work[entry.column] = entry.value;
+        for (obs.entries) |entry| {
+            // The optional expected-information rebuild has only the
+            // active columns. These are already validated training rows.
+            if (self.expected != null and fit.aliased[entry.column]) continue;
+            self.work[entry.column] = entry.value;
+        }
         const q = if (self.expected) |*factor| try factor.project(self.work, dfbetas != null) else try fit.factor.?.project(self.work, dfbetas != null);
         const weight = if (self.mode == .genmod) obs.frequency * adjusted.weight else adjusted.weight;
         const hat = try finite(weight * point.information * q);
@@ -128,13 +133,15 @@ pub const Diagnostics = struct {
         const h = if (fit.rows == fit.rank)
             (if (self.mode == .genmod) @as(f64, 1) else 1 / obs.frequency)
         else if (hat >= 1 - tolerance) 1 else hat;
-        const sign: f64 = if (point.score < 0) -1 else 1;
+        // A decreasing link reverses the score, not the residual.
+        const signed = if (fit.family == .gamma_inverse) -point.score else point.score;
+        const sign: f64 = if (signed < 0) -1 else 1;
         var d = Row{
             .source_number = obs.source_number,
             .eta = eta,
             .mean = mean,
             .residual = if (fit.family == .binomial_logit) point.score else try finite(obs.y - mean),
-            .pearson = try finite(@sqrt(adjusted.weight) * point.score / @sqrt(point.information)),
+            .pearson = try finite(@sqrt(adjusted.weight) * signed / @sqrt(point.information)),
             .deviance = sign * try finite(@sqrt(adjusted.weight * point.deviance)),
             .leverage = h,
         };
@@ -147,8 +154,8 @@ pub const Diagnostics = struct {
         self.deviance.add(obs.frequency * adjusted.weight * point.deviance);
         if (self.mode == .reg) {
             if (self.rows.plan.intercept) {
-                try self.response.update(obs.y, obs.frequency, obs.weight);
-            } else self.uncorrected.add(obs.mass() * obs.y * obs.y);
+                try self.response.update(obs.y - obs.offset, obs.frequency, obs.weight);
+            } else self.uncorrected.add(obs.mass() * (obs.y - obs.offset) * (obs.y - obs.offset));
             if (d.press_residual) |r| {
                 if (self.press) |*sum| sum.add(obs.mass() * r * r);
             } else self.press = null;

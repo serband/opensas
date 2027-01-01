@@ -237,11 +237,14 @@ the response, or omit the trials slot for binary 0/1 responses.
 | Family option | Link | Response and parameters |
 | --- | --- | --- |
 | `.gaussian_identity` | Identity | Finite numeric response |
+| `.gaussian_log` | Log | Finite numeric response, positive weighted mean for intercept initialization |
+| `.poisson_identity` | Identity | Nonnegative response, strictly positive mean |
+| `.gamma_inverse` | Reciprocal | Strictly positive response and linear predictor |
 | `.binomial_logit` | Logit | Integer events from zero through the positive integer trial count |
 | `.poisson_log` | Log | Nonnegative response |
 | `.gamma_log` | Log | Strictly positive response |
 | `.inverse_gaussian_log` | Log | Strictly positive response |
-| `.{ .negative_binomial_log = alpha }` | Log | Integer counts, fixed positive alpha, variance equal to μ + αμ² |
+| `.{ .negative_binomial_log = alpha }` | Log | Integer counts, positive fixed or ML-estimated alpha, variance equal to μ + αμ² |
 
 The [family calculations](../src/stat/glm_family.zig) supply the score,
 expected information and deviance for each case. Fisher scoring replays
@@ -251,8 +254,8 @@ complete separation and applies the resident standardized information
 check for quasi-separation. A failed fit returns an error and releases
 its work space. There is no partial result.
 
-The sparse path requires a full-rank design. Use explicit references
-when including an intercept. The [sparse solver](../src/stat/sparse_information.zig)
+The default sparse path requires full rank. Use explicit references
+with an intercept or request [ordered rank detection](#rank-deficient-generalized-linear-models). The [sparse solver](../src/stat/sparse_information.zig)
 stores the diagonal and one triangle of the information matrix.
 It eliminates later columns first, so a shared intercept is eliminated
 last. Selected inversion provides variance estimates without allocating
@@ -264,8 +267,74 @@ GLM results include coefficients, standard errors, rank, row and frequency
 counts, deviance and Pearson's statistic. Grouped binomial also reports
 the frequency-weighted trial total. Dispersion defaults to one. Select
 `.pearson` to divide Pearson's statistic by N minus rank when residual
-degrees of freedom are positive. The NB2 alpha is supplied separately
-and is held fixed. Release each result with `deinit`.
+degrees of freedom are positive. The supplied NB2 alpha stays fixed
+unless you select `.maximum_likelihood`. Release each result with `deinit`.
+
+### Offsets and exposure
+
+A fixed offset changes the linear predictor by a known amount. It uses
+no extra coefficient or degree of freedom. To model an event count in
+column 1 with a predictor in column 0 and time at risk in column 2, use
+
+```zig
+var rows = try stats.design.Reader.open(&budget, &input, .{
+    .response = 1,
+    .numeric = &.{0},
+    .offset = .{ .exposure = 2 },
+});
+defer rows.deinit();
+var fit = try stats.glm.fit(&rows, .{ .family = .poisson_log, .covariance = true });
+defer fit.deinit();
+```
+
+Use `.linear` for an offset already on the link scale, including one
+used in ordinary least squares. `.exposure` takes the natural log once
+and requires a log link. A missing value excludes a training row and
+yields an absent prediction. A nonpositive raw exposure returns
+`InvalidExposure`. The [SAS example](../tests/fixtures/stat/stream_offsets.sas)
+explicitly sets the log offset to missing for such rows.
+
+The saved model binds the offset by name and numeric type. The
+low-level `predictOffset` and `predictSparseOffset` methods take a
+known contribution on the linear scale of the predictor, including
+the `offset` field returned by `nextScore`. The original prediction
+methods and marginal means use zero offset, equivalent to one unit of
+exposure on a log link.
+
+In the [tests](../src/stat/model_offset_tests.zig), the intercept-only
+rate is 31 events divided by 9 exposure units. At x = 1, increasing
+exposure from 3 to 6 doubled the predicted count and left the standard
+error of the linear predictor unchanged. SAS OnDemand 9.4 M9 reported
+16.9312829104 at exposure 3. R and the engine converged to 16.9312787557.
+The test uses relative tolerance 3e-7 for SAS and absolute tolerance
+1e-10 for the independent optimum. It checks a redundant slope and
+reordered scoring columns before and after restoring the model.
+
+### Additional links and convergence
+
+The [GENMOD examples](../tests/fixtures/stat/stream_offsets.sas) compare
+Poisson identity, Gamma reciprocal (`POWER(-1)`) and Gaussian log fits
+with M9. The engine stores Gaussian variance and reciprocal Gamma shape.
+GENMOD displays Gaussian standard deviation and Gamma shape. The tests
+compare the displayed scales, deviance, Pearson statistics, full log
+likelihood, slopes and errors with absolute tolerance 2e-6.
+
+Poisson identity and Gamma reciprocal require a positive linear
+predictor. A fit needs an admissible initial point. With an intercept,
+the engine centers the fixed contribution and adjusts the starting
+value if needed to keep all predictors positive. With no intercept the
+initial slopes are zero, so these two links need positive offsets at
+the start. Invalid trial steps trigger halving. For counts 1, 1 and
+100 at x = −1, 0 and 1, the full initial step leaves the allowed
+domain. The recovered slope was 33.32673267 in both engines. With
+one iteration M9 warned that convergence failed. The engine returns
+`NotConverged` and records `iteration_limit`.
+
+Response intervals respect the link domain. A Poisson identity lower
+limit stops at zero. For the decreasing Gamma reciprocal link the
+endpoints reverse and the upper limit is infinite when the linear
+interval contains zero. Residual signs follow the observed minus
+predicted response. These endpoint rules have direct engine tests.
 
 ### Covariance and likelihood
 
@@ -273,7 +342,7 @@ GLM fitting uses Fisher scoring. Choose the information matrix for the
 final coefficient covariance separately. The default `.expected` keeps
 the existing standard errors. With `.observed` the engine evaluates the
 negative second derivative at the accepted coefficients. Gaussian
-identity, binomial logit and Poisson log have the same curvature under
+identity, binomial logit, Gamma reciprocal and Poisson log agree under
 both choices. The other families need one more sparse pass. A singular
 or indefinite matrix fails the fit. With `.covariance = true`, contrasts
 and prediction errors reuse the chosen factor. Leverage still uses
@@ -316,9 +385,218 @@ one for an ML-fitted dispersion. Fixed and Pearson scales add no penalty.
 
 AICc uses the frequency total for the correction. GENMOD returns
 `null` when that total is at most k + 1. LOGISTIC follows the existing
-small-sample rule. The covariance covers the regression coefficients.
-The engine does not estimate NB2 alpha or return a covariance matrix
-for nuisance parameters.
+small-sample rule.
+
+### Estimating negative-binomial dispersion
+
+```zig
+var fit = try stats.glm.fit(&rows, .{
+    .family = .{ .negative_binomial_log = 0.5 },
+    .dispersion = .maximum_likelihood,
+    .information = .observed,
+    .covariance = true,
+});
+defer fit.deinit();
+const alpha = try fit.negativeBinomialAlpha(0.05);
+var inference = try fit.inference(0.05);
+defer inference.deinit();
+const cov_slope_alpha = try inference.alphaCovariance(1);
+```
+
+The supplied 0.5 starts the [NB2 search](../src/stat/negative_binomial_ml.zig).
+Each trial refits the regression with the current alpha, then replays
+the score for log alpha. The accepted value is in
+`fit.family.negative_binomial_log`. The GLM scale `fit.dispersion`
+stays at one. The likelihood criteria count one additional parameter.
+The interval uses log-scale Wald limits, as described for LOGNB in
+the [SAS GENMOD reference](https://support.sas.com/documentation/onlinedoc/stat/131/genmod.pdf#page=76).
+See [profile limits](#profile-likelihood-intervals) for the alternative calculation.
+
+Use `.observed` to reproduce GENMOD's joint covariance. The sparse
+factor keeps one extra vector to account for correlation with log
+alpha. It updates coefficient errors, contrasts and scores without
+forming a dense covariance matrix. The default `.expected` uses Fisher
+information for the coefficients, zero cross-covariance and conditional
+curvature for log alpha. The observed and expected choices can give
+different standard errors.
+
+| M9 example | Alpha | Standard error | 95% limits | Full log likelihood |
+| --- | ---: | ---: | ---: | ---: |
+| Unweighted | 1.100560 | 0.556091 | 0.408807 to 2.962844 | −31.857902 |
+| FREQ and WEIGHT | 1.270172 | 0.583942 | 0.515865 to 3.127441 | −40.275669 |
+| FREQ, WEIGHT and log exposure | 1.665311 | 0.698130 | 0.732244 to 3.787348 | −41.933210 |
+
+The first two cases check all six covariance entries, including both
+cross-covariances, before and after storage. The third also matches
+an independent R fit. Repeating its rows from 384 to 1,536 in
+disk-backed WORK used the same peak engine memory with a 96 KiB
+budget, five-row batches and an added redundant slope.
+
+A nonpositive dispersion score at the Poisson limit returns
+`DispersionBoundary`. For 1, 2, 2, 3 with only an intercept, M9
+returned alpha about 4.77e-7 and warned that convergence was
+questionable. The engine leaves this fit unavailable. The last two
+probes in the SAS fixture intentionally produce warnings.
+
+### Profile likelihood intervals
+
+Use a full-rank GLM with `.covariance = true` and keep the training
+reader available. [The profile routine](../src/stat/model_profile.zig)
+borrows that reader and works with one constraint at a time.
+
+```zig
+const slope = stats.profile.Parameter{ .coefficient = 1 };
+const limits = try stats.profile.interval(&rows, &fit, slope, .{});
+var beta: [2]f64 = undefined;
+const point = try stats.profile.constrain(&rows, &fit, slope, 0, .{}, &beta);
+```
+
+Here `beta` receives the intercept and the fixed slope for a two-column
+design. Pass `null` to omit it. Each replay adds the fixed contribution
+to the existing offset exactly once, keeps the same observations and
+refits the remaining parameters. With ML negative-binomial dispersion,
+a coefficient trial re-estimates dispersion. Use `.nb_alpha` to fix
+dispersion and refit the mean instead. That search uses a log scale.
+
+The target is twice the drop in full log likelihood. Each side brackets
+and bisects independently. The 95% cutoff is 3.841458820694124.
+`fit_iterations` limits nuisance fitting, `max_expansions` limits
+bracketing and `max_iterations` limits bisection. A missing bracket,
+infeasible mean, boundary, exhausted budget or convergence failure
+returns an error. No endpoint is substituted. The original fit is
+unchanged. Pearson-scaled, penalized, deficient and QR fits are excluded.
+
+[GENMOD reference fits](../tests/fixtures/stat/stream_profiles.sas) ran on
+SAS OnDemand 9.04.01M9P06052025. Use the [MODEL statement's CICONV
+option](https://support.sas.com/documentation/onlinedoc/stat/930/genmod.pdf#page=67)
+to control precision separately from fitting. M9 gave −0.47247780 to
+1.32941762 with its default endpoint stopping rule. With CICONV=1e-10
+both NB2 slope limits match the engine within 1e-8 and agree with a
+separate R optimization using dnbinom.
+
+| Parameter | M9 lower | M9 upper |
+| --- | ---: | ---: |
+| Poisson slope with exposure | 0.16135757 | 1.11478766 |
+| Poisson intercept with exposure | 0.68253638 | 1.48207321 |
+| NB2 slope | −0.47249079 | 1.32943970 |
+| NB2 dispersion | 0.40133048 | 3.01143107 |
+
+### Robust and clustered covariance
+
+[Covariance](../src/stat/model_robust.zig) accepts a retained factor,
+the original training reader and k contrasts in row-major order. To
+request the empirical slope variance for a model with two coefficients
+and subject in projected input slot zero, use
+
+```zig
+var v: [1]f64 = undefined;
+const metrics = try stats.robust.covariance(&rows, &fit, io, 0, &.{ 0, 1 }, &v);
+```
+
+Pass `null` for independent observations. The implementation solves for
+each contrast once, then projects the scores in sparse row order.
+Independent copies contribute FREQ times the outer product. For a subject,
+sum its scores including FREQ before taking the outer product. WEIGHT
+enters each score. No estimated scale or small-sample multiplier is
+applied. For p design columns, the additional arrays hold k × p
+directions and k × k sums. The shared grouping operator switches from
+hash aggregation to external sorting under memory pressure.
+
+This covers HC0 and CR0 with one raw numeric or fixed-width character
+subject column. Missing subject keys or fewer than two subjects produce
+errors. Aliased designs require estimable contrasts. Jointly estimated
+NB2 dispersion and penalized fits are excluded. The [GENMOD GEE
+comparison](https://support.sas.com/documentation/onlinedoc/stat/current/genmod.pdf#page=147)
+uses independent working correlation. Other working correlations need
+separate estimation.
+
+On the six weighted Poisson rows, M9 reported slope 0.62736009 and
+empirical SE 0.13113449 for six independent subjects, or 0.16182522
+for three pairs. The [tests](../src/stat/stream_inference_tests.zig)
+interleave those subjects. Repeating the example with distinct IDs
+gives 7,200 rows and 3,600 subjects. A 96 KiB budget triggers a disk
+spill and 8 MiB permits the hash path. Both reproduce the expected
+covariance after scaling for the independent copies.
+
+### Separation and Firth logistic fits
+
+Ordinary logistic fitting returns `Separation` and records `.complete`
+or `.quasi` in `Diagnostics.separation`. Complete separation checks
+the fitted direction without a fixed offset. Quasi-separation uses
+a large standardized variance to trigger a replay. The step must leave
+mixed cells stationary and move at least one pure cell towards its
+observed outcome without moving any cell the wrong way. This numerical
+diagnostic can miss separating directions.
+M9 prints warnings and may display its last estimates. The engine
+withholds unconverged estimates.
+
+```zig
+var fit = try stats.glm.fit(&rows, .{
+    .family = .binomial_logit,
+    .firth = true,
+    .covariance = true,
+});
+defer fit.deinit();
+const criteria = try fit.criteria(.logistic);
+```
+
+[Penalized fitting](../src/stat/stream_glm.zig) adds half the log
+determinant of the information to the likelihood. Each step computes
+leverages with selected inverse entries and replays the design for the
+adjusted score. A second sparse factor supplies the step using
+leverage-adjusted counts. The line search checks the penalized
+objective. Standard errors use ordinary information at the accepted
+mode. The raw likelihood stays available. Both logistic criteria add
+the penalty, with `.logistic_full` retaining the binomial constants.
+The [LOGISTIC reference](https://support.sas.com/documentation/onlinedoc/stat/132/logistic.pdf#page=87)
+and M9 examples cover the opt-in Firth fit. Use a full-rank design and
+unit dispersion. Ordinary likelihood-ratio comparisons are disabled.
+
+The complete, quasi-complete and near-separated two-cell tests match
+M9 slopes 6.089044, 3.412248 and 3.691654 within 2e-6. The five-group
+test checks off-diagonal leverage contributions and penalized −2 log L
+of 173.05282215, or 30.27479847 with binomial constants. Its slope
+agrees within 3e-6. Additional checks cover tiny weights, invalid and
+singular specifications, iteration limits, saving and reloading.
+
+### Memory as the observation count grows
+
+The [growth test](../src/stat/stream_inference_tests.zig) writes a
+four-column WORK file and scans 128 rows per batch under 96 KiB.
+It fits Poisson, constrains the slope, computes an independent sandwich
+and fits separated logistic data with Firth. On the test machine the
+peak charged allocation was 10,698 bytes at both 4,096 and 65,536
+observations. The larger 2 MiB input is over 21 times the budget.
+This measurement starts after staging. It excludes process overhead
+and file caches. These inputs exceeded the engine budget and fit in physical RAM.
+
+Wider designs, fill during factorization and larger requested contrast
+matrices can require more memory. A profile search can require many
+read passes. Clustering can require disk space for sorting. The
+[seeded checks](../scripts/test_stat_cases.py) use independent two-level
+calculations at 96 KiB and 8 MiB, with randomized weights, frequencies
+and subject order. These are shared engine tests. PROC wiring is tracked
+separately in the [worklist](engine-roadmap.md).
+
+### B14 to B16 timing comparison
+
+The Debug check with seed 94 flagged wall time on all 13 initial SQL
+workloads against the saved baseline. The median ratio was 1.85.
+The check stopped at that group. The historical baseline remains intact.
+
+To isolate the change, we rebuilt B13 from its saved source with Zig
+0.16.0. Both binaries used the same build settings. The engine checker
+warmed each executable and alternated their order using `--perf-only`
+and `--reference`. The B13 medians for the same 13 cases were themselves
+2.08 times historical timings at the median. Across all 29 paired
+workloads, the median B16 to B13 time ratio was 1.034. No differences
+crossed the confirmation thresholds. Row counts and spilled bytes
+matched, and peak engine allocations differed by at most one byte.
+
+The historical slowdown is unexplained. Check it again under stable
+conditions before recording any new baseline. These timings exercise
+the existing SQL paths. The statistical checks measure numerical
+agreement and peak allocation separately.
 
 ### Inference and convergence
 
@@ -356,6 +634,50 @@ before the shared GLM iterations. Both adapters still require square
 dense work space for the rank calculation. The sparse Poisson option
 in `glm.fit` avoids that screen for full-rank designs.
 
+### Rank-deficient generalized linear models
+
+Use `.rank_policy = .ordered` for GLMs with redundant predictors.
+For example, the [GENMOD reference](../tests/fixtures/stat/stream_rank.sas)
+includes all three group indicators, an intercept and two slopes with
+`z = 2*x`. It has six coefficients but only four independent directions.
+
+```zig
+var fit = try stats.glm.fit(&rows, .{
+    .family = .binomial_logit,
+    .rank_policy = .ordered,
+    .covariance = true,
+});
+defer fit.deinit();
+```
+
+The [rank calculation](../src/stat/design_reader.zig) compresses weighted
+rows with Givens rotations. Scaled QR retains the first independent
+columns in design order. It needs an extra pass and temporary square
+matrices in the number of coefficients. The allocator enforces the
+model budget. Wide, full-rank designs can keep the default sparse
+path. A singular active system still returns an error.
+
+The solver fixes redundant coefficients at zero. With covariance
+enabled it records the linear relations and scales in the sparse
+factor. Estimation, information criteria and tests use the fitted rank.
+A contrast on the slope above must put twice its x coefficient on z.
+A scoring row violating that relation has no prediction, including
+after reload. A stored model can still test the group effect in the
+original coding. The selection driver retains its full-rank policy.
+
+The [tests](../src/stat/model_rank_tests.zig) compare 18 predicted
+means and their linear-predictor errors with SAS OnDemand 9.4 M9,
+using full CLASS coding and two reference choices. Probability and
+mean tolerances allow 5e-7, standard errors 1e-7. The binomial group
+Wald statistic is 5.053960174838 in the engine and in an independent
+R fit using the Fisher matrix at convergence. GENMOD gave
+5.053960159243 with two degrees of freedom. The individual x and z
+effects have zero Type III degrees of freedom. Four further families
+compare observed-information covariance and fit statistics against
+models with the redundant column physically removed. The checks also
+cover leverage, memory exhaustion, retry and scoring with reordered
+predictors.
+
 ### Covariance, joint tests and scoring
 
 Use `design.leastSquaresWithOptions` or `glm.fit` with
@@ -386,8 +708,9 @@ selected inversion and restores them in the same sparse structure.
 `covariance(i,j)` solves for an entry even when the corresponding
 pair is absent from the sparse pattern. `covarianceMatrix(out)`
 fills a caller-owned square array in row-major order, with missing
-cells for aliased coefficients. The optional Poisson alias screen
-requires full rank to retain covariance.
+cells for aliased coefficients. The older HPGENSELECT screen
+requires full rank to retain covariance. The ordered GLM option keeps
+the dependency map for deficient fits.
 
 For a scoring pass, rewind the design reader and call `nextScore()`.
 Each row retains its source number. Missing responses can be scored.
@@ -489,6 +812,11 @@ coefficients, uncertainty factor, aliases, fit statistics and
 observations. A file can contain original CLASS keys, so treat it as
 model data. Restore checks the version, dimensions, key order, ranks
 and SHA-256 checksum. The checksum detects accidental corruption.
+Version 2 added scaled dependencies for deficient GLMs. The reader
+accepts versions 1 to 4. Version 3 stores offset bindings, new link
+identifiers and estimated NB2 uncertainty. Older readers reject v3.
+Version 4 stores the logistic Firth penalty. Models without that
+penalty still use version 2 or 3 according to their features.
 Only load models from trusted sources. Files are published atomically.
 Specify `.{ .replace = true }` to replace an existing file.
 
@@ -544,7 +872,144 @@ mask too. Scoring needs only the retained predictors. The engine reuses
 CLASS and interaction indexes across trials. It fits one candidate at
 a time and replays the source for each. The number of passes can grow
 with the search. Memory depends on model width, factor fill and path
-length. A failed fit or a step limit returns an error.
+length. A failed fit or a breached safety limit returns an error.
+
+### Hierarchy and stopping rules
+
+The [M9 fixture](../tests/fixtures/stat/stream_selection.sas) uses
+invented WORK tables. It exercises [GLMSELECT hierarchy](https://support.sas.com/documentation/onlinedoc/stat/141/glmselect.pdf#page=31)
+and [LOGISTIC selection](https://support.sas.com/documentation/onlinedoc/stat/141/logistic.pdf#page=57).
+The [regression tests](../src/stat/model_path_tests.zig) compare the
+selected terms, grouped moves, fit statistics and training counts.
+
+- `.include` locks a prefix in bound effect order. `.start` sets the initial
+  prefix, including removable effects. `.forced` locks individual indices.
+- `.policy = .none` admits any effect. With `.single`, all listed parents
+  must already be present. With `.multiple`, an effect may bring its
+  required parents in together or take dependent children out with it.
+  The CLASS variants apply these checks to children involving CLASS
+  factors. An explicit policy takes precedence over the older Boolean flag.
+- `.criterion` ranks moves. `.stop` controls when to end the path.
+  `.choose` picks among accepted fits including the initial model.
+  `.steps` limits accepted changes successfully. Exceeding `.max_steps`
+  returns `StepLimit`. Unrestricted stopping is unavailable with stepwise
+  search. The default is to keep the last accepted fit.
+- For LOGISTIC conventions the engine uses [score tests for entry and
+  joint Wald tests for removal](../src/stat/model_logistic_selection.zig)
+  on full-rank binomial logit fits. The other GLMs retain likelihood
+  ratios. Least squares uses partial F tests. Candidates must be fit
+  successfully, including candidates later rejected by the entry test.
+
+On SAS OnDemand 9.04.01M9P06052025, forward GLMSELECT with SINGLE
+kept only the intercept. NONE admitted x*z then x. Backward SINGLE kept
+all three terms and NONE removed z. With x locked, SINGLECLASS admitted
+x*z when both variables were numeric. Declaring z as CLASS required both
+parents. Reversing the locked parent produced the same requirement.
+LOGISTIC with MULTIPLE added three effects at once. Its interaction
+coefficient was 1.386294361. The independent score statistic is 115.2
+on three degrees of freedom.
+
+### Partitions and cross-validation
+
+[Partition masks](../src/stat/model_partition.zig) use projected numeric
+role values, by default 0 for training, 1 for validation and 2 for testing.
+The fold number uses the eligible training row after complete-case and
+weight filters. A FREQ observation stays together. [CVMETHOD](https://support.sas.com/documentation/onlinedoc/stat/930/glmselect.pdf#page=30)
+checks cover round-robin SPLIT, contiguous BLOCK and one-based numeric
+INDEX. The optional seeded hash uses physical row numbers and is
+engine-specific. It does not reproduce SAS random numbers.
+
+```zig
+const plan = stats.partition.Plan{
+    .roles = .{ .column = 3 },
+    .folds = .{ .split = 4 },
+};
+var selected = try stats.model_selection.select(&rows, .least_squares, .{
+    .direction = .forward, .partition = plan, .stop = .none, .choose = .cv,
+});
+defer selected.deinit();
+const held_out = try selected.assess(&rows, .testing);
+```
+
+[Validation](../src/stat/model_validation.zig) fits one fold at a time.
+CVPRESS sums the held-out squared prediction errors for a fixed candidate
+model. The training subset alone supplies the final fit. Validation ASE
+divides weighted squared error by total mass. Grouped binomial responses
+use trial-weighted event proportions. Test rows play no part in selection.
+A missing training level or crossing, invalid code, empty partition or
+fold that loses rank returns an error. CLASS dictionaries and the design
+are fixed before fitting. Fold-specific recoding is outside this scope.
+
+The M9 example has 16 training, 4 validation and 4 test rows.
+The three columns below follow the order in the selection path.
+
+| Measure | Intercept | Add x | Add z |
+| --- | ---: | ---: | ---: |
+| Training ASE | 10.05 | 1.05 | 0.05 |
+| Validation ASE | 9.25 | 0.25 | 2.25 |
+| Test ASE | 1601 | 1616 | 1617 |
+| SPLIT(4) and INDEX(r) CVPRESS | 161.42222222 | 17.42222222 | 1.42222222 |
+| BLOCK(4) CVPRESS | 285.24444444 | 64.8 | 0.8 |
+
+Validation selected x. CV selected x and z. A separate 14-row BLOCK(4)
+fit put 4, 4, 3 and 3 observations in the folds, with CVPRESS
+1542.32099173553 and 30.9099346751721 before and after adding x.
+
+### Gaussian regularization paths
+
+[Regularization](../src/stat/model_regularization.zig) fits an explicit
+descending L1 grid for a fixed nonnegative L2 penalty. The unpenalized
+intercept follows the weighted means. Each training fold recomputes
+centering and scaling. In coordinates scaled by the square root of the
+weighted centered sum of squares, the objective adds
+`L1 / sqrt(sum(FREQ) - 1) * sum(abs(b)) + L2 / 2 * sum(b*b)` to half
+the weighted residual sum of squares. Zero-variance slopes stay zero.
+The [GLMSELECT penalty options](https://support.sas.com/documentation/onlinedoc/stat/131/glmselect.pdf#page=37)
+supply the SAS comparisons at fixed L1 values.
+
+```zig
+var path = try stats.regularization.fit(&rows, .{
+    .partition = plan, .l1 = &.{ 64, 16, 4, 0 }, .l2 = 0.25, .choose = .validate,
+});
+defer path.deinit();
+const test_loss = try path.assess(&rows, .testing);
+```
+
+The sparse solver starts each point at the previous solution. It checks
+the directional curvature before accepting a step and stops on the
+maximum optimality residual (KKT). It stores the selected coefficients
+in input units plus scalar summaries per grid point. It never stores an
+observation-length residual vector or a dense matrix of predictor pairs.
+Each gradient evaluation rereads the training subset. Highly correlated
+designs can require many passes and can return `NotConverged`.
+
+The eight SAS fits check LASSO and elastic net on both orthogonal and
+shifted correlated predictors. At L1=4 and L2=0.25, the latter gave
+coefficients 6.38261535135, 0.93310878593 and 0.81805829087.
+The [independent dense reference](../scripts/test_stat_cases.py) solves
+each possible sign pattern for two predictors and checks the sparse
+CLASS and numeric encodings, CV, validation and test scores. Ridge is
+the L1=0 case. This API requires an intercept and Gaussian identity
+response without offsets or trials. Automatic knot generation, group
+penalties and PROC syntax remain outside the tested scope.
+
+With 2,048 and 16,384 four-column WORK rows, the combined selection
+and regularization test measured the same 11,917 bytes of peak engine
+allocation under 96 KiB. The larger input contains 524,288 bytes of
+numeric values. This measures engine allocations after staging at a
+fixed width and batch size. It excludes process overhead and OS caches.
+A physical-RAM stress run remains outstanding.
+
+### B17 to B19 timing comparison
+
+The seed 94 Debug check alternated the previous B16 executable and
+the B19 build. Across 29 SQL workloads the median time ratio was 0.984.
+No case crossed the regression thresholds. Output counts, spilled bytes
+and peak engine allocations matched exactly. The full test suite was
+running during the paired measurements. Treat this as a regression
+screen. It does not measure the speed of the new model fits. The
+[earlier historical timing gap](#b14-to-b16-timing-comparison) remains
+unexplained and the saved baseline is unchanged.
 
 ### Whole-effect hypothesis tests
 
@@ -596,8 +1061,8 @@ pass is needed. Complete factorials keep the equal-cell shortcut.
 This covers incomplete and disconnected tables, higher-order
 interactions and fully coded nested terms. Without an intercept,
 retain all CLASS main-effect levels. A reference-coded interaction
-requires a parent for each omitted dimension. The GLM fitter still
-requires a supported full-rank design. An effect with no independent
+requires a parent for each omitted dimension. Ordered GLM fits reconstruct
+the estimable space from the retained dependency map. An effect with no independent
 contrast has zero degrees of freedom and no statistic or p-value.
 
 ### Type IV effect tests
@@ -628,10 +1093,40 @@ The seeded statistics check also solves the joint two-contrast test
 independently using weighted cell means and a two-by-two covariance
 matrix at 96 KiB and 8 MiB, with one and 40 copies of the rows.
 
-A cyclic component without direct common support for its ordered
-comparisons returns `UnsupportedTypeIV`. Higher-order missing cells,
-nested or continuous terms with containing effects and generalized
-linear fits are outside the current Type IV interface.
+For cyclic two-way tables without a common reference slice and
+saturated three-way tables, the [cell calculation](../src/stat/model_type_iv_cells.zig)
+starts from one coordinate per observed cell. It removes nuisance
+effects, chooses the free coefficients in CLASS order and distributes
+each contrast over the slices its levels share. When none are shared,
+the ordered solution compares levels through intermediate cells.
+The main workspace is the square of the fitted rank plus one contrast
+row per degree of freedom. The fit allocator charges that memory to
+the budget. A restored model needs no training rows.
+
+The [extended GLM program](../tests/fixtures/stat/stream_type_iv_extended.sas)
+covers 29 models on SAS OnDemand 9.4 M9. The tests include the
+following distinctions.
+
+- Case 25 omits two opposite corners of a 3 × 3 × 2 table. Compare
+  the E4 coefficients for A, AB and ABC as well as the joint sums of
+  squares. One AB contrast has no common C level.
+- Cases 31–34 include B(A), its crossing with C, and C(AB). In case 32,
+  C has sums of squares 235.953459, 149.289804 and 211.168269 for
+  Types II, III and IV respectively. Nested models use full coding.
+  Subgroup allocations that change a nuisance effect are rejected.
+- Cases 41–47 cover a single CLASS factor with estimable linear and
+  quadratic slopes. In case 43 the Type IV sum of squares for X is
+  0.408058. Supplying the same numbers in a separate Z column in
+  case 42 gives 0.050314. SAS E4 treats a repeated X as a power.
+- The generated three-way test varies weights, frequencies, cell
+  counts and missing cells. It compares A and AB against an independent
+  cell-mean calculation at 96 KiB and 8 MiB. Repeating the rows 40
+  times must leave the tracked fit and hypothesis peak unchanged.
+
+The general calculation requires an intercept and the full cell
+interaction. Larger incomplete factorials, arbitrary nesting,
+aliased slopes and generalized linear fits remain outside this
+Type IV implementation.
 
 ### Estimated marginal means
 
@@ -652,14 +1147,91 @@ const estimate = try means.mean(&first);
 const difference = try means.difference(&first, &second);
 ```
 
-The default uses the frequency-weighted mean of each numeric product.
-An AT list, including an empty one, uses products of the weighted
-covariate means with any explicit values substituted. Both use the
-estimation sample. The separate SAS population options for missing
-responses and observed margins are outside this interface. Use
+The default uses the frequency-weighted mean of each numeric product
+over the estimation sample. An AT list, even an empty one, uses products
+of the weighted covariate means with explicit values substituted. AT
+means include otherwise eligible rows with missing responses. Use
 `Margins.stored(&model, settings, alpha)` with every numeric value
-supplied after restore. Unobserved crossed cells cannot silently
-receive the weight of an observed cell.
+supplied after restore. Empirical populations require a live reader.
+
+### Observed margins and missing responses
+
+```zig
+var observed = try stats.margins.Margins.initWithOptions(&rows, &fit, .{
+    .weighting = .observed,
+    .population = .automatic,
+}, 0.05);
+defer observed.deinit();
+const estimate = try observed.mean(&first);
+```
+
+| Weighting | Meaning |
+| --- | --- |
+| `.equal` | Average unspecified CLASS levels equally. |
+| `.observed` | Use observed CLASS proportions. The usual numeric product rule still applies unless AT is supplied. |
+| `.bylevel` | Compute the weighted design means within the requested levels. BYLEVEL overrides AT. |
+
+The [population reader](../src/stat/model_population.zig) uses positive
+truncated FREQ times positive WEIGHT for observed proportions and
+within-level means. Automatic selection includes missing responses in
+the empirical population. Use `.population = .estimation` to restrict
+all summaries to the fitting cohort or `.predictors` to include rows
+with valid predictors throughout. Neither changes the fitted model.
+See [GLIMMIX observed margins](https://support.sas.com/documentation/onlinedoc/stat/132/glimmix.pdf#page=74).
+
+For an A by B interaction with A fixed, OM uses the overall B
+proportions on the main effect and the within-A proportions on the
+interaction. The [M9 probes](../tests/fixtures/stat/stream_population.sas)
+show that changing the scale of x squared can change estimability.
+Check the discrepancy against `singular` (default 0.0001) times the
+largest absolute coefficient, allowing for the intercept. Complete
+the last sorted level before mapping to the chosen reference coding.
+Partially fixed OM interactions currently require a two-factor CLASS
+cross with matching main effects and no numeric multiplier. Other
+partially fixed crosses return `UnsupportedInteraction`. A required
+cell outside the fitted encoding returns `NonEstimable`.
+
+Each empirical coefficient request replays the reader. The workspace
+depends on term widths and CLASS counts. The [checks](../src/stat/model_population_tests.zig)
+compare additive and crossed estimates with SAS OnDemand 9.4 M9,
+including PROC MIXED and GLIMMIX, non-unit weights, frequencies and
+missing responses. The additive cases use 96 KiB and 8 MiB budgets.
+With five-row batches, 928 and 3,712 rows of disk-backed WORK used
+identical peak engine memory for the weighted margin calculations.
+
+### Tests and differences within slices
+
+[Slice](../src/stat/model_slice.zig) fixes one or more dimensions of
+a crossed effect and takes an ordered list of settings for the other
+dimensions. For two settings of B at one level of A, use the following.
+
+```zig
+const vary = [_][]const stats.margins.Level{
+    &.{.{ .column = 1, .rank = 0 }},
+    &.{.{ .column = 1, .rank = 1 }},
+};
+var slice = try stats.Slice.init(&means, &first, &vary, null);
+defer slice.deinit();
+const test_result = try slice.joint();
+var family = try slice.comparisons(.{ .method = .bon });
+defer family.deinit();
+const pair = try family.difference(0, 1);
+```
+
+The last argument inherits the model denominator when null. A positive
+finite value supplies a separate denominator for the joint F test,
+pointwise tests and adjusted limits. The slice borrows the parent's
+workspace without changing its denominator. Directly estimable
+differences form the joint test. A slice with no independent comparisons
+returns a null test and an empty-family error for adjustments. Release
+each family before its slice. See [GLIMMIX simple effects](https://support.sas.com/documentation/onlinedoc/stat/132/glimmix.pdf#page=78).
+
+The same SAS program checks a 2 by 3 table, a missing cell and a
+singleton. With one missing cell the first slice has one comparison
+and the second has three. For the complete first slice the F statistic
+is 8.277577987356. The probability changes from 0.002234972117 to
+0.004803033639 when the denominator changes from 21 to 13. The Zig
+tests also cover an entirely absent three-way slice.
 
 ### Simultaneous comparisons
 
@@ -694,26 +1266,123 @@ const result = try family.difference(2, 0);
 | `.tukey` | Tukey–Kramer for all pairs among participating levels |
 | `.dunnett` | Dunnett comparisons with a specified control |
 | `.smm` | Studentized maximum modulus (GT2) |
-| `.simulate` | Seeded simulation of the largest absolute standardized contrast |
+| `.simulate` | Seeded simulation of the maximum standardized contrast, absolute for two-sided tests |
 
-All comparisons are two-sided. Specifying `control` restricts the
+Comparisons default to two-sided. Specifying `control` restricts the
 family to comparisons against that setting. Tukey requires a complete
-set of pairs among participating levels. Dunnett checks the correlation
-matrix for a shared normal factor. Other correlation patterns return
-`error.UnsupportedCorrelation`. Choose simulation explicitly for a
-general covariance structure. The engine does not apply the Dunnett–Hsu
-approximation. These APIs do not add new procedure syntax.
+set of pairs among participating levels. Dunnett first checks whether
+the control differences admit an exact shared normal factor. Otherwise
+it fits a single factor by least squares on off-diagonal correlations
+and sets `family.dunnett_hsu` when the result is approximate.
+The fallback uses a temporary square matrix of the comparison count.
+Singular correlations, boundary solutions and nonconvergence return
+errors. Simulation remains an explicit choice. See the
+[SAS LSMEANS adjustment rules](https://support.sas.com/documentation/onlinedoc/stat/141/glm.pdf#page=32).
+
+The [Dunnett–Hsu reference](../tests/fixtures/stat/stream_dunnett_hsu.sas)
+uses PROC MIXED with unequal group sizes, a covariate and two choices
+of control. On SAS 9.4 M9 the 16 adjusted probabilities agree within
+1e-8 and the lower limits within 1e-5. An independent R calculation
+using `lm`, BFGS and nested adaptive integration over a normal and
+a chi-square variable checks the four 95% cutoffs to 1e-8. This checks
+coverage under the fitted one-factor distribution.
 
 Family construction scans candidate pairs and excludes differences
 that cannot be estimated. Asking for such a pair returns
 `error.NonEstimable`. Two missing individual means can still give a
 valid difference if the unavailable columns cancel. An empty family
 returns `error.EmptyHypothesis`. One comparison uses the pointwise test.
-The engine retains no table of pair results. Scheffé temporarily stores
+Single-step comparisons retain no table of pair results. Scheffé temporarily stores
 an independent basis. [Simulation](../src/stat/model_simulation.zig)
 uses one floating-point maximum per draw (default 10,000 draws and seed
 94) and replays the same random vector for each covariance-transformed
 contrast. It requires at least one draw in the nominal upper tail.
+
+### Directional and step-down comparisons
+
+Use `.control = i` with `.side = .upper` to test whether the treatment
+exceeds the control (CONTROLU) or `.side = .lower` for the opposite
+alternative (CONTROLL). The latter appears control-first in SAS.
+Swapping the arguments of `difference` negates the contrast, exchanges
+and negates its limits, and preserves the alternative and probability.
+The unbounded end of a one-sided interval is infinite. Tukey requires
+all pairs. See [SAS GLIMMIX LSMEANS](https://support.sas.com/documentation/onlinedoc/stat/151/glimmix.pdf#page=78).
+
+Set `.stepdown = true` on an adjusted family. Bonferroni uses Holm's
+rule. Šidák, SMM, Dunnett, Scheffé, Tukey and simulation update the
+remaining family for each distinct score. Tests tied within floating
+point tolerance leave together. A running maximum keeps the adjusted
+probabilities monotone from strongest to weakest evidence. Limits use
+the original simultaneous cutoff. This option retains a record per
+estimable pair with nonzero standard error, charged to the model
+budget. It retains no observations. Simulation reuses one maximum per
+draw. Tukey combines ranges of connected groups with a common residual
+scale. Scheffé uses the remaining contrast rank.
+
+The [GLIMMIX checks](../tests/fixtures/stat/stream_control_steps.sas)
+use SAS OnDemand 9.4 M9. They cover unequal sizes, both directions,
+tied comparisons including zero, and an incomplete table where 10 of
+36 pairs enter the adjustment. For the four unequal groups the analytic
+adjusted probabilities agree within 1e-10. The one-sided Dunnett cutoff
+agrees with independent numerical integration at 2.2443929393643 within
+1e-9. The tested lower limits agree with SAS within 0.00015. For
+simulation with seed 94 and 100,000 draws allow 0.012 in probability
+and 0.1 in the limit because the random streams differ.
+
+### Comparisons against the average
+
+Use [Average](../src/stat/model_average.zig) for analysis of means.
+Each setting contributes in inverse proportion to its estimated
+variance. The engine constructs the contrast before computing its
+uncertainty so it includes the covariance between the individual
+mean and the average. See the [SAS analysis of means definition](https://support.sas.com/documentation/onlinedoc/stat/132/introcom.pdf#page=88).
+
+```zig
+var average = try stats.adjustments.Average.init(&means, &settings);
+defer average.deinit();
+const pointwise = try average.difference(0);
+const nelson = try average.nelson();
+const simultaneous = try nelson.difference(0);
+```
+
+Use estimable least-squares means with positive variances and residual
+degrees of freedom. In the [19 GLIMMIX designs](../tests/fixtures/stat/stream_nelson.sas)
+on SAS OnDemand 9.4 M9, the first four cover two to four independent
+means. With two means the absolute statistics coincide. For three or
+four, integrate over the direction of the standardized contrasts. The
+first four designs agree within 5e-7 in adjusted probability.
+
+For five or more means the [joint probability calculation](../src/stat/model_nelson.zig)
+conditions independent normals on a zero weighted sum. Fourier inversion
+evaluates the truncated density, then integration over a shared residual
+scale gives the studentized probability. For 5, 6, 8 and 12 unequal
+groups, 500,000 independent null draws per design gave simultaneous
+coverage of 94.9694%, 95.0396%, 94.9774% and 95.0038% at nominal 95%
+(R seeds 3306 plus the number of groups).
+
+For correlated means the joint calculation uses the Dunnett factor
+for differences from the first setting. Squared loading divided by
+one minus squared loading gives the size relative to the first group.
+Only the joint distribution uses these effective sizes. Estimates and
+standard errors retain the original covariance. The result sets
+`hsu` and borrows the average. Singular or unusable factors can return
+an error. See [SAS analysis of means](https://support.sas.com/documentation/onlinedoc/stat/131/glm.pdf#page=98).
+
+Two differences from M9 are important for regression checks.
+
+- With three correlated means, one correlation identifies only the
+  product of two loadings. Equal magnitudes give differences below
+  0.00008 in probability and 0.0011 in cutoff in cases 33 and 34.
+  For the added designs with four or more means, including reversed
+  order, the corresponding tolerances are 1e-7 and 0.00005.
+- In case 5 at t = 11.6373173 with 25 residual degrees of freedom, M9
+  reported 1.382824e-11 pointwise and 4.949407e-8 adjusted. Five times
+  the marginal probability bounds the adjusted probability above by
+  6.914120e-11. Independent bivariate t integration gives a tighter
+  interval of [6.89700995e-11, 6.9046254e-11] by subtracting all pair
+  intersections for the lower bound and a spanning tree for the upper
+  bound. The engine gives 6.897028e-11. The regression enforces both
+  bounds.
 
 ### SAS reference checks
 
@@ -852,9 +1521,11 @@ Seed 2127 exercises cancellation in the reference cell of this fit.
 The independent REG reference refits after deleting a single replicate
 for each physical row in three weighted samples at 64 KiB and 8 MiB.
 The interaction test checks a joint Wald test and every scored row against independent cell counts.
-Generated weighted Gamma, inverse Gaussian and NB2 samples compare
-observed covariance with numerical second derivatives of the full
-density under two budgets. A 521-cell interaction fit is saved and
+Generated Gamma, inverse Gaussian, NB2, Poisson and Gaussian fits
+compare observed covariance with numerical derivatives of the full
+density. The joint NB2 check differentiates all three parameters
+with varying exposure, FREQ and WEIGHT. The same 360 rows use disk at
+96 KiB and memory at 8 MiB. A 521-cell interaction fit is saved and
 restored under 75 KiB with disk-backed lookup. Tests also exercise
 truncation, damaged checksums, incompatible versions, low memory,
 non-estimable rows and failed replacement of an existing file.

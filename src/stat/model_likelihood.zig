@@ -29,7 +29,9 @@ pub const Likelihood = struct {
 
     pub fn criteria(self: Likelihood, fit: *const design.Fit, convention: Convention) !Criteria {
         const n = if (convention == .genmod) fit.n else fit.trials orelse return error.InvalidFamily;
-        const ll = if (convention == .logistic) self.unscaled else self.full;
+        if (fit.firth_penalty != null and convention == .genmod) return error.InvalidFamily;
+        const ordinary = if (convention == .logistic) self.unscaled else self.full;
+        const ll = ordinary + (fit.firth_penalty orelse 0);
         const k = fit.rank + @as(usize, @intFromBool(self.scale_estimated));
         const p: f64 = @floatFromInt(k);
         const aic = -2 * ll + 2 * p;
@@ -67,7 +69,7 @@ fn xlogRatio(x: f64, n: f64) f64 {
 
 /// log(x)-digamma(x). Recurrence for small shapes, expansion for large
 /// ones. Taking the difference analytically avoids cancellation.
-fn gammaGap(x: f64) f64 {
+pub fn gammaGap(x: f64) f64 {
     var a = x;
     var gap: f64 = 0;
     while (a < 12) : (a += 1) gap += 1 / a - std.math.log1p(1 / a);
@@ -83,9 +85,9 @@ pub const Accumulator = struct {
     pub fn add(self: *Accumulator, family: Family, y: f64, n: f64, freq: f64, weight: f64) void {
         const mass = freq * weight;
         switch (family) {
-            .gaussian_identity => self.full.add(0.5 * freq * @log(weight)),
+            .gaussian_identity, .gaussian_log => self.full.add(0.5 * freq * @log(weight)),
             .inverse_gaussian_log => self.full.add(0.5 * freq * (@log(weight) - 3 * @log(y))),
-            .gamma_log => {
+            .gamma_log, .gamma_inverse => {
                 self.full.add(-freq * @log(y));
                 self.unequal_weight = self.unequal_weight or weight != 1;
             },
@@ -93,7 +95,7 @@ pub const Accumulator = struct {
                 self.kernel.add(mass * (xlogRatio(y, n) + xlogRatio(n - y, n)));
                 self.full.add(mass * (poissonPeak(y) + poissonPeak(n - y) - poissonPeak(n)));
             },
-            .poisson_log => {
+            .poisson_log, .poisson_identity => {
                 if (y != 0) self.kernel.add(mass * (y * @log(y) - y));
                 self.full.add(mass * poissonPeak(y));
             },
@@ -124,7 +126,7 @@ pub const Accumulator = struct {
         const dev = fit.deviance.?;
         if (!(dev > 0)) return error.InvalidDispersion;
         const upper = dev / fit.n;
-        if (fit.family != .gamma_log) return upper;
+        if (fit.family != .gamma_log and fit.family != .gamma_inverse) return upper;
         // For positive a, 1/(2a) < log(a)-psi(a) < 1/a.
         // A bracketed secant step converges without a trigamma pass.
         var lo = upper / 2;
@@ -155,7 +157,7 @@ pub const Accumulator = struct {
         var full = self.full.total();
         var kernel: ?f64 = null;
         switch (fit.family) {
-            .poisson_log, .binomial_logit, .negative_binomial_log => {
+            .poisson_log, .poisson_identity, .binomial_logit, .negative_binomial_log => {
                 full -= dev / 2;
                 if (phi > 0) kernel = (self.kernel.total() - dev / 2) / phi;
             },
@@ -163,14 +165,14 @@ pub const Accumulator = struct {
                 // A perfect fit has no finite continuous ML log likelihood.
                 if (!(phi > 0)) return null;
                 full -= dev / (2 * phi);
-                if (fit.family == .gamma_log) {
+                if (fit.family == .gamma_log or fit.family == .gamma_inverse) {
                     full += try self.gammaSum(reader, fit.n, phi, false);
                 } else full -= 0.5 * fit.n * (log_tau + @log(phi));
                 kernel = full;
             },
         }
         if (!std.math.isFinite(full) or (kernel != null and !std.math.isFinite(kernel.?))) return error.Overflow;
-        const unscaled = if (fit.family == .binomial_logit or fit.family == .poisson_log or fit.family == .negative_binomial_log)
+        const unscaled = if (fit.family == .binomial_logit or fit.family == .poisson_log or fit.family == .poisson_identity or fit.family == .negative_binomial_log)
             self.kernel.total() - dev / 2
         else
             full;

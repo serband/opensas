@@ -208,12 +208,12 @@ test "persistent model keeps dropped columns and uses rank for Gaussian ML penal
     try t.expectApproxEqAbs(0.20237774003587, pred.se_mean * pred.se_mean, 1e-9);
 }
 
-test "persistent model refuses a session-only CLASS format without replacing an existing file" {
+test "persistent model refuses a nested CLASS format without replacing an existing file" {
     const format = @import("../format.zig");
     const saved = format.userFormats();
     defer format.setUserFormats(saved);
     format.setUserFormats(&.{.{ .name = "bands", .is_char = false, .entries = &.{
-        .{ .lo = -2, .hi = 0, .label = "low" }, .{ .lo = 1, .hi = 2, .label = "high" },
+        .{ .lo = -2, .hi = 0, .label = "best12.", .nested = true }, .{ .lo = 1, .hi = 2, .label = "high" },
     } }});
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -233,4 +233,206 @@ test "persistent model refuses a session-only CLASS format without replacing an 
     const contents = try tmp.dir.readFileAlloc(t.io, "prior", t.allocator, .limited(64));
     defer t.allocator.free(contents);
     try t.expectEqualStrings("untouched", contents);
+}
+
+const formats = @import("../format.zig");
+const Margins = stream.margins.Margins;
+
+fn portableFit(budget: *Budget) !Model {
+    const ds = try Dataset.createOwned(t.allocator, "work.os20train");
+    defer ds.deinit();
+    for ([_][]const u8{ "g", "x", "w", "y" }) |name| _ = try ds.addColumn(name, .num);
+    ds.setFormat("g", "osband.");
+    for ([_]f64{ 1, 2, 3, 4 }) |g| for ([_]f64{ 0, 2 }) |x| for ([_]f64{ -1, 1 }) |e| {
+        try ds.appendRow(&.{ num(g), num(x), num(1 + x), num(5 + 2 * x + @as(f64, if (g >= 3) 10 else 0) + e) });
+    };
+    try ds.appendRow(&.{ num(1), num(10), num(4), Value.missing });
+    var input = try stream.Reader.open(budget, .{ .memory = ds }, .{ .columns = &.{ 0, 1, 2, 3 }, .roles = .{ .weight = 2 }, .max_batch = 3 });
+    defer input.deinit();
+    const label = try t.allocator.dupe(u8, "A");
+    defer t.allocator.free(label);
+    const definitions = [_]formats.UserFmt{ .{ .name = "OSBAND", .is_char = false, .entries = &.{
+        .{ .lo = 1, .hi = 3, .hi_excl = true, .label = label },
+        .{ .lo = 3, .hi = 5, .hi_excl = true, .label = "B" },
+        .{ .is_other = true, .label = "C" },
+    } }, .{ .name = "unused", .is_char = false, .entries = &.{.{ .is_other = true, .label = "UNRELATED_LABEL" }} } };
+    const previous = formats.userFormats();
+    formats.setUserFormats(&definitions);
+    defer formats.setUserFormats(previous);
+    const store = try stream.ClassStore.build(budget, t.io, &input, .{ .column = 0 });
+    defer store.deinit();
+    return Model.train(budget, &input, .{ .numeric = &.{1}, .classes = &.{.{ .store = store, .reference = 0 }}, .response = 3 }, .least_squares);
+}
+
+fn checkPortable(budget: *Budget, model: *Model) !void {
+    const ds = try Dataset.createOwned(t.allocator, "work.os20new");
+    defer ds.deinit();
+    _ = try ds.addColumn("X", .num);
+    _ = try ds.addColumn("G", .num);
+    for ([_]f64{ 1, 2.5, 3, 4.5, 7 }) |g| try ds.appendRow(&.{ num(1), num(g) });
+    var input = try stream.Reader.open(budget, .{ .memory = ds }, .{ .columns = &.{ 0, 1 }, .max_batch = 1 });
+    defer input.deinit();
+    var scorer = try model.bind(&input, 0.05);
+    defer scorer.deinit();
+    for ([_]f64{ 7, 7, 17, 17 }) |y| try t.expectApproxEqAbs(y, (try scorer.next()).?.prediction.?.mean, 1e-9);
+    try t.expect((try scorer.next()).?.prediction == null);
+    try t.expect(try scorer.next() == null);
+    for ([_]?[]const stream.margins.Setting{ null, &.{}, &.{.{ .column = 1, .value = 3 }} }, [_]f64{ 7, 5 + 44.0 / 9.0, 11 }) |settings, base| {
+        var table = try Margins.stored(model, settings, 0.05);
+        defer table.deinit();
+        for (0..2) |i| {
+            const m = try table.mean(&.{.{ .column = 0, .rank = i }});
+            try t.expectApproxEqAbs(base + @as(f64, @floatFromInt(10 * i)), m.mean, 1e-9);
+            if (settings == null) try t.expectApproxEqAbs(0.4237, m.se_mean, 0.00005) else if (settings.?.len == 0) try t.expectApproxEqAbs(0.4953, m.se_mean, 0.00005);
+        }
+    }
+}
+
+// SAS OnDemand 9.4 M9, tests/fixtures/stat/stream_stored.sas.
+test "engine storage freezes numeric VALUE ranges and both GLM marginal populations" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const prev = formats.userFormats();
+    defer formats.setUserFormats(prev);
+    for ([_]usize{ 96 * 1024, 8 * 1024 * 1024 }) |limit| {
+        var budget = Budget{ .parent = t.allocator, .limit = limit };
+        defer std.debug.assert(budget.used == 0);
+        {
+            var model = try portableFit(&budget);
+            defer model.deinit();
+            formats.setUserFormats(&.{.{ .name = "osband", .is_char = false, .entries = &.{.{ .is_other = true, .label = "B" }} }});
+            try checkPortable(&budget, &model);
+            try model.save(t.io, tmp.dir, "bands", .{ .replace = true });
+        }
+        try t.expectEqual(0, budget.used);
+        {
+            var restored = try Model.restore(&budget, t.io, tmp.dir, "bands");
+            defer restored.deinit();
+            try checkPortable(&budget, &restored);
+            try t.expectEqualStrings("B", formats.userFormats()[0].entries[0].label);
+            try restored.save(t.io, tmp.dir, "again", .{ .replace = true });
+        }
+        formats.setUserFormats(&.{});
+        var restored = try Model.restore(&budget, t.io, tmp.dir, "again");
+        defer restored.deinit();
+        try checkPortable(&budget, &restored);
+        try t.expectEqual(0, formats.userFormats().len);
+    }
+    const data = try tmp.dir.readFileAlloc(t.io, "bands", t.allocator, .limited(65536));
+    defer t.allocator.free(data);
+    try t.expectEqual(5, data[10]);
+    try t.expect(std.mem.indexOf(u8, data, "UNRELATED_LABEL") == null);
+    // Truncate the advertised factors and corrupt an endpoint count. Use
+    // a valid trailer to exercise the decoder independently of the checksum.
+    const end = data.len - 32;
+    const offset = std.mem.indexOf(u8, data, "osband.").? + "osband.".len;
+    for ([_]usize{ end - 16, offset + 3 + 4 * 8 }) |pos| {
+        const original = data[pos..][0..8].*;
+        @memset(data[pos..][0..8], 255);
+        std.crypto.hash.sha2.Sha256.hash(data[0..end], data[end..][0..32], .{});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "bad", .data = data });
+        var budget = Budget{ .parent = t.allocator, .limit = 96 * 1024 };
+        try t.expectError(error.CorruptStore, Model.restore(&budget, t.io, tmp.dir, "bad"));
+        try t.expectEqual(0, budget.used);
+        data[pos..][0..8].* = original;
+    }
+}
+
+test "engine storage character ranges, padding and truncated width survive released keys" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const prev = formats.userFormats();
+    defer formats.setUserFormats(prev);
+    var budget = Budget{ .parent = t.allocator, .limit = 96 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    {
+        const ds = try Dataset.createOwned(t.allocator, "bands");
+        defer ds.deinit();
+        _ = try ds.addColumn("region", .char);
+        ds.setLen("region", 6);
+        _ = try ds.addColumn("y", .num);
+        ds.setFormat("region", "$district3.");
+        for ([_][]const u8{ "A", "B", "D", "Z" }, [_]f64{ 2, 4, 8, 10 }) |x, y| try ds.appendRow(&.{ .{ .str = x }, num(y) });
+        var input = try stream.Reader.open(&budget, .{ .memory = ds }, .{ .columns = &.{ 0, 1 } });
+        defer input.deinit();
+        const low = try t.allocator.dupe(u8, "A");
+        defer t.allocator.free(low);
+        const defs = [_]formats.UserFmt{.{ .name = "district", .is_char = true, .entries = &.{
+            .{ .skey = low, .skey_hi = "D", .hi_excl = true, .label = "ABC group" },
+            .{ .skey = "D ", .label = "XYZ" },
+            .{ .is_other = true, .label = "XYZ other" },
+        } }};
+        formats.setUserFormats(&defs);
+        defer formats.setUserFormats(&.{});
+        const store = try stream.ClassStore.build(&budget, t.io, &input, .{ .column = 0 });
+        defer store.deinit();
+        try t.expectEqual(2, store.count);
+        var model = try Model.train(&budget, &input, .{ .response = 1, .classes = &.{.{ .store = store, .reference = 0 }} }, .least_squares);
+        defer model.deinit();
+        try model.save(t.io, tmp.dir, "district", .{});
+    }
+    var model = try Model.restore(&budget, t.io, tmp.dir, "district");
+    defer model.deinit();
+    const store = model.encoding.plan.classes[0].store;
+    for ([_][]const u8{ "A", "B  ", "C", "D", "Z " }, [_]usize{ 0, 0, 0, 1, 1 }) |v, r| try t.expectEqual(r, (try store.lookup(.{ .str = v })).?);
+}
+
+test "engine storage products of covariates and partial AT settings retain repeated factors" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var budget = Budget{ .parent = t.allocator, .limit = 96 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    {
+        const ds = try sample();
+        defer ds.deinit();
+        var input = try stream.Reader.open(&budget, .{ .memory = ds }, projection);
+        defer input.deinit();
+        var model = try Model.train(&budget, &input, .{ .response = 1, .interactions = &.{ .{ .numeric = &.{ 0, 0 } }, .{ .numeric = &.{ 0, 2 } } } }, .least_squares);
+        defer model.deinit();
+        try model.save(t.io, tmp.dir, "products", .{});
+    }
+    var model = try Model.restore(&budget, t.io, tmp.dir, "products");
+    defer model.deinit();
+    const x: f64 = (-8.0 - 3.0 + 2.0 + 2.0) / 12.0;
+    const z: f64 = (12.0 + 6.0 + 14.0 + 9.0) / 12.0;
+    for ([_]?[]const stream.margins.Setting{ null, &.{}, &.{.{ .column = 0, .value = 2 }} }, [_][2]f64{ .{ 2, 3 }, .{ x * x, x * z }, .{ 4, 2 * z } }) |at, want| {
+        var table = try Margins.stored(&model, at, 0.05);
+        defer table.deinit();
+        for (table.values, want) |got, v| try t.expectApproxEqAbs(v, got, 1e-12);
+    }
+    try t.expectError(error.InvalidSetting, Margins.stored(&model, &.{.{ .column = 3, .value = 9 }}, 0.05));
+}
+
+test "engine storage legacy versions two to four keep explicit covariates and reject missing settings" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var budget = Budget{ .parent = t.allocator, .limit = 96 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    const ds = try sample();
+    defer ds.deinit();
+    var input = try stream.Reader.open(&budget, .{ .memory = ds }, projection);
+    defer input.deinit();
+    for (2..5) |revision| {
+        var plan = binomial;
+        if (revision == 3) plan.offset = .{ .linear = 4 };
+        var model = try Model.train(&budget, &input, plan, .{ .glm = .{ .family = .binomial_logit, .firth = revision == 4 } });
+        defer model.deinit();
+        // Re-emit the same fit with and without the new field.
+        for ([_]bool{ false, true }) |legacy| {
+            if (legacy) model.summary = null;
+            try model.save(t.io, tmp.dir, "fit", .{ .replace = true });
+            const bytes = try tmp.dir.readFileAlloc(t.io, "fit", t.allocator, .limited(65536));
+            defer t.allocator.free(bytes);
+            try t.expectEqual(if (legacy) revision else 5, bytes[10]);
+            var restored = try Model.restore(&budget, t.io, tmp.dir, "fit");
+            defer restored.deinit();
+            try t.expectEqualSlices(f64, model.fit.beta, restored.fit.beta);
+            try t.expectEqualDeep(model.encoding.plan.offset, restored.encoding.plan.offset);
+            try t.expectEqual(model.fit.firth_penalty, restored.fit.firth_penalty);
+            if (legacy) try t.expectError(error.MissingSetting, Margins.stored(&restored, &.{}, 0.05));
+            var margins = try Margins.stored(&restored, &.{.{ .column = 0, .value = 2 }}, 0.05);
+            defer margins.deinit();
+            try t.expectEqual(2, margins.values[0]);
+        }
+    }
 }

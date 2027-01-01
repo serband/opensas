@@ -186,6 +186,8 @@ test "engine models version one full-rank store still restores" {
     defer input.deinit();
     var model = try stream.FittedModel.train(&budget, &input, .{ .response = 3, .numeric = &.{1} }, .{ .glm = .{ .family = .poisson_log } });
     defer model.deinit();
+    // Reproduce the old layout, which predates numeric summaries.
+    model.summary = null;
     try model.save(t.io, tmp.dir, "current", .{});
     const bytes = try tmp.dir.readFileAlloc(t.io, "current", t.allocator, .limited(65536));
     defer t.allocator.free(bytes);

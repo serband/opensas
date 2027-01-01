@@ -48,7 +48,10 @@ pub fn main(init: std.process.Init) !void {
         native = try sas.sas7bdat.StreamReader.open(budget.allocator(), init.io, args[3], ds.name);
     }
     const source: sas.engine.batch.Source = if (native) |*input| .{ .native = input } else if (ds.work_file != null) .{ .work = ds } else .{ .memory = ds };
-    var reader = try stats.Reader.open(&budget, source, .{
+    const scoring_bands = args.len == 5 and std.mem.startsWith(u8, args[3], "load_bands");
+    var reader = try stats.Reader.open(&budget, source, if (scoring_bands) .{
+        .columns = &.{ 2, 0 },
+    } else .{
         .columns = &.{ 0, 1, 2, 3, 4, 5 },
         .roles = .{ .by = &.{0}, .analysis = &.{ 2, 3 }, .frequency = 4, .weight = 5 },
     });
@@ -241,6 +244,53 @@ fn extended(io: std.Io, budget: *sas.engine.Budget, reader: *stats.Reader, mode:
             try out.print("M {d} {d} {d}\n", .{ rank, m.mean, m.se_mean });
         }
         try out.print("P {d}\n", .{budget.peak - live});
+        return out.flush();
+    }
+    if (std.mem.eql(u8, mode, "save_bands")) {
+        // Two labels merge four observed raw values. Scoring will include
+        // values absent at training time but covered by the stored ranges.
+        sas.format.setUserFormats(&.{.{ .name = "osband", .is_char = false, .entries = &.{
+            .{ .lo = 1, .hi = 3, .hi_excl = true, .label = "A" },
+            .{ .lo = 3, .hi = 5, .hi_excl = true, .label = "B" },
+            .{ .is_other = true, .label = "C" },
+        } }});
+        defer sas.format.clearUserFormats();
+        reader.descriptor.columns.items[0].format = "osband.";
+        budget.peak = budget.used;
+        const store = try stats.ClassStore.build(budget, io, reader, .{ .column = 0 });
+        defer store.deinit();
+        var model = try stats.FittedModel.train(budget, reader, .{
+            .response = 3,
+            .numeric = &.{2},
+            .classes = &.{.{ .store = store, .reference = 0 }},
+        }, .least_squares);
+        defer model.deinit();
+        try model.save(io, .cwd(), name, .{});
+        try out.print("P {d} {d}\n", .{ model.fit.rows, budget.peak });
+        return out.flush();
+    }
+    if (std.mem.startsWith(u8, mode, "load_bands")) {
+        if (std.mem.eql(u8, mode, "load_bands_conflict")) {
+            sas.format.setUserFormats(&.{.{ .name = "osband", .is_char = false, .entries = &.{
+                .{ .lo = 1, .hi = 3, .hi_excl = true, .label = "B" },
+                .{ .lo = 3, .hi = 5, .hi_excl = true, .label = "A" },
+            } }});
+        }
+        defer sas.format.clearUserFormats();
+        var model = try stats.FittedModel.restore(budget, io, .cwd(), name);
+        defer model.deinit();
+        var scorer = try model.bind(reader, 0.05);
+        defer scorer.deinit();
+        while (try scorer.next()) |r|
+            try out.print("S {d} {d}\n", .{ r.source_number, if (r.prediction) |p| p.mean else std.math.nan(f64) });
+        for ([_]?[]const stats.margins.Setting{ null, &.{} }) |at| {
+            var table = try stats.margins.Margins.stored(&model, at, 0.05);
+            defer table.deinit();
+            for (0..2) |rank| {
+                const m = try table.mean(&.{.{ .column = 0, .rank = rank }});
+                try out.print("M {d} {d}\n", .{ rank, m.mean });
+            }
+        }
         return out.flush();
     }
     if (std.mem.eql(u8, mode, "save_model")) {

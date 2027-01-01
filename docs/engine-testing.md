@@ -789,8 +789,8 @@ predictor columns fail at bind time. Missing values, unseen levels,
 unobserved interaction cells and non-estimable rows keep their source
 number with a null prediction, subject to the fitted missing-level rules.
 
-Keep the model's budget, I/O context and any session format catalog
-alive and unchanged. Cursors share single-threaded index storage.
+Keep the model's budget and I/O context alive. Session-only formats
+require their original catalog. Cursors share single-threaded index storage.
 Disk-backed lookups retain their spools until the last owner closes them.
 
 ### Saving a model across processes
@@ -813,21 +813,91 @@ observations. A file can contain original CLASS keys, so treat it as
 model data. Restore checks the version, dimensions, key order, ranks
 and SHA-256 checksum. The checksum detects accidental corruption.
 Version 2 added scaled dependencies for deficient GLMs. The reader
-accepts versions 1 to 4. Version 3 stores offset bindings, new link
+accepts versions 1 to 5. Version 3 stores offset bindings, new link
 identifiers and estimated NB2 uncertainty. Older readers reject v3.
-Version 4 stores the logistic Firth penalty. Models without that
-penalty still use version 2 or 3 according to their features.
-Only load models from trusted sources. Files are published atomically.
-Specify `.{ .replace = true }` to replace an existing file.
+Version 4 stores the logistic Firth penalty.
+Version 5 adds [frozen VALUE definitions](../src/stat/model_format.zig)
+and [covariate summaries](../src/stat/model_margins.zig). It wraps the
+earlier fit layout so offsets, dispersion, aliases and Firth coefficients
+keep their original representation. Older readers reject version 5.
+A model without either addition still uses its previous layout. The
+[legacy checks](../src/stat/model_store_tests.zig) exercise versions
+2 through 4 with and without the new metadata. The
+[version 1 test](../src/stat/model_rank_tests.zig) reuses the equivalent
+full-rank version 2 payload with its original version byte and checksum
+recomputed. A legacy file without summaries still needs explicit
+numeric settings for marginal means.
 
-Restored CLASS and interaction indexes can spill under the new budget.
-The coefficient factor still has to fit in memory. Built-in formats
-are supported. Saving a CLASS effect that depends on an installed
-session format returns `error.SessionFormat`. The restored model supports
-scoring, covariance, contrasts and fit statistics. Run observation-level
-diagnostics before releasing the training design. This is an OpenSAS
-engine interface. SAS item-store interchange and PROC syntax for these
-files are outside its scope.
+Only load models from trusted sources. Files are published atomically.
+Specify `.{ .replace = true }` to replace an existing file. Treat saved
+definitions as model data. They include unobserved keys and labels in
+the referenced definitions, even when a key was absent from training.
+The remaining session catalog stays out of the file.
+
+### Stored formats and covariate summaries
+
+The engine captures a CLASS variable's numeric or character VALUE
+definition in the dictionary at construction. Training and scoring
+share the indexed lookup rules for ranges, excluded endpoints, FUZZ,
+special missing values, OTHER and display widths. Restoring the model
+never installs a session catalog. The saved definition has precedence
+over a replacement of the same name. A previously unseen raw key can
+score if its formatted level was observed in training. A new formatted
+level gives an absent prediction. A PICTURE or nested format dependency
+still returns `SessionFormat` when saved, leaving an existing file intact.
+
+Restored CLASS and interaction indexes can spill. The VALUE definition
+and its lookup index, model coefficients, covariance factor and numeric
+summaries need to fit the budget. Capturing covariate summaries requires
+one additional replay of the training source for numeric terms. The
+accumulators scale with the number of terms and numeric factor occurrences.
+They preserve the cohort of the full model for a selected subset.
+
+```zig
+// Default LS-means use each covariate product's estimation-sample mean.
+var ordinary = try stats.margins.Margins.stored(&restored, null, 0.05);
+defer ordinary.deinit();
+// AT MEANS uses the product of the weighted predictor means.
+var at_means = try stats.margins.Margins.stored(&restored, &.{}, 0.05);
+defer at_means.deinit();
+// Override one predictor by its original projected column number.
+var at_x = try stats.margins.Margins.stored(&restored, &.{.{ .column = 1, .value = 3 }}, 0.05);
+defer at_x.deinit();
+```
+
+The [SAS OnDemand fixture](../tests/fixtures/stat/stream_stored.sas)
+ran on 9.04.01M9P06052025. GLM stored a two-group weighted model.
+PLM restored the same two intercepts and slope with the original
+catalog, with reversed labels in another catalog and with the training
+catalog absent from FMTSEARCH. Predictions for 1, 2.5, 3, 4.5 and 7
+were 7, 7, 17, 17 and missing. The raw values 2.5 and 4.5 were new.
+
+| GLM and PLM calculation | Covariate | Group A | Group B | Standard error |
+| --- | ---: | ---: | ---: | ---: |
+| Default LS-means | 1 | 7 | 17 | 0.4237 |
+| AT MEANS | 22/9 | 9.8889 | 19.8889 | 0.4953 |
+
+The default averages the products over the 16 estimation rows with
+FREQ. AT includes the row with missing response and uses FREQ times
+WEIGHT. A separate character example groups A, B and the unseen C
+at 3 and D and Z at 9 using a three-byte format and an excluded
+upper endpoint. Zig tests also cover repeated numeric factors, partial
+AT settings, corrupted lengths and failed replacement.
+
+The [process test](../scripts/test_stat_cases.py) replaces the training
+file before scoring in a fresh process. It supplies only the two
+predictors in reversed order. Scores and marginal means matched at
+96 KiB and 8 MiB with absent and conflicting catalogs. At 96 KiB,
+544 and 8,704 disk-backed WORK rows both used 18,199 bytes of peak
+engine allocation after staging. The stored file was 610 bytes in
+both runs. The larger input held 417,792 bytes of numeric values.
+These counts exclude process overhead, staging and OS caches. A
+separate generated check uses paired errors and unequal frequencies
+and weights, including excluded observations.
+
+This is the native OpenSAS engine interface. Observation diagnostics
+and empirical margins require a live reader. SAS binary item-store
+interchange and procedure-specific syntax remain outside this scope.
 
 ### Choosing a model
 
@@ -1151,8 +1221,9 @@ The default uses the frequency-weighted mean of each numeric product
 over the estimation sample. An AT list, even an empty one, uses products
 of the weighted covariate means with explicit values substituted. AT
 means include otherwise eligible rows with missing responses. Use
-`Margins.stored(&model, settings, alpha)` with every numeric value
-supplied after restore. Empirical populations require a live reader.
+[`Margins.stored(&model, settings, alpha)`](#stored-formats-and-covariate-summaries)
+with null, an empty list or partial settings for models with saved summaries.
+Empirical populations require a live reader.
 
 ### Observed margins and missing responses
 

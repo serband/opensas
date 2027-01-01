@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Model = struct {
     fit: design.Fit,
+    summary: ?@import("model_margins.zig").Summary = null,
     encoding: rows.Encoder,
     schema: []ColSpec,
     predictors: []?Column,
@@ -30,8 +31,8 @@ pub const Model = struct {
         return @import("model_store.zig").restore(budget, io, dir, path);
     }
 
-    /// The budget, I/O context and any user format catalog must remain
-    /// available. Input, plan slices and caller CLASS handles may all go away.
+    /// The budget and I/O context must remain available. Self-contained
+    /// VALUE definitions can outlive the original catalog.
     pub fn train(budget: *Budget, input: *stream.Reader, plan: design.Plan, method: Method) !Model {
         return trainFor(budget, input, plan, null, method);
     }
@@ -81,12 +82,15 @@ pub const Model = struct {
             if (slot.*) |col| slot.* = .{ .name = try a.dupe(u8, col.name), .type = col.type };
         }
 
+        const summary = try @import("model_margins.zig").Summary.capture(a, reader);
+
         // All fallible work precedes the transfer. Index.schema borrows
         // reader.schema. Move those buffers together without a second spool.
         for (plan.classes) |c| c.store.retain();
         for (terms) |term| for (term.classes) |c| c.store.retain();
         const model = Model{
             .fit = fit.*,
+            .summary = summary,
             .encoding = encoding,
             .schema = reader.schema,
             .predictors = predictors,

@@ -448,6 +448,56 @@ def check_persistence(runner, path):
     print("New-process scoring matched SAS LOGISTIC INMODEL and fit statistics")
 
 
+def check_stored_weighting(runner, path, seed):
+    """Independent exact solution with paired errors and unequal FREQ and WEIGHT."""
+    rng = random.Random(seed + 200000)
+    rows = []
+    base, slope, delta = (rng.randint(-5, 5) for _ in range(3))
+    freq = weighted = sum_x = sum_wx = 0
+    for i in range(96):
+        g, x, f, w = i % 4 + 1, rng.randint(-5, 6), rng.randint(1, 4), rng.choice((0.5, 1, 2, 3))
+        for e in (-1, 1):
+            rows.append((g, 0, x, base+slope*x+delta*(g >= 3)+e, f, w))
+        freq += 2*f
+        sum_x += 2*f*x
+        weighted += 2*f*w
+        sum_wx += 2*f*w*x
+    rows.extend([(1, 0, 11, None, 3, 2), (1, 0, 999, 999, 0, 1), (1, 0, 999, 999, 1, 0)])
+    model = path.with_suffix(".weighted-fit")
+    data = [(g, 0, 1, None, None, None) for g in (2.75, 3, 5)]
+    expected = [('S', 1, base+slope), ('S', 2, base+slope+delta), ('S', 3, None)]
+    for x in (sum_x/freq, (sum_wx+66)/(weighted+6)):
+        expected.extend([('M', 0, base+slope*x), ('M', 1, base+slope*x+delta)])
+    for kib in (96, 8192):
+        model.unlink(missing_ok=True)
+        (stats,) = invoke(runner, path, rows, kib, "save_bands", model)
+        assert stats[:2] == ["P", "192"], stats
+        compare(invoke(runner, path, data, kib, "load_bands_conflict", model), expected)
+
+
+def check_stored_formats(runner, path):
+    # Compare with stream_stored.sas. Each invocation starts a new process.
+    sample = [(g, 0, x, 5+2*x+10*(g >= 3)+e, 1, 1+x)
+              for g in (1, 2, 3, 4) for x in (0, 2) for e in (-1, 1)]
+    sample.append((1, 0, 10, None, 1, 4))
+    new = [(g, 0, 1, None, None, None) for g in (1, 2.5, 3, 4.5, 7)]
+    expected = [('S', i, mu) for i, mu in enumerate((7, 7, 17, 17, None), 1)]
+    expected += [('M', 0, 7), ('M', 1, 17), ('M', 0, 5+44/9), ('M', 1, 15+44/9)]
+    peaks, sizes = [], []
+    for kib, repeats in ((96, 32), (96, 512), (8192, 1)):
+        model = path.with_suffix(f".bands-{kib}-{repeats}")
+        (stats,) = invoke(runner, path, sample*repeats, kib, "save_bands", model)
+        assert stats[:2] == ["P", str(16*repeats)] and int(stats[2]) <= kib*1024, stats
+        if kib == 96:
+            peaks.append(int(stats[2]))
+        sizes.append(model.stat().st_size)
+        # Overwrite all training rows and bind only x and g, in reverse order.
+        for mode in ("load_bands", "load_bands_conflict"):
+            compare(invoke(runner, path, new, kib, mode, model), expected)
+    assert peaks[0] == peaks[1] and len(set(sizes)) == 1, (peaks, sizes)
+    print(f"Stored VALUE and AT matched M9 after restart, 544/8704 WORK rows peaked at {peaks[0]} bytes, file {sizes[0]} bytes")
+
+
 def check_observed(runner, path, seed):
     # Differentiate the full density numerically, independent of the
     # saturated log likelihood and analytic derivatives used in Zig.
@@ -1021,6 +1071,8 @@ def main():
             check_selection(runner, path, args.seed)
             check_paths(runner, path, args.seed)
             check_persistence(runner, path)
+            check_stored_formats(runner, path)
+            check_stored_weighting(runner, path, args.seed)
             check_observed(runner, path, args.seed)
             check_joint_nb(runner, path, args.seed)
             check_inference(runner, path, args.seed)

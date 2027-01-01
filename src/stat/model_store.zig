@@ -15,7 +15,9 @@ const magic = "OpenSASFit";
 // Version 3 records the fixed offset mapping and extended GLM families.
 // Version 4 adds the logistic penalty. Use earlier revisions for
 // unchanged payloads so older readers can still score ordinary fits.
-const version = 4;
+// Version 5 prefixes the original fit revision and extends the schema
+// with optional per-dictionary VALUE definitions and margin summaries.
+const version = 5;
 
 pub fn save(model: *Model, io: std.Io, dir: std.Io.Dir, path: []const u8, replace: bool) !void {
     var file = try dir.createFileAtomic(io, path, .{ .replace = replace });
@@ -28,14 +30,21 @@ pub fn save(model: *Model, io: std.Io, dir: std.Io.Dir, path: []const u8, replac
         .poisson_identity, .gamma_inverse, .gaussian_log => true,
         else => false,
     };
-    try out.byte(if (model.fit.firth_penalty != null) version else if (extended) 3 else 2);
+    const base: u8 = if (model.fit.firth_penalty != null) 4 else if (extended) 3 else 2;
+    const portable = model.summary != null or schema.hasFormats(model.encoding.plan);
+    if (portable) try out.byte(version);
+    try out.byte(base);
     try writeFit(&out, &model.fit);
     if (model.fit.firth_penalty) |penalty| try out.number(penalty);
     if (model.fit.alpha_se) |se| {
         try out.number(se);
         for (model.fit.factor.?.sparse.joint) |u| try out.number(u);
     }
-    try schema.write(&out, model, extended);
+    try schema.write(&out, model, extended, portable);
+    if (portable) {
+        try out.flag(model.summary != null);
+        if (model.summary) |summary| try summary.write(&out);
+    }
     var digest: [32]u8 = undefined;
     out.hash.final(&digest);
     try out.w.writeAll(&digest);
@@ -56,13 +65,18 @@ pub fn restore(budget: *Budget, io: std.Io, dir: std.Io.Dir, path: []const u8) !
     if (!std.mem.eql(u8, &prefix, magic)) return error.IncompatibleStore;
     const revision = try input.byte();
     if (revision < 1 or revision > version) return error.VersionMismatch;
-    var fit = try readFit(&input, budget.allocator(), revision);
+    const portable = revision == version;
+    const base = if (portable) try input.byte() else revision;
+    if (portable and (base < 2 or base > 4)) return error.CorruptStore;
+    var fit = try readFit(&input, budget.allocator(), base);
     // readModel takes ownership only on success.
-    var result = schema.readModel(&input, budget, io, fit, revision >= 3) catch |err| {
+    var result = schema.readModel(&input, budget, io, fit, base >= 3, portable) catch |err| {
         fit.deinit();
         return err;
     };
     errdefer result.deinit();
+    if (portable and try input.flag())
+        result.summary = try @import("model_margins.zig").Summary.read(&input, result.storage.allocator(), result.encoding.plan);
     if (input.remaining != 0) return error.CorruptStore;
     var actual: [32]u8 = undefined;
     var expected: [32]u8 = undefined;
@@ -86,7 +100,7 @@ pub const Output = struct {
     pub fn flag(self: *Output, v: bool) !void {
         try self.byte(@intFromBool(v));
     }
-    fn bits(self: *Output, x: u64) !void {
+    pub fn bits(self: *Output, x: u64) !void {
         var buf: [8]u8 = undefined;
         std.mem.writeInt(u64, &buf, x, .little);
         try self.bytes(&buf);
@@ -98,7 +112,7 @@ pub const Output = struct {
         try self.count(s.len);
         try self.bytes(s);
     }
-    fn number(self: *Output, x: f64) !void {
+    pub fn number(self: *Output, x: f64) !void {
         if (!std.math.isFinite(x)) return error.InvalidModel;
         try self.bits(@bitCast(x));
     }
@@ -131,7 +145,7 @@ pub const Input = struct {
             else => error.CorruptStore,
         };
     }
-    fn bits(self: *Input) !u64 {
+    pub fn bits(self: *Input) !u64 {
         var buf: [8]u8 = undefined;
         try self.bytes(&buf);
         return std.mem.readInt(u64, &buf, .little);
@@ -158,7 +172,7 @@ pub const Input = struct {
         try self.bytes(data);
         return data;
     }
-    fn number(self: *Input) !f64 {
+    pub fn number(self: *Input) !f64 {
         const x: f64 = @bitCast(try self.bits());
         if (!std.math.isFinite(x)) return error.CorruptStore;
         return x;

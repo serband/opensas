@@ -41,77 +41,146 @@ fn atValue(at: ?[]const Setting, col: usize) ?f64 {
     return null;
 }
 
-fn averages(a: std.mem.Allocator, reader: *rows.Reader, at: ?[]const Setting, include_missing: bool) ![]f64 {
-    const plan = reader.plan;
-    const n = plan.numeric.len + plan.classes.len + plan.interactions.len;
-    if (at) |list| try validate(plan, list);
-    const out = try a.alloc(f64, n);
-    errdefer a.free(out);
-    var slots = plan.numeric.len;
-    for (plan.interactions) |t| slots += t.numeric.len;
-    const at_mode = at != null;
-    const acc = try a.alloc(Sum, if (at_mode) slots else n);
-    defer a.free(acc);
-    for (acc) |*s| s.* = .{};
-    var den: Sum = .{};
-    reader.rewind();
-    defer reader.rewind();
-    while (try reader.nextPopulation(include_missing)) |row| {
-        const cells = row.cells;
-        const w = row.frequency.num * (if (at_mode) row.weight.num else 1);
+fn factorCount(plan: rows.Plan) usize {
+    var n = plan.numeric.len;
+    for (plan.interactions) |term| n += term.numeric.len;
+    return n;
+}
+
+// Without AT we need E[product] over estimation rows. AT uses the
+// individual means, including rows whose response alone is missing.
+// Keep factor occurrences in term order so x*x and x*z can be evaluated
+// at a partial set of supplied values without retaining observations.
+const Moments = struct {
+    acc: []Sum,
+    den: Sum = .{},
+    at: bool,
+
+    fn init(a: std.mem.Allocator, plan: rows.Plan, at: bool) !Moments {
+        const acc = try a.alloc(Sum, if (at) factorCount(plan) else terms.count(plan));
+        @memset(acc, .{});
+        return .{ .acc = acc, .at = at };
+    }
+
+    fn add(self: *Moments, plan: rows.Plan, row: @import("data_selection.zig").Observation) !void {
+        const w = row.frequency.num * (if (self.at) row.weight.num else 1);
         if (!std.math.isFinite(w)) return error.InvalidObservation;
-        den.add(w);
+        self.den.add(w);
         var k: usize = 0;
         for (plan.numeric) |slot| {
-            acc[k].add(cells[slot].num * w);
+            self.acc[k].add(row.cells[slot].num * w);
             k += 1;
         }
-        if (at_mode) {
+        if (self.at) {
             for (plan.interactions) |term| for (term.numeric) |slot| {
-                acc[k].add(cells[slot].num * w);
+                self.acc[k].add(row.cells[slot].num * w);
                 k += 1;
             };
         } else {
             for (plan.classes) |_| {
-                acc[k].add(w);
+                self.acc[k].add(w);
                 k += 1;
             }
             for (plan.interactions) |term| {
                 var product: f64 = 1;
-                for (term.numeric) |slot| product *= cells[slot].num;
-                acc[k].add(product * w);
+                for (term.numeric) |slot| product *= row.cells[slot].num;
+                self.acc[k].add(product * w);
                 k += 1;
             }
         }
     }
-    const total = den.total();
-    if (total == 0) return error.NoObservations;
-    if (!std.math.isFinite(total)) return error.Overflow;
-    if (at_mode) {
-        var k: usize = 0;
-        for (plan.numeric) |slot| {
-            out[k] = atValue(at, slot) orelse acc[k].total() / total;
+
+    fn finish(self: Moments, a: std.mem.Allocator) ![]f64 {
+        const total = self.den.total();
+        if (total == 0) return error.NoObservations;
+        if (!std.math.isFinite(total)) return error.Overflow;
+        const out = try a.alloc(f64, self.acc.len);
+        errdefer a.free(out);
+        for (out, self.acc) |*v, s| {
+            v.* = s.total() / total;
+            if (!std.math.isFinite(v.*)) return error.Overflow;
+        }
+        return out;
+    }
+};
+
+fn evaluateAt(a: std.mem.Allocator, plan: rows.Plan, means: []const f64, at: []const Setting) ![]f64 {
+    try validate(plan, at);
+    const out = try a.alloc(f64, terms.count(plan));
+    errdefer a.free(out);
+    for (plan.numeric, 0..) |slot, i| out[i] = atValue(at, slot) orelse means[i];
+    var k = plan.numeric.len;
+    const start = k + plan.classes.len;
+    @memset(out[k..start], 1);
+    for (plan.interactions, out[start..]) |term, *v| {
+        v.* = 1;
+        for (term.numeric) |slot| {
+            v.* *= atValue(at, slot) orelse means[k];
             k += 1;
         }
-        var oi = plan.numeric.len;
-        for (plan.classes) |_| {
-            out[oi] = 1;
-            oi += 1;
-        }
-        var base = plan.numeric.len;
-        for (plan.interactions) |term| {
-            var product: f64 = 1;
-            for (term.numeric, 0..) |slot, j| product *= atValue(at, slot) orelse (acc[base + j].total() / total);
-            base += term.numeric.len;
-            out[oi] = product;
-            oi += 1;
-        }
-    } else {
-        for (out, acc) |*o, *s| o.* = s.total() / total;
+        if (!std.math.isFinite(v.*)) return error.Overflow;
     }
-    for (out) |v| if (!std.math.isFinite(v)) return error.Overflow;
     return out;
 }
+
+fn averages(a: std.mem.Allocator, reader: *rows.Reader, at: ?[]const Setting, include_missing: bool) ![]f64 {
+    if (at) |list| try validate(reader.plan, list);
+    var moments = try Moments.init(a, reader.plan, at != null);
+    defer a.free(moments.acc);
+    reader.rewind();
+    defer reader.rewind();
+    while (try reader.nextPopulation(include_missing)) |row| try moments.add(reader.plan, row);
+    const means = try moments.finish(a);
+    const list = at orelse return means;
+    defer a.free(means);
+    return evaluateAt(a, reader.plan, means, list);
+}
+
+pub const Summary = struct {
+    products: []const f64,
+    factors: []const f64,
+
+    /// One extra replay, including for a model selected from a larger cohort.
+    pub fn capture(arena: std.mem.Allocator, reader: *rows.Reader) !?Summary {
+        const plan = reader.plan;
+        if (factorCount(plan) == 0) return null;
+        const a = reader.budget.allocator();
+        var products = try Moments.init(a, plan, false);
+        defer a.free(products.acc);
+        var factors = try Moments.init(a, plan, true);
+        defer a.free(factors.acc);
+        reader.rewind();
+        defer reader.rewind();
+        while (try reader.nextPopulation(true)) |row| {
+            try factors.add(plan, row);
+            if (row.isMissing(plan.response)) continue;
+            if (plan.trials) |slot| if (row.isMissing(slot)) continue;
+            try products.add(plan, row);
+        }
+        return .{ .products = try products.finish(arena), .factors = try factors.finish(arena) };
+    }
+
+    pub fn write(self: Summary, out: *@import("model_store.zig").Output) !void {
+        for ([_][]const f64{ self.products, self.factors }) |values| {
+            try out.count(values.len);
+            for (values) |v| try out.number(v);
+        }
+    }
+
+    fn readValues(input: *@import("model_store.zig").Input, arena: std.mem.Allocator, n: usize) ![]const f64 {
+        if (try input.length(8) != n) return error.CorruptStore;
+        const vals = try arena.alloc(f64, n);
+        for (vals) |*v| v.* = try input.number();
+        return vals;
+    }
+
+    pub fn read(input: *@import("model_store.zig").Input, arena: std.mem.Allocator, plan: rows.Plan) !Summary {
+        const products = try readValues(input, arena, terms.count(plan));
+        const factors = try readValues(input, arena, factorCount(plan));
+        if (factors.len == 0) return error.CorruptStore;
+        return .{ .products = products, .factors = factors };
+    }
+};
 
 const terms = @import("model_terms.zig");
 const inference = @import("model_inference.zig");
@@ -163,9 +232,14 @@ pub const Margins = struct {
         return table;
     }
 
-    /// A stored model has no training rows. Supply all numeric values.
-    pub fn stored(model: *Model, at: []const Setting, alpha: f64) !Margins {
-        return fromSettings(model.encoding, &model.fit, at, alpha);
+    /// Null uses the default product means. An empty list requests AT
+    /// MEANS. Older stores still accept complete explicit settings.
+    pub fn stored(model: *Model, at: ?[]const Setting, alpha: f64) !Margins {
+        const summary = model.summary orelse return fromSettings(model.encoding, &model.fit, at orelse &.{}, alpha);
+        const a = model.fit.a;
+        const values = if (at) |list| try evaluateAt(a, model.encoding.plan, summary.factors, list) else try a.dupe(f64, summary.products);
+        errdefer a.free(values);
+        return open(model.encoding, &model.fit, values, alpha);
     }
 
     pub fn fromSettings(enc: rows.Encoder, fit: *const design.Fit, at: []const Setting, alpha: f64) !Margins {

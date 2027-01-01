@@ -171,6 +171,8 @@ pub const Dictionary = struct {
     column: data.Column,
     rules: Membership,
     raw_numeric: bool,
+    bound: ?*const format.BoundValue = null,
+    session_only: bool = false,
     storage: std.heap.ArenaAllocator,
     scratch: std.heap.ArenaAllocator,
     numeric: std.AutoHashMapUnmanaged(u64, usize) = .empty,
@@ -218,7 +220,10 @@ pub const Dictionary = struct {
             }
         }
         _ = self.scratch.reset(.retain_capacity);
-        const full = try labelFor(self.scratch.allocator(), self.column, value);
+        const full = if (self.bound) |bound|
+            std.mem.trimEnd(u8, try bound.apply(self.scratch.allocator(), value), " ")
+        else
+            try labelFor(self.scratch.allocator(), self.column, value);
         const label = if (self.rules.truncate) full[0..@min(full.len, 16)] else full;
         return .{ .value = value, .label = label, .found = if (self.raw_numeric) null else self.labels.get(label) };
     }

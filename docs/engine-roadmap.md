@@ -75,7 +75,7 @@ The [statistical checks](engine-testing.md#type-iv-effect-tests) describe the fi
 - [x] B17 Support explicit model hierarchy policies, forced effects and selection stopping rules across PROC conventions.
 - [x] B18 Implement partition-aware selection and cross-validation. Keep folds deterministic across batch sizes and replay.
 - [x] B19 Add regularization paths and validation scores. Compare dense and sparse designs and avoid retaining a row per observation.
-- [ ] B20 Preserve supported user formats and required covariate summaries in stored models. Test previous file versions and scoring after session restart.
+- [x] B20 Preserve supported user formats and required covariate summaries in stored models. Test previous file versions and scoring after session restart.
 
 ### Model checkpoint
 
@@ -95,14 +95,16 @@ The [statistical checks](engine-testing.md#type-iv-effect-tests) describe the fi
 - B17 adds [hierarchy and stopping rules](engine-testing.md#hierarchy-and-stopping-rules), locked and removable starting effects, and joint LOGISTIC moves. The [SAS OnDemand M9 fixture](../tests/fixtures/stat/stream_selection.sas) distinguishes a purely numeric interaction from one involving a CLASS variable under SINGLECLASS.
 - B18 adds [training, validation, test and cross-validation masks](engine-testing.md#partitions-and-cross-validation). M9 selected x on validation and x plus z on cross-validation. The 14-row BLOCK(4) check puts the two extra rows in the first two folds. Training must contain all declared CLASS levels and encoded crossings.
 - B19 adds [Gaussian LASSO, ridge and elastic-net paths](engine-testing.md#gaussian-regularization-paths) on a supplied grid. Eight SAS LASSO and elastic-net fits and an independent dense calculation check the sparse solver. With a fixed design, peak engine allocation was 11,917 bytes for both 2,048 and 16,384 WORK rows under 96 KiB. A physical-RAM stress test remains open.
+- B20 saves [numeric and character VALUE formats and covariate summaries](engine-testing.md#stored-formats-and-covariate-summaries). [SAS OnDemand M9](../tests/fixtures/stat/stream_stored.sas) gave the same predictions and LS-means with missing and conflicting catalogs. The process test restored both default and AT means. The file stayed at 610 bytes with 544 and 8,704 WORK rows. PICTURE and nested formats remain unsupported for persistence. The reader accepts versions 1 through 5.
 - The [memory check](engine-testing.md#memory-as-the-observation-count-grows) measured 10,698 bytes of peak engine allocation with 4,096 and 65,536 rows under 96 KiB. The design width stayed fixed. The input exceeded the engine budget. A physical-RAM stress run remains unverified.
 - These are shared engine calculations. Integrating each PROC and its output belongs to phase H.
+- B20 passed 3,666 unit tests, 12 programs, 3,837 main corpus cases and 1,126 supplemental cases. The statistical suite passed 30 reference cases per seed at 94, 2127 and 3306. Stored-model weighting passed 52 additional seed runs. Seed 94 matched 130 SQL and 36 INFILE cases. The paired B19 and B20 Debug check found no confirmed regression across 29 SQL workloads.
 - The B19 checkpoint passed 3,662 unit tests, 12 programs, 3,837 main cases and 1,126 supplemental cases. Both statistical runs passed 30 reference cases each with seeds 94 and 3306. The [generated path checks](../scripts/test_stat_cases.py) passed 52 additional seed runs. Seed 94 matched 130 SQL and 36 INFILE cases. The [paired B16 and B19 timings](engine-testing.md#b17-to-b19-timing-comparison) found no confirmed regression across 29 SQL workloads.
 - The B16 checkpoint passed 3,654 unit tests, 12 programs, 3,837 main cases and 1,126 supplemental cases. Both statistical runs passed 30 reference cases each with seeds 94 and 3306. The new profile, covariance and Firth checks also passed 52 seeds (1–50, 2127 and 3306). Seed 94 matched 130 SQL and 36 INFILE cases. The saved timing baseline flagged all 13 initial SQL workloads. A fresh B13 build was also slower than those historical times. Alternating B13 and B16 showed [no confirmed regression across 29 workloads](engine-testing.md#b14-to-b16-timing-comparison). The historical slowdown remains unexplained.
 
-### Next model check
+### Next resource check
 
-Start B20 with [model storage](../src/stat/model_store.zig) and [schema checks](../src/stat/model_store_schema.zig). Train a model on synthetic CLASS levels merged by a user-defined format. Restart without the original catalog, reload and compare scores and at-means predictions with the original session and SAS OnDemand. Exercise existing model versions, a changed catalog and a missing format before deciding which metadata to persist.
+Begin C01 by tracing [batch input sources](../src/engine/batch.zig) and [DATA step admission](../src/engine/stream_step.zig). For each input kind record when the first row is consumed, whether rewind is available and when a destination becomes visible. Force unsupported projections and exhausted budgets before opening a sink. Verify the source position and any pre-existing output survive rejection.
 
 ## 3. Make resource and failure behavior predictable
 

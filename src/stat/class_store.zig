@@ -38,7 +38,8 @@ pub const Store = struct {
 
     /// Reads from the start, leaving the reader rewound on success or error.
     /// Only the display format is needed after discovery. User-defined
-    /// formats use the session catalog for the lifetime of this store.
+    /// VALUE formats are owned by the dictionary. PICTURE and nested
+    /// labels still require the session catalog.
     pub fn build(budget: *Budget, io: std.Io, reader: *stream.Reader, options: Options) !*Store {
         if (options.column >= reader.cells.len) return error.SchemaMismatch;
         reader.rewind();
@@ -67,6 +68,7 @@ pub const Store = struct {
         if (try self.tryResident(reader)) return self;
         self.dict.deinit();
         self.dict = classes.Dictionary.init(a, column, options.membership);
+        try @import("model_format.zig").capture(&self.dict);
         reader.rewind();
         try self.external(reader);
         return self;
@@ -94,6 +96,10 @@ pub const Store = struct {
     }
 
     fn tryResident(self: *Store, reader: *stream.Reader) !bool {
+        @import("model_format.zig").capture(&self.dict) catch |err| {
+            if (err == error.OutOfMemory and self.child.exceeded) return false;
+            return err;
+        };
         const o = self.options;
         while (try reader.nextSelected(o.policy)) |row| {
             _ = self.dict.add(row.cells[o.column], row.frequency.num, row.source_number - 1) catch |err| {

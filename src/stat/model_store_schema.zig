@@ -16,12 +16,22 @@ const wire = @import("model_store.zig");
 const format = @import("../format.zig");
 const Allocator = std.mem.Allocator;
 
-fn catalogCheck(spec: []const u8) !void {
+const snapshot = @import("model_format.zig");
+
+pub fn hasFormats(plan: design.Plan) bool {
+    for (plan.classes) |c| if (c.store.dict.bound != null) return true;
+    for (plan.interactions) |term| for (term.classes) |c| {
+        if (c.store.dict.bound != null) return true;
+    };
+    return false;
+}
+
+fn catalogCheck(spec: []const u8, frozen: bool) !void {
     if (spec.len == 0) return;
     const parsed = format.parseSpec(spec);
     if (parsed.w > 32767 or parsed.d > 32767) return error.InvalidClassFormat;
-    // Never silently apply a session-local VALUE or PICTURE to a stored
-    // label. A portable representation of that catalog is separate work.
+    // Only an embedded definition can safely override a name collision.
+    if (frozen) return;
     for (format.userFormats()) |f| {
         if (std.ascii.eqlIgnoreCase(parsed.name, f.name)) return error.SessionFormat;
     }
@@ -39,13 +49,15 @@ const LevelOrder = struct {
     }
 };
 
-fn writeStore(out: *wire.Output, s: *Store) !void {
+fn writeStore(out: *wire.Output, s: *Store, portable: bool) !void {
     const fmt = s.dict.column.format orelse "";
-    try catalogCheck(fmt);
+    if (s.dict.session_only) return error.SessionFormat;
+    try catalogCheck(fmt, s.dict.bound != null);
     try out.count(s.options.column);
     try out.string(fmt);
     try out.flag(s.options.membership.missing == .include);
     try out.flag(s.options.membership.truncate);
+    if (portable) try snapshot.write(out, s.dict.bound);
     const numeric = s.dict.raw_numeric;
     try out.count(s.count);
     if (s.resident) |levels| {
@@ -96,7 +108,7 @@ fn strictlyOrdered(schema: []const ct.ColSpec, prev: []const u8, key: []const u8
     return false;
 }
 
-fn readStore(input: *wire.Input, budget: *Budget, io: std.Io, predictors: []const ?Column) !*Store {
+fn readStore(input: *wire.Input, budget: *Budget, io: std.Io, predictors: []const ?Column, portable: bool) !*Store {
     const a = budget.allocator();
     const slot = try input.index(predictors.len);
     var col = predictors[slot] orelse return error.CorruptStore;
@@ -106,7 +118,7 @@ fn readStore(input: *wire.Input, budget: *Budget, io: std.Io, predictors: []cons
         errdefer a.destroy(s);
         const fmt = try input.string(a);
         errdefer a.free(fmt);
-        try catalogCheck(fmt);
+        try catalogCheck(fmt, true);
         if (fmt.len != 0) col.format = fmt;
         const membership = stream.classes.Dictionary.Membership{
             .missing = if (try input.flag()) .include else .exclude,
@@ -121,6 +133,8 @@ fn readStore(input: *wire.Input, budget: *Budget, io: std.Io, predictors: []cons
         };
     }
     errdefer s.deinit();
+    if (portable) try snapshot.read(input, &s.dict);
+    if (s.dict.bound == null) try catalogCheck(col.format orelse "", false);
     s.count = try input.length(16);
     const width = try input.count();
     const numeric = s.dict.raw_numeric;
@@ -178,7 +192,7 @@ fn writeTerms(out: *wire.Output, stores: []const *Store, numeric: []const usize,
     }
 }
 
-pub fn write(out: *wire.Output, model: *Model, extended: bool) !void {
+pub fn write(out: *wire.Output, model: *Model, extended: bool, portable: bool) !void {
     const a = model.fit.a;
     const plan = model.encoding.plan;
     try out.count(model.predictors.len);
@@ -194,7 +208,7 @@ pub fn write(out: *wire.Output, model: *Model, extended: bool) !void {
     try collect(a, &stores, plan.classes);
     for (plan.interactions) |term| try collect(a, &stores, term.classes);
     try out.count(stores.items.len);
-    for (stores.items) |store| try writeStore(out, store);
+    for (stores.items) |store| try writeStore(out, store, portable);
     if (extended) {
         try out.flag(plan.offset != null);
         if (plan.offset) |o| {
@@ -251,7 +265,7 @@ fn readCells(input: *wire.Input, budget: *Budget, io: std.Io, schema: []const ct
     return index;
 }
 
-pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fit, extended: bool) !Model {
+pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fit, extended: bool, portable: bool) !Model {
     const a = budget.allocator();
     var storage = std.heap.ArenaAllocator.init(a);
     errdefer storage.deinit();
@@ -266,7 +280,7 @@ pub fn readModel(input: *wire.Input, budget: *Budget, io: std.Io, fit: design.Fi
     var built: usize = 0;
     defer for (stores[0..built]) |s| s.deinit();
     for (stores) |*slot| {
-        slot.* = try readStore(input, budget, io, predictors);
+        slot.* = try readStore(input, budget, io, predictors, portable);
         built += 1;
     }
     const offset: ?design.Offset = if (extended and try input.flag()) blk: {

@@ -313,9 +313,8 @@ fn rangeLookup(r: []const UserFmtEntry, x: f64, fuzz: f64) ?UserFmtEntry {
 /// only its exact missing KEY (bit-equal, so .A finds .A's label and never
 /// .B's — NOTE-sas7bcatspecialmiss); `v == .num` keeps a char value's failed
 /// numeric parse out of the missing path.
-fn numEntryFor(uf: UserFmt, i: usize, v: Value) ?UserFmtEntry {
+fn numEntryFor(uf: UserFmt, fi: ?*const FmtIndex, v: Value) ?UserFmtEntry {
     const x = valToNum(v);
-    const fi: ?*const FmtIndex = if (i < fmt_index.len) &fmt_index[i] else null;
     if (std.math.isNan(x)) {
         if (v != .num) return null;
         if (fi) |f| if (f.indexed) return if (f.nan_map.get(@bitCast(x))) |ep| ep.* else null;
@@ -592,7 +591,7 @@ fn pictureEntryFor(v: Value, spec: Spec) ?PicHit {
         if (!uf.is_picture or !eqi(uf.name, spec.name)) continue;
         if (std.math.isNan(valToNum(v))) return null;
         const dw = pictureFmtWidth(uf);
-        if (numEntryFor(uf, i, v)) |e| return .{ .e = e, .default_w = dw }; // same fuzzed lookup as VALUE
+        if (numEntryFor(uf, if (i < fmt_index.len) &fmt_index[i] else null, v)) |e| return .{ .e = e, .default_w = dw }; // same fuzzed lookup as VALUE
         for (uf.entries) |e| if (e.is_other) return .{ .e = e, .default_w = dw };
         return null;
     }
@@ -755,49 +754,91 @@ fn lookupUserFmt(v: Value, spec: Spec) ?UserFmtEntry {
         // through to the default renderers.
         const type_ok = uf.is_char == spec.is_char or (uf.is_char and !spec.is_char and v == .str);
         if (!type_ok or !eqi(uf.name, spec.name)) continue;
-        if (!uf.is_char) {
-            // Numeric: the fuzzed binary search (PERF-fmtrangescan, O(log R)),
-            // or its linear twin; a miss → OTHER-or-null.
-            if (numEntryFor(uf, i, v)) |e| return e;
-            if (i < fmt_index.len and fmt_index[i].indexed) return if (fmt_index[i].other) |op| op.* else null;
-            for (uf.entries) |e| if (e.is_other) return e;
-            return null;
-        }
-        const s = switch (v) {
-            .str => |cs| std.mem.trimEnd(u8, cs, " "),
-            .num => return null, // a `$fmt` on a numeric value: leave to the default
-        };
-        // Indexed fast path (PERF-fmtscan): O(1) discrete lookup, precomputed
-        // OTHER. First-match (getOrPut kept the first duplicate), miss →
-        // OTHER-or-null, exactly like the linear scan below. Character keys
-        // match exactly — FUZZ never applies to them.
-        if (i < fmt_index.len and fmt_index[i].indexed) {
-            const fi = &fmt_index[i];
-            if (fi.char_map.get(s)) |ep| return ep.*;
-            return if (fi.other) |op| op.* else null;
-        }
-        // ── linear fallback: char ranges, or index unavailable (OOM) ──
-        for (uf.entries) |e| {
-            if (e.is_other) continue;
-            const lo = std.mem.trimEnd(u8, e.skey, " ");
-            if (e.skey_hi.len == 0) {
-                if (std.mem.eql(u8, lo, s)) return e;
-            } else {
-                // Char range 'A'-'C' (GAP-fmtcharrange): bytewise lexical match
-                // on the trimmed value (SAS collating order); `<` excludes an
-                // endpoint exactly like the numeric range path.
-                // ponytail: a value with bytes < 0x20 sorts differently than
-                // SAS blank-padding — control chars never appear in codelists.
-                const hi = std.mem.trimEnd(u8, e.skey_hi, " ");
-                const lo_ok = if (e.lo_excl) std.mem.order(u8, s, lo) == .gt else std.mem.order(u8, s, lo) != .lt;
-                const hi_ok = if (e.hi_excl) std.mem.order(u8, s, hi) == .lt else std.mem.order(u8, s, hi) != .gt;
-                if (lo_ok and hi_ok) return e;
-            }
-        }
-        for (uf.entries) |e| if (e.is_other) return e; // catch-all
-        return null; // named format but no match/OTHER → default rendering
+        return lookupValue(uf, if (i < fmt_index.len) &fmt_index[i] else null, v);
     }
     return null;
+}
+
+fn lookupValue(uf: UserFmt, index: ?*const FmtIndex, v: Value) ?UserFmtEntry {
+    if (!uf.is_char) {
+        // Numeric: the fuzzed binary search (PERF-fmtrangescan, O(log R)),
+        // or its linear twin; a miss → OTHER-or-null.
+        if (numEntryFor(uf, index, v)) |e| return e;
+        if (index != null and index.?.indexed) return if (index.?.other) |op| op.* else null;
+        for (uf.entries) |e| if (e.is_other) return e;
+        return null;
+    }
+    const s = switch (v) {
+        .str => |cs| std.mem.trimEnd(u8, cs, " "),
+        .num => return null, // a `$fmt` on a numeric value: leave to the default
+    };
+    // Indexed fast path (PERF-fmtscan): O(1) discrete lookup, precomputed
+    // OTHER. First-match (getOrPut kept the first duplicate), miss →
+    // OTHER-or-null, exactly like the linear scan below. Character keys
+    // match exactly — FUZZ never applies to them.
+    if (index != null and index.?.indexed) {
+        const fi = index.?;
+        if (fi.char_map.get(s)) |ep| return ep.*;
+        return if (fi.other) |op| op.* else null;
+    }
+    // ── linear fallback: char ranges, or index unavailable (OOM) ──
+    for (uf.entries) |e| {
+        if (e.is_other) continue;
+        const lo = std.mem.trimEnd(u8, e.skey, " ");
+        if (e.skey_hi.len == 0) {
+            if (std.mem.eql(u8, lo, s)) return e;
+        } else {
+            // Char range 'A'-'C' (GAP-fmtcharrange): bytewise lexical match
+            // on the trimmed value (SAS collating order); `<` excludes an
+            // endpoint exactly like the numeric range path.
+            // ponytail: a value with bytes < 0x20 sorts differently than
+            // SAS blank-padding — control chars never appear in codelists.
+            const hi = std.mem.trimEnd(u8, e.skey_hi, " ");
+            const lo_ok = if (e.lo_excl) std.mem.order(u8, s, lo) == .gt else std.mem.order(u8, s, lo) != .lt;
+            const hi_ok = if (e.hi_excl) std.mem.order(u8, s, hi) == .lt else std.mem.order(u8, s, hi) != .gt;
+            if (lo_ok and hi_ok) return e;
+        }
+    }
+    for (uf.entries) |e| if (e.is_other) return e; // catch-all
+    return null; // named format but no match/OTHER → default rendering
+}
+
+/// Model-owned VALUE definition and lookup index. Both reference the
+/// same arena as the CLASS dictionary. No session catalog is installed.
+pub const BoundValue = struct {
+    definition: UserFmt,
+    spec: Spec,
+    index: FmtIndex = .{},
+    fallback_width: usize = 0,
+
+    pub fn init(a: std.mem.Allocator, spec: Spec, uf: UserFmt) !*BoundValue {
+        const result = try a.create(BoundValue);
+        result.* = .{ .definition = uf, .spec = spec };
+        try buildOne(a, uf, &result.index);
+        result.fallback_width = if (spec.w != 0) spec.w else uf.default_w;
+        if (result.fallback_width == 0) {
+            for (uf.entries) |e| result.fallback_width = @max(result.fallback_width, e.label.len);
+        }
+        return result;
+    }
+
+    pub fn apply(self: *const BoundValue, a: std.mem.Allocator, v: Value) Error![]const u8 {
+        if (lookupValue(self.definition, &self.index, v)) |e| {
+            const w = if (self.spec.w == 0) self.definition.default_w else self.spec.w;
+            return renderChar(a, e.label, w);
+        }
+        return unmatchedValue(a, v, self.spec, self.fallback_width);
+    }
+};
+
+fn unmatchedValue(arena: std.mem.Allocator, v: Value, spec: Spec, w: usize) Error![]const u8 {
+    return switch (v) {
+        .str => |s| renderChar(arena, s, w),
+        .num => |x| blk: {
+            if (std.math.isNan(x) or spec.d > 0 or w == 0) break :blk renderNum(arena, x, w, spec.d, false, false, false);
+            break :blk justRight(arena, try bestNumW(arena, x, w), w);
+        },
+    };
 }
 
 /// Parse `<$>NAME<w>.<d>`. Tolerant: any missing piece defaults (name "", w 0,
@@ -2500,23 +2541,7 @@ fn applyNest(arena: std.mem.Allocator, v: Value, spec_text: []const u8, depth: u
         return renderNum(arena, valToNum(v), spec.w, spec.d, false, false, false);
     // A DEFINED user VALUE format whose value matched no range (and had no OTHER=)
     // is NOT unknown — SAS renders the raw value with no error (BUG-formatexclrange).
-    if (isUserFmtName(v, spec)) return switch (v) {
-        // QA-charfmtnomatch: a CHAR value under a defined char format with no
-        // matching key and no OTHER= renders the RAW VALUE (SAS) — the old
-        // renderNum path printed "." and silently blanked gen2 AEOUT (67 rows).
-        .str => |s| renderChar(arena, s, if (spec.w == 0) userFmtDefaultWidth(v, spec) else spec.w),
-        // NOTE-numfmtdefwidth: numeric twin of the CHAR path above — an unmatched
-        // numeric value with no explicit width right-justifies in the format's
-        // default (widest-label) width, the same source userFmtDefaultWidth feeds char.
-        // The value renders as BESTw. (BUG-fmtfuzz): 0.3 in a 2-column format
-        // is `.3`, not the rounded `0` of a w.0 render.
-        .num => blk: {
-            const x = valToNum(v);
-            const w = if (spec.w == 0) userFmtDefaultWidth(v, spec) else spec.w;
-            if (std.math.isNan(x) or spec.d > 0 or w == 0) break :blk renderNum(arena, x, w, spec.d, false, false, false);
-            break :blk justRight(arena, try bestNumW(arena, x, w), w);
-        },
-    };
+    if (isUserFmtName(v, spec)) return unmatchedValue(arena, v, spec, if (spec.w == 0) userFmtDefaultWidth(v, spec) else spec.w);
     // PERCENTNw.d, NUMXw.d and SSNw. (BUG-bestwidthless; SAS 9.4 runs).
     if (eqi(spec.name, "percentn")) return renderPercentN(arena, valToNum(v), spec.w, spec.d, true);
     if (eqi(spec.name, "numx")) return renderNumx(arena, valToNum(v), if (spec.w == 0) 12 else spec.w, spec.d);

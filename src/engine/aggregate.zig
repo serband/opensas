@@ -251,6 +251,7 @@ pub fn reduceWith(comptime State: type, budget: *Budget, io: std.Io, schema: []c
 pub const Plan = struct {
     projection: [2]usize,
     schema: [2]ct.ColSpec,
+    range: @import("../io.zig").ObservationRange = .{},
     filter: batch.Filter,
     max_batch: usize = 1024,
     columns: usize = 2,
@@ -277,6 +278,7 @@ pub const Plan = struct {
     pub fn execute(self: *const Plan, budget: *Budget, io: std.Io, source: batch.Source, sink: anytype) !Metrics {
         var scan = try batch.Scan.open(budget, source, .{ .columns = self.projection[0..self.columns], .schema = self.schema[0..self.columns] }, self.filter, self.max_batch);
         defer scan.batch.deinit();
+        scan.range = self.range;
 
         const Single = struct {
             target: @TypeOf(sink),
@@ -290,7 +292,7 @@ pub const Plan = struct {
         if (stats.selected != scan.selected) return error.IncompleteRead;
         stats.rows = scan.rows;
         stats.batches = scan.batches;
-        if (source.count()) |n| if (stats.rows != n) return error.IncompleteRead;
+        if (source.count()) |n| if (stats.rows != @min(n, self.range.last)) return error.IncompleteRead;
         return stats;
     }
 };

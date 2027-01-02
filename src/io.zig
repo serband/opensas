@@ -42,7 +42,7 @@ pub var global_obs: usize = std.math.maxInt(usize);
 
 /// True when a global OBS=/FIRSTOBS= bound is in effect (anything to apply).
 pub fn globalObsActive() bool {
-    return global_firstobs > 1 or global_obs != std.math.maxInt(usize);
+    return observationRange(&.{}).active();
 }
 
 // ── global MISSING=/LINESIZE=/PAGESIZE= system options ───────────────────────
@@ -1204,11 +1204,6 @@ pub fn readWindow(pdv: *Pdv, items: []const ast.InputItem, lines: []const []cons
 }
 
 /// GAP-inputarrayelem: evaluate an INPUT array-element subscript to the element
-/// var it names — per read, since a DO-loop index changes every iteration — or
-/// null for an out-of-range/missing/character index (PUT's array_elem parity:
-/// no read). The Evaluator wants pdv.diags; a standalone readList caller
-/// without one cannot eval → null (only hand-built unit-test items hit that).
-/// GAP-inputarrayelem: evaluate an INPUT array-element subscript to the element
 /// var it names — per read, since a DO-loop index changes every iteration. An
 /// out-of-range/missing/character subscript is a SAS execution ERROR that sets
 /// _ERROR_=1 and halts the step, mirroring the array-READ and assignment paths
@@ -1218,7 +1213,7 @@ pub fn readWindow(pdv: *Pdv, items: []const ast.InputItem, lines: []const []cons
 /// eval a subscript at all (only hand-built unit-test items hit that).
 fn resolveArrElem(pdv: *Pdv, item: ast.InputItem, ixe: *const ast.Expr) diag.Error![]const u8 {
     const d = pdv.diags orelse return error.ExecError;
-    var ev: eval.Evaluator = .{ .arena = pdv.arena, .pdv = pdv, .diags = d, .call_fn = &functions.dispatch };
+    var ev: eval.Evaluator = .{ .arena = pdv.value_arena orelse pdv.arena, .pdv = pdv, .diags = d, .call_fn = &functions.dispatch };
     const x = switch (try ev.eval(ixe)) {
         .num => |n| n,
         .str => std.math.nan(f64),
@@ -2098,6 +2093,15 @@ pub fn labelSidecar(a: std.mem.Allocator, ds: *const Dataset) diag.Error!?[]cons
         try appendCsvField(a, &buf, ty);
         try buf.append(a, '\n');
     }
+    for (ds.indexes.items) |idx| {
+        try buf.appendSlice(a, "*index,");
+        try appendCsvField(a, &buf, idx.name);
+        for (idx.columns) |name| {
+            try buf.append(a, ',');
+            try appendCsvField(a, &buf, name);
+        }
+        try buf.append(a, '\n');
+    }
     for (ds.columns.items) |c| {
         if (c.label == null and c.format == null and c.informat == null) continue;
         try appendCsvField(a, &buf, c.name);
@@ -2125,6 +2129,10 @@ pub fn applyLabelSidecar(a: std.mem.Allocator, ds: *Dataset, bytes: []const u8) 
         if (f.items.len < 2) continue;
         if (std.mem.eql(u8, f.items[0], "*")) { // F8: dataset-level label record
             if (f.items[1].len > 0) ds.label = try ds.arena.dupe(u8, f.items[1]);
+            continue;
+        }
+        if (std.mem.eql(u8, f.items[0], "*index")) {
+            if (f.items.len >= 3) try ds.addIndex(f.items[1], f.items[2..]);
             continue;
         }
         if (std.mem.eql(u8, f.items[0], "*type")) { // STAT-DATASET-001: data set TYPE=
@@ -2236,7 +2244,7 @@ pub fn buildVtable(a: std.mem.Allocator, names: []const []const u8, datasets: []
 /// ponytail: real DICTIONARY.MEMBERS also carries DBMS_MEMTYPE, ENGINE, INDEX
 /// and PATH (verified against live SAS 9.4M9's `describe table`). None of those
 /// are columns here: opensas keeps no per-libref engine record, has no
-/// index-creation support (PROC DATASETS ... INDEX CREATE is unimplemented),
+/// catalog of external SAS indexes,
 /// and WORK has no backing directory to report a PATH for — a column we cannot
 /// source truthfully for every row must not exist at all, or `select engine`
 /// would silently return blank instead of failing loud (GAP-dictmembers).
@@ -2751,37 +2759,71 @@ pub fn applyDatasetOptionsRefs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []c
     return applyDatasetOptionsObs(a, ds, opt_toks, diags, input, false, null, pdv_refs);
 }
 
-/// firstobs=/obs= slice: keep 1-based POSITIONS firstobs..obs of the rows AS
-/// THEY CURRENTLY STAND (i.e. after any WHERE filter already applied). INPUT
-/// only; on OUTPUT SAS ignores the range. Global `options firstobs=/obs=`
-/// supply the defaults. Split out of applyDatasetOptionsObs (BUG-wherestmtobsorder)
-/// so the DATA-step WHERE STATEMENT can filter BEFORE this counts positions —
-/// mirroring the where= OPTION, which already filters first within one call.
+/// Inclusive, one-based positions among WHERE matches. A dataset option
+/// replaces only its own default. FIRSTOBS=MAX requires a final count.
+pub const ObservationRange = struct {
+    first: usize = 1,
+    last: usize = std.math.maxInt(usize),
+
+    pub fn active(self: ObservationRange) bool {
+        return self.first > 1 or self.last != std.math.maxInt(usize);
+    }
+
+    pub fn bounds(self: ObservationRange, n: usize) struct { lo: usize, hi: usize } {
+        const hi = @min(self.last, n);
+        const start = if (self.first == std.math.maxInt(usize)) n -| 1 else self.first -| 1;
+        return .{ .lo = @min(start, hi), .hi = hi };
+    }
+
+    /// Streaming callers decline FIRSTOBS=MAX before opening an input.
+    pub fn accept(self: ObservationRange, matched: *usize) bool {
+        if (!self.active()) return true;
+        if (matched.* >= self.last) return false;
+        matched.* += 1;
+        return matched.* >= self.first;
+    }
+};
+
+pub fn observationRange(opt_toks: []const lex.Token) ObservationRange {
+    var range = ObservationRange{ .first = global_firstobs, .last = global_obs };
+    // Dataset option validation lives in applyDatasetOptionsObs. A column
+    // called OBS inside WHERE=(...) or RENAME=(...) is not an option.
+    var depth: usize = 0;
+    for (opt_toks, 0..) |tok, i| {
+        if (tok.tag == .lparen) depth += 1;
+        if (tok.tag == .rparen) depth -|= 1;
+        if (depth != 0 or tok.tag != .name or i + 2 >= opt_toks.len or opt_toks[i + 1].tag != .eq) continue;
+        const first = eqiTok(tok.text, "firstobs");
+        if (!first and !eqiTok(tok.text, "obs")) continue;
+        const parsed = parseObsValue(opt_toks, i + 2) orelse continue;
+        if (first) range.first = parsed.val else range.last = parsed.val;
+    }
+    return range;
+}
+
+/// Recognize a complete options list containing only valid row limits.
+/// Other options need the ordinary parser and its diagnostics.
+pub fn streamRange(opts: []const lex.Token) ?ObservationRange {
+    var i: usize = 0;
+    while (i < opts.len) {
+        if (i + 2 >= opts.len or opts[i].tag != .name or opts[i + 1].tag != .eq) return null;
+        const first = eqiTok(opts[i].text, "firstobs");
+        if (!first and !eqiTok(opts[i].text, "obs")) return null;
+        const parsed = parseObsValue(opts, i + 2) orelse return null;
+        if (first and parsed.val == 0) return null;
+        i += 2 + parsed.consumed;
+    }
+    return observationRange(opts);
+}
+
+/// Apply to input only, after WHERE and before a subsetting IF.
 pub fn applyObsSlice(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, input: bool, obs_out: ?*?[]const usize) diag.Error!void {
     if (!input) return;
-    var firstobs: usize = global_firstobs;
-    var last: usize = global_obs;
-    var i: usize = 0;
-    while (i + 2 < opt_toks.len) : (i += 1) {
-        if (opt_toks[i].tag == .name and opt_toks[i + 1].tag == .eq) {
-            // parseObsValue honours integers, the K/M/G suffix (`obs=2k` is
-            // 2048), MAX and MIN. A value it REJECTS (`obs=abc`, `firstobs=-1`)
-            // is not applied here and is diagnosed LOUD by the option walk in
-            // applyDatasetOptionsObs (BUG-dsobsvaluenovalidate) — this fn has
-            // no diags of its own (exec.zig calls it directly).
-            if (eqiTok(opt_toks[i].text, "firstobs")) {
-                if (parseObsValue(opt_toks, i + 2)) |pv| firstobs = pv.val;
-            } else if (eqiTok(opt_toks[i].text, "obs")) {
-                if (parseObsValue(opt_toks, i + 2)) |pv| last = pv.val;
-            }
-        }
-    }
-    if (firstobs > 1 or last != std.math.maxInt(usize)) {
-        const n = ds.rows.items.len;
-        // FIRSTOBS=MAX starts at the LAST observation (BUG-dsobsvaluenovalidate
-        // — it used to fall off the parse and silently return ALL rows).
-        const lo = @min(if (firstobs == std.math.maxInt(usize)) n -| 1 else if (firstobs > 0) firstobs - 1 else 0, n);
-        const hi = @min(last, n); // rows[lo..hi] = obs firstobs..obs (1-based)
+    const range = observationRange(opt_toks);
+    if (range.active()) {
+        const span = range.bounds(ds.rows.items.len);
+        const lo = span.lo;
+        const hi = span.hi;
         if (obs_out) |t| { // surviving range = source obs lo+1..hi (or a re-slice of the prior list)
             const kept = if (lo >= hi) 0 else hi - lo;
             const nl = try a.alloc(usize, kept);
@@ -2807,6 +2849,23 @@ pub fn applyObsSlice(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.T
 /// sub-selects the numbers an earlier FIRSTOBS= established. PROC PRINT reads
 /// the list for its Obs column; every other caller passes null.
 pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, diags: *diag.Diagnostics, input: bool, skip_obs_slice: bool, obs_out: ?*?[]const usize, pdv_refs: []const []const u8) diag.Error!void {
+    return applyOptions(a, ds, opt_toks, diags, input, skip_obs_slice, obs_out, pdv_refs, null);
+}
+
+/// Preserve the PDV names behind the projected columns. An output WHERE
+/// sees all original columns and their rename aliases before projection.
+pub const OutputProjection = struct {
+    names: [][]const u8,
+    predicate: ?*const ast.Expr = null,
+    filter: Pdv = undefined,
+    sources: []const []const u8 = &.{},
+
+    pub fn bind(self: *OutputProjection, a: std.mem.Allocator, ds: *Dataset, opts: []const lex.Token, diags: *diag.Diagnostics, refs: []const []const u8) diag.Error!void {
+        try applyOptions(a, ds, opts, diags, false, true, null, refs, self);
+    }
+};
+
+fn applyOptions(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, diags: *diag.Diagnostics, input: bool, skip_obs_slice: bool, obs_out: ?*?[]const usize, pdv_refs: []const []const u8, projection: ?*OutputProjection) diag.Error!void {
     // `where=(expr)` filters rows FIRST (BUG-whereobsorder): SAS applies WHERE
     // before firstobs=/obs= count POSITIONS within the WHERE-selected subset —
     // slicing first kept the wrong rows. The WHERE also runs while the original
@@ -2815,10 +2874,11 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
     // WHERE, so a WHERE that references the RENAMED (new) name must resolve —
     // pass the rename map so applyWhere also exposes each new name
     // (BUG-setwhererename).
+    var index_options: ?[]const lex.Token = null;
     var wr_old: std.ArrayList([]const u8) = .empty;
     var wr_new: std.ArrayList([]const u8) = .empty;
     try extractRenames(a, opt_toks, &wr_old, &wr_new);
-    try applyWhere(a, ds, opt_toks, wr_old.items, wr_new.items, diags, obs_out);
+    try applyWhere(a, ds, opt_toks, wr_old.items, wr_new.items, diags, obs_out, projection);
 
     // `firstobs=`/`obs=`: the observation range to read, counted as 1-based
     // POSITIONS WITHIN the WHERE-selected rows above (`obs=k` is the LAST
@@ -2862,7 +2922,12 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
         }
         const key = opt_toks[i].text;
         i += 2; // past `key =`
-        if (eqiTok(key, "keep")) {
+        if (!input and eqiTok(key, "index")) {
+            if (index_options != null) return diags.fail(error.ExecError, 0, "Repeated INDEX= option", .{});
+            const start = i;
+            skipOptionValue(opt_toks, &i);
+            index_options = opt_toks[start..i];
+        } else if (eqiTok(key, "keep")) {
             try collectNames(a, diags, opt_toks, &i, &keep);
         } else if (eqiTok(key, "drop")) {
             try collectNames(a, diags, opt_toks, &i, &drop);
@@ -3075,6 +3140,14 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
             // kept then dropped is dropped; keep= no longer disables drop=.
             mask[ci] = (keep.items.len == 0 or nameIn(keep.items, c.name)) and !nameIn(drop.items, c.name);
         }
+        if (projection) |p| {
+            var n: usize = 0;
+            for (mask, p.names) |retain, name| if (retain) {
+                p.names[n] = name;
+                n += 1;
+            };
+            p.names = p.names[0..n];
+        }
         try filterColumns(a, ds, mask);
     }
 
@@ -3113,6 +3186,40 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
         }
         ds.columns.items[ci].name = renamed;
     }
+    if (index_options) |opts| try declareIndexes(ds, opts, diags);
+}
+
+/// Bind after output projection and renaming. A simple index is named
+/// for its column. Composite indexes carry their own name and key order.
+fn declareIndexes(ds: *Dataset, opts: []const lex.Token, d: *diag.Diagnostics) diag.Error!void {
+    const wrapped = opts.len >= 3 and opts[0].tag == .lparen and opts[opts.len - 1].tag == .rparen;
+    const list = if (wrapped) opts[1 .. opts.len - 1] else opts;
+    if (list.len == 0) return d.fail(error.ExecError, 0, "Empty INDEX= declaration", .{});
+    var i: usize = 0;
+    while (i < list.len) {
+        if (list[i].tag != .name) return d.fail(error.ExecError, 0, "Expected index name in INDEX=", .{});
+        const name = list[i].text;
+        if (ds.findIndex(name) != null) return d.fail(error.ExecError, 0, "Duplicate index name {s}", .{name});
+        i += 1;
+        var fields: std.ArrayList([]const u8) = .empty;
+        if (i < list.len and list[i].tag == .eq) {
+            i += 1;
+            if (i >= list.len or list[i].tag != .lparen or ds.indexOf(name) != null)
+                return d.fail(error.ExecError, 0, "Invalid composite index {s}", .{name});
+            i += 1;
+            while (i < list.len and list[i].tag == .name) : (i += 1) {
+                for (fields.items) |prev| if (eqiTok(prev, list[i].text))
+                    return d.fail(error.ExecError, 0, "Duplicate column in index {s}", .{name});
+                try fields.append(ds.arena, list[i].text);
+            }
+            if (fields.items.len < 2 or i >= list.len or list[i].tag != .rparen)
+                return d.fail(error.ExecError, 0, "Invalid composite index {s}", .{name});
+            i += 1;
+        } else try fields.append(ds.arena, name);
+        for (fields.items) |col| if (ds.indexOf(col) == null)
+            return d.fail(error.ExecError, 0, "Variable {s} in INDEX= does not exist in {s}", .{ col, ds.name });
+        try ds.addIndex(name, fields.items);
+    }
 }
 
 /// Report every `names` entry that resolves to no column of `ds` — the "never
@@ -3145,7 +3252,7 @@ fn isPrefixPattern(name: []const u8) bool {
 /// throwaway, the diags and call_fn must be REAL — a local sink with no
 /// dispatch made `where=(upcase(x)="Y")` silently misfilter (function →
 /// unsupported → missing, error invisible; fail-loud violated).
-fn applyWhere(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, rn_old: []const []const u8, rn_new: []const []const u8, diags: *diag.Diagnostics, obs_out: ?*?[]const usize) !void {
+fn applyWhere(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, rn_old: []const []const u8, rn_new: []const []const u8, diags: *diag.Diagnostics, obs_out: ?*?[]const usize, projection: ?*OutputProjection) !void {
     const wtoks = try extractWhere(a, opt_toks) orelse return;
 
     // Desugar SQL-style infix predicates (IS [NOT] NULL/MISSING, BETWEEN, LIKE,
@@ -3172,6 +3279,24 @@ fn applyWhere(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, r
     if (!whereVarOnDataset(cond, ds, rn_new, diags)) {
         ds.rows = .empty;
         if (obs_out) |t| t.* = &.{};
+        return;
+    }
+
+    if (projection) |p| {
+        p.predicate = cond;
+        p.filter = Pdv.init(a);
+        const sources = try a.alloc([]const u8, ds.columns.items.len + rn_new.len);
+        for (ds.columns.items, p.names) |col, name| {
+            const slot = try p.filter.define(col.name, col.type);
+            if (col.len) |len| p.filter.vars.items[slot].len = len;
+            sources[slot] = name;
+            for (rn_old, rn_new) |old, new| if (eqiTok(old, col.name)) {
+                const alias = try p.filter.define(new, col.type);
+                if (col.len) |len| p.filter.vars.items[alias].len = len;
+                sources[alias] = name;
+            };
+        }
+        p.sources = sources[0..p.filter.vars.items.len];
         return;
     }
 

@@ -25,6 +25,7 @@ pub const Key = sort_mod.SortKey;
 pub const InputFormat = enum { sas7bdat, xpt };
 
 pub const Plan = struct {
+    range: @import("../io.zig").ObservationRange = .{},
     input_path: []const u8,
     output_path: []const u8,
     pending: ?*destination.Pending = null,
@@ -36,6 +37,7 @@ pub const Plan = struct {
     linguistic: bool = false,
     nodupkey: bool = false,
     noduprec: bool = false,
+    parallel: bool = false,
     memory_limit: usize,
     input_format: InputFormat = .sas7bdat,
 };
@@ -45,6 +47,8 @@ pub const Result = struct {
     rows_out: usize = 0,
     rows_in: usize = 0,
     runs_created: usize = 0,
+    parallel_runs: usize = 0,
+    worker_bytes: usize = 0,
     merge_passes: usize = 0,
     duplicates_dropped: usize = 0,
     pool_stats: bp_mod.Stats = .{},
@@ -171,6 +175,7 @@ pub fn execute(budget: *Budget, io: std.Io, reader: *Reader, plan: Plan) !Result
 
     var scan = try batch.Scan.open(budget, source, .{ .columns = plan.input_projection, .schema = schema, .preserve_padding = true }, .all, 1024);
     defer scan.batch.deinit();
+    scan.range = plan.range;
     const offsets = try allocator.alloc(usize, ncols);
     defer allocator.free(offsets);
     var offset: usize = 0;
@@ -194,6 +199,7 @@ pub fn execute(budget: *Budget, io: std.Io, reader: *Reader, plan: Plan) !Result
         .keys = plan.keys,
         .linguistic = plan.linguistic,
         .nodupkey = plan.nodupkey and !plan.noduprec,
+        .parallel = plan.parallel,
     });
     const stats = sorted.stats;
     // Windows requires closing the input before an in-place replacement.
@@ -207,6 +213,8 @@ pub fn execute(budget: *Budget, io: std.Io, reader: *Reader, plan: Plan) !Result
         .rows_in = stats.rows_in,
         .rows_out = output.count,
         .runs_created = stats.runs_created,
+        .parallel_runs = stats.parallel_runs,
+        .worker_bytes = stats.worker_bytes,
         .merge_passes = stats.merge_passes,
         .duplicates_dropped = stats.rows_in - output.count,
         .pool_stats = sorted.pool,

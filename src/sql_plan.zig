@@ -203,6 +203,7 @@ pub const Plan = struct {
     note_hidden: bool = false,
     out: *Dataset,
     fields: std.ArrayList(*const Expr) = .empty,
+    range: sas.io.ObservationRange = .{},
     predicate: ?*const Expr = null,
     group: ?*Group = null,
     probes: []Probe = &.{},
@@ -868,7 +869,7 @@ pub const Prepared = struct {
         if (stages[0].scan) |scan| {
             stats.rows = scan.rows;
             stats.batches = scan.batches;
-            if (stats.rows != sources[0].count()) return error.IncompleteRead;
+            if (rows.matched != self.range.last and stats.rows != sources[0].count()) return error.IncompleteRead;
         }
         stats.output = writer.rows_written;
         if (stats.group) |group| {
@@ -936,6 +937,7 @@ pub const QueryRows = struct {
     base: usize = 0,
     depth: usize = 0,
     pending: bool = false,
+    matched: usize = 0,
     emitted: usize = 0,
     diagnostic_start: usize = 0,
 
@@ -1050,17 +1052,19 @@ pub const QueryRows = struct {
         self.base = 0;
         self.depth = 0;
         self.pending = false;
+        self.matched = 0;
         self.emitted = 0;
         for (self.stages) |*stage| stage.reset();
     }
 
     pub fn finishIfExhausted(self: *QueryRows) !bool {
         if (self.pending) return false;
-        while (try self.candidate()) {
+        while (self.matched < self.plan.range.last and try self.candidate()) {
             _ = self.scratch.reset(.retain_capacity);
             for (self.plan.probes) |*probe| if (probe.filter) try probe.apply(&self.ev);
             if (self.plan.calc_where) try self.plan.evaluateAliases(&self.ev);
             if (self.plan.predicate) |where| if (!(try self.ev.eval(where)).whereTruthy()) continue;
+            if (!self.plan.range.accept(&self.matched)) continue;
             for (self.plan.probes) |*probe| if (!probe.filter and !probe.late and probe.on_side == null) try probe.apply(&self.ev);
             if (!self.plan.calc_where and self.plan.calculated.items.len != 0) try self.plan.evaluateAliases(&self.ev);
             if (self.plan.row_having) |h| if (!(try self.ev.eval(h)).truthy()) continue;

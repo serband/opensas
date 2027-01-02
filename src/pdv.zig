@@ -164,6 +164,8 @@ pub const Var = struct {
     // (BUG-pdvcompilevars); the first runtime write corrects the type and
     // clears this, so executed paths keep exact runtime typing.
     guessed: bool = false,
+    // Anonymous ARRAY cells participate in retention but never variable lists.
+    array_temp: bool = false,
     // The over-cap char-length ERROR (max_char_len) fires ONCE per var, not
     // per row — loadRow writes by slot on every row of every source.
     len_err_reported: bool = false,

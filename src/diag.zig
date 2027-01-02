@@ -229,6 +229,14 @@ pub const Diagnostics = struct {
         if (buf.items.len > self.put_done) try self.putText(buf.items[self.put_done..]);
     }
 
+    /// A row-level message can occur on every failed random read. Deliver
+    /// it in log order without accumulating one permanent entry per probe.
+    pub fn rowLog(self: *Diagnostics, line: []const u8) Error!void {
+        try self.drainPut();
+        try self.putText(line);
+        if (self.delivery) |output| if (output.log.failure != null) return error.ExecError;
+    }
+
     fn putText(self: *Diagnostics, text: []const u8) error{OutOfMemory}!void {
         const output = self.delivery orelse return self.appendPlain(text);
         const pending = if (self.taken < self.list.items.len) try self.renderFrom(self.taken) else "";

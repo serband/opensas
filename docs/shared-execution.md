@@ -1,7 +1,7 @@
 # Shared batch execution
 
 With MEMSIZE set, the CLI first checks which steps can operate on files
-directly. Eligible SET steps, SORT, SUMMARY, MEANS and SQL share a batch
+directly. Eligible SET, MERGE and UPDATE steps, SORT, SUMMARY, MEANS and SQL share a batch
 scanner. External INPUT uses a sequential record reader. Both routes use
 the same memory budget. Each step releases its resources before the
 next one runs. Permanent files remain usable by later programs. Eligible
@@ -47,6 +47,31 @@ missing keys participate and asks the existing MEANS code to produce an
 empty output descriptor. The engine receives column positions, a filter
 and an output consumer.
 
+### Parallel run sorting
+
+[PROC SORT with THREADS](out-of-core-sort.md#opting-into-parallel-sorting)
+opts into two-way sorting on the native packed path. The calling thread
+owns the [budget](../src/engine/budget.zig), file handles, scans, spill
+buffers, output and diagnostics. It charges the helper's requested stack,
+signal stack allowance and control structure to the enclosing budgets
+before starting the thread. The check leaves room for the writer's page.
+A tight budget retains the original serial run size. The charge is part of
+the reported operator peak. OS and runtime overhead still affect process RSS.
+
+[The helper](../src/engine/run_sort.zig) reads immutable rows and sorts
+only its half of the index array. The coordinator sorts the other half.
+Both parts drain in stable order directly to the run writer or final sink,
+without another array of indices. The same helper handles subsequent full
+runs. Each handoff finishes before the buffer is reused. On cancellation
+the coordinator waits for the active sort to finish, joins the helper and
+releases its reservation before freeing the borrowed buffers.
+
+The [disk merge](../src/engine/external_sort.zig) starts after worker
+shutdown. Its queue, pages, row heads and duplicate comparison buffer use
+the same operator allocator. Scanning, merging and publication stay serial.
+SQL, statistical procedures and the resident Dataset bridge continue to
+request serial ordering. See [the checks](engine-testing.md#parallel-sort-checks).
+
 ## External text files
 
 An eligible DATA step opens the file only after the executor has checked
@@ -83,9 +108,8 @@ LRECL as the logical length. Fixed fields can read virtual blanks.
 A reference to `_INFILE_` materializes a padded image in per-row scratch.
 PAD combined with DSD, an explicit delimiter or LINESIZE stays on
 the ordinary route. Held records, record pointers, multiple INPUT
-statements, arrays and mixed SET
-and INPUT steps stay on the ordinary route. The strict switch below can
-reject those steps before opening the input. A record buffer too large
+statements and mixed SET and INPUT steps stay on the ordinary route.
+The strict switch below can reject those steps before opening the input. A record buffer too large
 for MEMSIZE raises an error. Session metadata, listings and diagnostic
 logs can use additional memory.
 
@@ -140,6 +164,426 @@ alongside the compatibility changes in
    outputs on every exit. A published WORK file belongs to the member.
    Each OPEN pins its member, including when TYPE= overrides the type
    for that handle. CLOSE releases that reader's row buffers.
+
+### Concatenated SET
+
+```sas
+options memsize=256k;
+data combined;
+  length tag $7;
+  physical=n;
+  set left(in=a) o.right(in=b firstobs=2) left(in=c obs=1) end=last nobs=n;
+  source=a+2*b+3*c;
+run;
+```
+
+A single SET can list WORK and native members, including repeats.
+The [planner](../src/main.zig) binds every descriptor before the
+[executor](../src/exec.zig) compiles the program data vector (PDV).
+The first definition fixes the character width, even for an empty
+input. NOBS= counts every occurrence before WHERE and observation
+limits. It is available before the read. Assignments and simple PUT
+statements before SET also run on the final attempt to read past EOF.
+
+The [adapter](../src/engine/stream_step.zig) scans one member at a time.
+It restarts WHERE and the observation range for each occurrence. A row
+carries its source position through lookahead so trailing empty inputs
+do not hide END=. On a change of source, the executor resets the input
+variables and updates IN= flags. A flag shared by several inputs is true
+for any of them. RETAIN and LAG keep their state across the change.
+
+Each distinct native input keeps its open handle and metadata until
+completion. Only the active reader needs a page, decoded row and batch.
+The number of open files and schema storage still grow with the input
+list. With `OPENSAS_PLAN=1`, `scan=concat` reports the maximum input
+column count and totals for rows, selections and batches. A later read
+error discards staged output. BY with several inputs needs interleaving,
+so strict mode declines it. See the [tests](engine-testing.md#concatenated-set-checks).
+
+### Ordered match-merge
+
+```sas
+options memsize=256k;
+data combined;
+  merge left(in=a) o.right(in=b) end=done;
+  by account descending period;
+  if a and b;
+run;
+```
+
+The [DATA step executor](../src/exec.zig) uses the same merge rules
+for resident rows and [bounded reads](../src/engine/stream_step.zig).
+Each input has its own cursor, including repeated mentions of one file.
+WHERE and per-input FIRSTOBS= and OBS= run before matching. The next
+BY key is the lowest pending tuple in the specified order. Character
+keys use the width of the merged variable. The driver reads one row from
+each matching input in statement order. Later reads overwrite common
+columns, including missing values. A key present twice on the left and
+three times on the right produces three iterations before subsetting.
+
+The program data vector holds the last values for a shorter input until
+the key changes. An assignment to a held column or IN= flag persists
+until another read sets it or the next group clears it. FIRST. and LAST.
+propagate from the first differing key component. END= marks the final
+read across all inputs. A note at step end identifies repeated keys on
+more than one input in the same group.
+
+### Positional MERGE
+
+```sas
+options memsize=128k;
+data paired;
+  merge left(in=a) o.right(in=b) end=done;
+  both = a and b;
+run;
+```
+
+Without BY the same driver pairs the first qualifying row of each
+input, then the second, and continues until every input is exhausted.
+No sort is needed. WHERE, FIRSTOBS= and OBS= apply to each input before
+pairing. Each iteration clears the input columns and IN= flags, then
+loads one observation from each live input in statement order. A later
+read can overwrite a shared column with a blank. An exhausted input
+leaves its own columns missing and no longer overwrites shared columns.
+END= marks the last pair, even when only one input has a row left.
+
+### Memory and eligibility for both MERGE forms
+
+With `OPENSAS_PLAN=1`, `scan=merge` reports aggregate input rows,
+selected rows and batches before the output count. MEMSIZE covers the
+simultaneously open batches, native pages, row scratch and staged writer.
+The number and width of inputs affect memory needs. Duplicate-run length
+does not require an additional buffer. Each native occurrence also needs
+a file handle. Session descriptors, diagnostic logs and pre-existing
+resident inputs remain separate from the operator budget.
+
+Bounded execution requires one unconditional MERGE of named WORK or
+native tables. With BY, every input must have the specified keys in
+order. A missing key column, NOTSORTED or a backward key fails the
+step before publication. Dataset options beyond IN=, FIRSTOBS= and OBS=
+and multiple input statements remain outside this route. See the
+[ordered](engine-testing.md#ordered-match-merge-checks) and
+[positional](engine-testing.md#positional-merge-checks) checks.
+
+### Ordered UPDATE
+
+```sas
+options memsize=128k;
+data revised;
+  update o.master(in=old) changes(in=hit) end=done;
+  by account descending period;
+  added = hit and not old;
+run;
+```
+
+The [shared executor](../src/exec.zig) reads two ordered inputs, a master
+and a transaction member. It uses the same independent cursors and BY
+comparisons as MERGE. Each cursor holds one pending observation. WHERE
+and the input limits apply separately before matching. Either member can
+be WORK or an unloaded native file. They can also be different ranges of
+the same member. The trace reports `scan=update` with the combined input
+counts and the actual rows written.
+
+A master with no changes passes through. A transaction key absent from
+the master starts a new observation. For a matching key the driver loads
+the first master once and applies each change in order. The DATA step
+runs after **each transaction**. Assignments to input columns carry into
+the next transaction, and the step checks for cancellation between reads.
+The implicit write waits for the last transaction on that observation.
+Explicit OUTPUT writes at its statement, so a program can capture every
+intermediate value. Additional masters with the same key pass through
+separately with a warning and `_ERROR_=1`.
+
+For example, a transaction sets X to 7 and the next one supplies a plain
+missing. With `x=x+100;` after UPDATE, X reaches 107 and then 207. Only
+207 is written automatically. FIRST. and LAST. reflect the ordered reads
+at each BY level. END= marks the final read across both members.
+
+| Transaction value | Default MISSINGCHECK | NOMISSINGCHECK |
+| --- | --- | --- |
+| Plain numeric missing or blank character value | Keep the current value | Replace with missing |
+| Numeric `._` or character `_` followed only by padding | Clear to plain missing or blank | Keep the literal replacement |
+| Numeric `.A` through `.Z` | Store the special missing code | Store the special missing code |
+| Other values | Replace the current value | Replace the current value |
+
+A bare PUT before the read establishes an undeclared variable as
+numeric. Declare a character field before referencing it there, for
+example with `length tag $8;`.
+
+The bounded route requires one unconditional UPDATE with two named
+members. Supported input options are IN=, FIRSTOBS= and OBS=. BY is
+required, each key must exist on both inputs, and NOTSORTED is invalid.
+A backward key, read failure, cancellation or insufficient memory aborts
+the staged result. This DATA step produces a new table. SQL UPDATE and
+in-place MODIFY have separate execution rules.
+See the [SAS and resource checks](engine-testing.md#ordered-update-checks).
+
+### Direct SET access
+
+Declare an index on a DATA output, then supply its key columns in the
+program data vector before the lookup. Here the first two reads retrieve
+20 and 21. The third read exhausts the key and the fourth restarts it.
+
+```sas
+data prices(index=(id));
+  id=2; price=20; output;
+  price=21; output;
+run;
+options memsize=256k;
+data _null_;
+  do i=1 to 4;
+    id=2;
+    restart=(i=4);
+    set prices key=id keyreset=restart;
+    if _iorc_=0 then put price;
+    else _error_=0;
+  end;
+  stop;
+run;
+data _null_;
+  do p=n to 1 by -1;
+    set prices point=p nobs=n;
+    put p price;
+  end;
+  stop;
+run;
+```
+
+- `POINT=` counts physical observations from one across the named
+  sources. FIRSTOBS= and OBS= do not renumber them. A WORK file uses a
+  fixed-width positional read. Native files reuse the current page and
+  seek by the page layout learned during metadata inspection. On an
+  irregular layout the reader skips whole pages by their row counts.
+  Invalid positions set `_ERROR_` and preserve the previous input flag.
+- `KEY=` uses one member and a simple or composite index, for example
+  `index=(id pair=(region id))`. WORK retains the definition in the
+  descriptor. For a permanent member keep the OpenSAS `.labels` file
+  beside the data. Each bounded step builds the ordered SQL join index
+  on its first probe. The index spills when needed. Ordinary execution
+  and WebAssembly sort row positions over the resident table.
+- Unchanged keys advance in input order. A changed key, nonzero
+  `KEYRESET=` or `/ UNIQUE` starts a new search. The reset flag returns
+  to zero after each attempt. A miss leaves the last payload available,
+  clears IN= and sets `_IORC_=1230015` and `_ERROR_=1`. Check the status
+  before using the payload. `/ UNIQUE` controls lookup position only.
+- A preceding sequential SET can drive one direct SET, including a
+  conditional lookup. Each input has an independent reader even if the
+  same member occurs twice. Without a driver, include STOP and explicitly
+  OUTPUT rows for POINT=. A direct loop without a driver needs a final
+  STOP for bounded execution. A failed read does not indicate normal
+  sequential EOF. The interpreter guards against endlessly rereading
+  the same position across implicit passes.
+- Bounded direct reads exclude BY, WHERE, multiple lookup statements
+  and END= on the lookup. For KEY= the only supported input option is
+  IN=. A missing named index is an error. OpenSAS does not import SAS
+  index files, create indexes through PROC DATASETS or SQL, enforce
+  unique constraints, or implement MODIFY KEY=.
+
+With `OPENSAS_PLAN=1`, look for `scan=point` or `scan=key` and the
+`OPENSAS_DIRECT` probe count, hits and index bytes written. See the
+[direct SET checks](engine-testing.md#direct-set-checks).
+
+### Multiple DATA outputs
+
+One DATA program can route each observation to several WORK and permanent
+tables in a single pass. Each destination has its own columns, filter and
+writer. For example, the following step writes all three IDs to `audit`,
+two observations to `large` and a zero-row table named `missing`.
+
+```sas
+options memsize=128k;
+data audit(keep=id x) large(keep=id x rename=(x=amount)) missing(keep=id);
+  do id=1 to 3;
+    x=10*id;
+    output audit;
+    if x>=20 then output large;
+    if x=. then output missing;
+  end;
+run;
+```
+
+- Each OUTPUT saves the current values immediately. A subsequent assignment,
+  DELETE or STOP leaves earlier writes intact. Repeating a name writes
+  another copy. An unqualified OUTPUT writes to every destination.
+- Any explicit OUTPUT disables automatic output for the whole step.
+  Without one, the executor writes to all destinations at the usual
+  automatic output point. It checks even unreachable OUTPUT names against
+  the DATA statement. `work.a` and `a` refer to the same WORK member.
+- Statement-level KEEP, DROP and RENAME affect all descriptors. Each
+  destination then applies its own options. For example,
+  `rename=(x=amount) where=(amount>15)` tests the renamed column.
+  SYSLAST and SYSNOBS describe the final declared table, even when empty.
+
+The bounded plan accepts supported sequential and direct SET, MERGE,
+UPDATE, external INPUT, simple inline cards and fixed-width generated
+rows. The same executor handles IF, SELECT, loops and OUTPUT. All
+destinations must qualify before processing starts. Each WORK buffer
+can spill independently. The tables share the remaining space for
+unpacking resident rows. Native writers share one scratch row. Session
+descriptors and the source program, including inline cards, remain in RAM.
+Explicit encryption options and unsupported expressions or inputs keep
+the step on the ordinary path. Strict mode rejects such a step.
+
+The engine prepares all results before replacing any target. A failure
+during reading or staging discards the pending results. For permanent
+tables it keeps the old data, labels and CSV files until all installations
+succeed. On a reported failure it restores changes in reverse order
+before returning the error. If the filesystem refuses restoration, the
+engine reports that separately and retains the affected backup. Concurrent
+readers can see intermediate changes. A process crash can interrupt the
+replacement. WORK catalog updates occur after permanent publication.
+
+With `OPENSAS_PLAN=1`, look for `sink=multiple` and an `OPENSAS_OUTPUT`
+line per destination with its row and column counts. See the
+[multiple DATA output checks](engine-testing.md#multiple-data-output-checks).
+
+### DATA arrays and loops
+
+An array over named variables reads and updates the current observation.
+A `_TEMPORARY_` array carries its values into subsequent observations.
+This example produces running totals of 3, 7 and 16. Both accumulators
+survive input batch changes and neither becomes an output column.
+
+```sas
+data readings;
+input x1 x2;
+datalines;
+1 2
+4 .
+3 6
+;
+run;
+options memsize=256k;
+data totals(keep=total);
+  set readings;
+  array x[*] x1-x2;
+  array acc[0:1] _temporary_ (0 0);
+  do i=1 to dim(x);
+    acc[i-1]=sum(acc[i-1],x[i]);
+  end;
+  total=sum(of acc[*]);
+run;
+data _null_; set totals; put total; run;
+```
+
+The ordered executor handles numeric and character elements, signed
+lower bounds, multidimensional indexing and the existing DO forms.
+It checks each dimension before computing the element position. An
+invalid index stops the step and discards staged output. A DO loop can
+generate rows or update each row after the input driver advances.
+Temporary elements stay out of special variable lists, `PUT _ALL_` and
+output descriptors. Giving even one initial value retains the entire
+array, with a warning when fewer values than elements were provided.
+
+Input and output tables can exceed RAM. The expanded program, array
+elements, live character values and current buffers must fit the step
+budget. A loop reuses expression storage while preserving live values.
+Source text, session metadata and diagnostics can use additional memory.
+A fixed array that is too large for MEMSIZE fails before consuming a
+one-shot input. Array elements themselves do not spill.
+
+The same expression and input restrictions apply as for other ordered
+steps. INPUT can target an element using a preceding field as its index.
+It still requires one unconditional top-level INPUT. For multidimensional
+arrays or explicit non-unit lower bounds, use a constant dimension number
+in DIM, LBOUND and HBOUND. DO OVER requires a one-dimensional declaration
+with explicit nonnegative bounds. See the [array checks](engine-testing.md#data-array-checks).
+
+### Observation limits and ODS
+
+`FIRSTOBS=2 OBS=4` reads the second through fourth matching observations.
+[The range](../src/io.zig) is inclusive. An input option replaces only the
+corresponding session default. In a SET step the WHERE expression runs
+first, followed by the range, BY lookahead and the step body. A subsetting
+IF therefore sees the limited stream. NOBS= still describes the source.
+INFILE counts physical records and honors an explicit FIRSTOBS=1.
+
+Eligible single-input SQL counts WHERE matches before grouping, HAVING,
+ordering or DISTINCT. The count restarts on a replay. Plain SORT and
+silent NWAY SUMMARY or MEANS limit their input before ordering or
+excluding observations with missing CLASS values. SET, single-source
+FROM and NWAY DATA= can take simple OBS= and FIRSTOBS= lists. SORT also
+allows its existing input projections. The batch reader may prefetch
+the rest of the last batch. OBS=0 needs no input batch and still permits
+an empty table with a descriptor.
+
+With MEMSIZE set, `OPENSAS_PLAN=1` reports `op` and `reason` on a refusal.
+The ordinary route can load the full input. `OPENSAS_REQUIRE_ENGINE=1`
+rejects the step before ordinary loading or publication.
+
+| Reason | Boundary |
+| --- | --- |
+| `firstobs_max` | Identifying the final match needs a count before selection. |
+| `observation_limits_join`, `observation_limits_subquery`, `observation_limits_set` | The plan has multiple input scopes with active limits. |
+| `set_options`, `sql_input_options`, `summary_options`, `sort_input_options` | The input options exceed that plan's supported list. |
+| `sort_where`, `summary_where` | The procedure needs a WHERE statement evaluated before the range. |
+| `resident_sort` | A resident WORK member goes through ordinary dispatch to the in-memory sort. |
+| `ods_output`, `ods_trace` | Capture outside the single Summary request below, or tracing that needs ordinary object metadata. |
+| `ods_summary_syntax` | The procedure has other statements, options or statistics, or does not produce a printed Summary object. |
+| `ods_summary_schema` | The request needs ordinary variable resolution, such as a formatted CLASS key. |
+| `ods_filtered_statements` | Several SQL statements share one filtered listing scope. |
+
+One-use ODS SELECT and EXCLUDE lists expire after a procedure, even
+when the procedure writes only a table. PERSIST and EXCLUDE ALL
+remain active until changed. A DATA step does not consume a pending
+procedure request. See [the checks](engine-testing.md#session-settings).
+
+### Saving a Summary table
+
+This example prints a report and saves the same statistics in a table.
+The input is ordered by year. Each year and region has one output row.
+The columns include year, region, NObs, amount_N, amount_Mean, amount_Median
+and amount_P95.
+
+```sas
+ods output Summary=work.totals;
+proc means data=work.sales n mean median p95;
+  by year;
+  class region;
+  var amount;
+  weight exposure;
+run;
+ods output close;
+```
+
+MEANS produces this object by default. For SUMMARY, request PRINT.
+NOPRINT suppresses object creation. ODS SELECT and EXCLUDE control the
+listing independently of capture. Use ODS EXCLUDE ALL only when the report
+should be hidden. Restore it with ODS EXCLUDE NONE. An empty input or an
+absent object leaves an existing target intact and produces a warning.
+
+With MEMSIZE set, [the plan](../src/ods_plan.zig) accepts a visible report
+with or without a single Summary destination. It needs an explicit DATA=
+source, simple row limits and numeric analysis variables. BY supports
+DESCENDING and NOTSORTED. Plain CLASS keys can use MISSING, NONOBS and NWAY.
+WEIGHT, EXCLNPWGT, FREQ and VARDEF apply to each group. Frequency counts
+contribute directly without creating duplicate rows.
+
+The default statistics and explicit N, NMISS, SUM, MEAN, STD, MIN, MAX,
+VAR, STDERR, RANGE, SUMWGT, CSS, USS, CV, T, PROBT, LCLM and UCLM are
+eligible. Fixed percentiles P1, P5, P10, P20, P25, P30, P40, P50, P60,
+P70, P75, P80, P90, P95 and P99 use the default empirical definition.
+Q1, MEDIAN, Q3 and QRANGE use the same ranks. MAXDEC affects display.
+
+Overall moments use one [accumulator](../src/stat/stat_aggregate.zig)
+per variable. Grouped moments use the [shared reducer](../src/engine/aggregate.zig)
+with sorted replay when the hash table fills. Percentiles use an external
+ordering by group, variable and value. A reusable scratch file holds the
+current distribution when its distinct values exceed the buffer.
+Only positive weights contribute to the ranks.
+
+The [listing writer](../src/ods_report.zig) measures each BY group's
+column widths on the reduced rows and replays one panel at a time.
+It can stage long reports on disk before delivery. A capture writes the
+[typed rows](../src/stat/ods_summary.zig) to WORK or a staged native
+member. OPENSAS_PLAN reports `op=ods` for capture or `op=report` for
+the listing alone, plus the grouping strategy.
+
+WHERE statements, formatted CLASS keys, WAYS, custom CLASS order, TRACE
+and simultaneous OUTPUT OUT= and ODS capture still use ordinary execution.
+This can load the entire input. Use `OPENSAS_REQUIRE_ENGINE=1` with MEMSIZE
+to refuse unsupported combinations before loading. See the
+[reference and replay checks](engine-testing.md#summary-capture).
 
 ### Storage failure handling
 
@@ -403,12 +847,15 @@ two totals stay in memory. East sums to 250,000 and West to 245,000.
   the buffer. At installation even a short table can go to disk if its
   [expanded cells](#wide-rows-and-schemas) would exceed the allowance.
   The descriptor, including names, lengths and formats, stays in RAM.
-- Supported producers include a single plain SET, external INPUT, eligible SORT and the
+- Supported producers include sequential, concatenated and direct SET,
+  both MERGE forms, ordered UPDATE, external INPUT, eligible SORT and the
   grouped plans below. A single simple WORK output generated by DO loops
   or input cards can also use the same storage when the schema has fixed
-  widths. That interpreter path budgets the output buffer only. Multiple
-  outputs, undefined character widths, complex input options and explicit
-  WORK libref assignments can keep a job on the ordinary path.
+  widths. That interpreter path budgets the output buffer only.
+  [Multiple DATA outputs](#multiple-data-outputs) can mix memory WORK,
+  disk WORK and native tables. Undefined character widths, complex input
+  options and explicit WORK libref assignments can keep a job on the
+  ordinary path.
 - The engine scans a WORK file in batches. OPEN cursors use independent
   positional reads. CONTENTS can read counts and column information from
   the descriptor. Consumers requiring an ordinary observation list can
@@ -896,7 +1343,7 @@ comparisons can still take quadratic time.
   indexes can exhaust a small budget even with spill available.
 - The native file is published last, after [staging its companions](#storage-failure-handling).
   An unsupported shape, formatted CLASS,
-  active ODS requests, OBS restrictions or other ineligible inputs use the
+  unsupported ODS or observation settings and other ineligible inputs use the
   ordinary interpreter, which can materialize data. An execution error
   after selecting a plan does not trigger an unbounded retry.
 
@@ -908,7 +1355,8 @@ queries and measuring fixed workloads. The individual probes below help
 isolate a failure.
 
 With MEMSIZE set, `OPENSAS_PLAN=1` traces eligible plans to stderr.
-For DATA, `selected` counts observations passing WHERE and `output` counts
+For DATA, `selected` counts observations passing WHERE and the input range.
+The `output` field counts
 writes, including repeated OUTPUT statements. For SORT, `scan=memory`
 identifies a materialized table. Its output count precedes the procedure's
 separate duplicate handling. Native SORT reports the final output count.
@@ -916,7 +1364,8 @@ separate duplicate handling. Native SORT reports the final output count.
 For grouped SQL, MEANS or SUMMARY the trace includes the grouping strategy.
 It reports source, projection size, filter, batch count,
 rows, groups, peak accounted bytes, sort runs and logical spill I/O. A
-declined plan reports `fallback=ordinary` and a reason. `replayed` records
+declined plan reports `fallback=ordinary` or `declined=strict` with a reason.
+The `replayed` field records
 how many input rows the first scan read before switching strategies.
 The final row and batch counters describe the successful pass.
 

@@ -55,6 +55,12 @@ pub const Writer = struct {
         }
     }
 
+    /// Pack a typed result into caller-owned scratch reused for each row.
+    pub fn writeValues(self: *Writer, ds: *const Dataset, cells: []const @import("../value.zig").Value, scratch: []u8) !void {
+        try work.packValues(ds, cells, scratch);
+        try self.writeRawRow(scratch);
+    }
+
     pub fn writeRawRow(self: *Writer, raw: []const u8) !void {
         if (raw.len != self.width) return error.SchemaMismatch;
         if (self.disk) |*w| {

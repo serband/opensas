@@ -580,6 +580,7 @@ const npar_names=[_][]const u8{"DSCF","KSExactTest","RMDDeviations","RMDTest","F
 // the procedure filters each one through `Listing.accepts`.
 const candisc_names = [_][]const u8{ "Counts", "NObs", "Levels", "MultStat", "CanCorr", "TStruc", "BStruc", "PStruc", "TCoef", "PCoef", "RCoef", "CanonicalMeans" };
 fn known(name: []const u8) bool {
+    if (eq(name, "Summary")) return true;
     if (@import("stat/mixed_ods_route.zig").known(name)) return true;
     for (candisc_names) |n| if (eq(name, n)) return true;
     for(npar_names) |n| if(eq(name,n)) return true;

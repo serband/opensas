@@ -16,13 +16,14 @@
 
 const std = @import("std");
 const cancel = @import("cancel.zig");
+const run_sort = @import("run_sort.zig");
 const bp_mod = @import("buffer_pool.zig");
 const ct_mod = @import("column_table.zig");
 const BufferPool = bp_mod.BufferPool;
 const ColumnTable = ct_mod.ColumnTable;
 const ColSpec = ct_mod.ColSpec;
 
-pub const Error = ct_mod.Error || error{QueryCanceled};
+pub const Error = ct_mod.Error || error{ QueryCanceled, WorkerUnavailable };
 
 pub const SortKey = struct {
     col: usize,
@@ -44,10 +45,14 @@ pub const SortOptions = struct {
     packed_runs: bool = false,
     /// The caller owns an empty, private spill file for this sort.
     sequential_runs: bool = false,
+    /// The enclosing operator owns the optional helper reservation.
+    worker_budget: ?*@import("budget.zig").Budget = null,
 };
 
 pub const SortStats = struct {
     runs_created: usize = 0,
+    parallel_runs: usize = 0,
+    worker_bytes: usize = 0,
     merge_passes: usize = 0,
     rows_in: usize = 0,
     rows_out: usize = 0,
@@ -199,26 +204,15 @@ pub fn sortRows(
         var disk = RunWriter{ .pool = pool };
         defer if (disk.buf.len != 0) allocator.free(disk.buf);
 
-        const SortCtx = struct {
-            buf: []const u8,
-            row_bytes: usize,
-            schema: []const ColSpec,
-            offsets: []const usize,
-            keys: []const SortKey,
-            ling: bool,
-
-            fn less(ctx: @This(), ia: u32, ib: u32) bool {
-                const a_off = @as(usize, ia) * ctx.row_bytes;
-                const b_off = @as(usize, ib) * ctx.row_bytes;
-                return compareRawRows(
-                    ctx.schema,
-                    ctx.offsets,
-                    ctx.keys,
-                    ctx.ling,
-                    ctx.buf[a_off .. a_off + ctx.row_bytes],
-                    ctx.buf[b_off .. b_off + ctx.row_bytes],
-                ) == .lt;
-            }
+        var worker = run_sort.Worker{};
+        defer worker.stop();
+        const ctx = run_sort.Context{
+            .buf = run_buf,
+            .row_bytes = row_bytes,
+            .schema = schema,
+            .offsets = col_offsets,
+            .keys = opts.keys,
+            .ling = opts.linguistic,
         };
 
         while (true) {
@@ -233,23 +227,20 @@ pub fn sortRows(
             if (n == 0) break;
             stats.rows_in += n;
 
-            // Stable merge sort on indices preserves SAS tie order.
-            std.sort.block(u32, indices[0..n], SortCtx{
-                .buf = run_buf,
-                .row_bytes = row_bytes,
-                .schema = schema,
-                .offsets = col_offsets,
-                .keys = opts.keys,
-                .ling = opts.linguistic,
-            }, SortCtx.less);
+            if (sequential and stats.runs_created == 0 and n >= run_sort.minimum_rows) {
+                if (opts.worker_budget) |budget| try worker.start(budget, pool.io.?, pool.block_size);
+            }
+            var ordered = try worker.order(ctx, indices[0..n], &stats);
 
             try cancel.check(.sort_run);
             // Even an exactly full first run can be the only one.
             const exhausted = try scan.finishIfExhausted();
             stats.runs_created += 1;
+            if (exhausted) worker.stop();
             if (exhausted and stats.runs_created == 1) {
                 var prev: ?[]const u8 = null;
-                for (indices[0..n], 0..) |idx, i| {
+                var i: usize = 0;
+                while (ordered.next()) |idx| : (i += 1) {
                     if (i % 1024 == 0) try cancel.check(.sort_run);
                     const row = run_buf[@as(usize, idx) * row_bytes ..][0..row_bytes];
                     if (opts.nodupkey and prev != null and keysEqual(schema, col_offsets, opts.keys, prev.?, row)) {
@@ -265,8 +256,11 @@ pub fn sortRows(
 
             if (sequential) {
                 if (disk.buf.len == 0) disk.buf = try allocator.alloc(u8, pool.block_size);
-                for (indices[0..n]) |idx|
+                var i: usize = 0;
+                while (ordered.next()) |idx| : (i += 1) {
+                    if (i % 1024 == 0) try cancel.check(.sort_run);
                     try disk.appendRawRow(run_buf[@as(usize, idx) * row_bytes ..][0..row_bytes]);
+                }
                 if (exhausted) break;
                 continue;
             }
@@ -629,5 +623,95 @@ test "NODUPKEY uses exact adjacent keys under linguistic ordering in both sort p
             try t.expectEqual(key, row[0]);
         }
         try t.expect(!try scan.nextRawInto(&row));
+    }
+}
+
+test "concurrent halves preserve the first ordinal across uneven two-way disk merges" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const t = std.testing;
+    const Budget = @import("budget.zig").Budget;
+    const rows = 7 * 1025 + 13;
+    const Input = struct {
+        i: usize = 0,
+
+        pub fn finishIfExhausted(self: *@This()) !bool {
+            return self.i == rows;
+        }
+
+        pub fn nextRawInto(self: *@This(), dst: []u8) !bool {
+            if (try self.finishIfExhausted()) return false;
+            ct_mod.writeF64(dst, @floatFromInt(self.i % 17));
+            ct_mod.writeF64(dst[8..], @floatFromInt(self.i));
+            self.i += 1;
+            return true;
+        }
+    };
+    const Output = struct {
+        dedup: bool,
+        key: usize = 0,
+        id: usize = 0,
+        budget: *Budget,
+
+        pub fn appendRawRow(self: *@This(), row: []const u8) !void {
+            // The helper reservation must be gone before the final merge.
+            try t.expect(self.budget.used < 96 * 1024);
+            try t.expectEqual(@as(f64, @floatFromInt(self.key)), ct_mod.readF64(row));
+            try t.expectEqual(@as(f64, @floatFromInt(self.id)), ct_mod.readF64(row[8..]));
+            self.id += 17;
+            if (self.dedup or self.id >= rows) {
+                self.key += 1;
+                self.id = self.key;
+            }
+        }
+    };
+    const schema = [_]ColSpec{ ColSpec.num("k"), ColSpec.num("id") };
+    const Mode = enum { serial, tight, parallel, dedup, cancel_worker, cancel_merge };
+    for ([_]Mode{ .serial, .tight, .parallel, .dedup, .cancel_worker, .cancel_merge }) |mode| {
+        const tight = mode == .tight;
+        const dedup = mode == .dedup;
+        const limit = 96 * 1024 + if (tight) @as(usize, 0) else run_sort.Worker.bytes;
+        var budget = Budget{ .parent = t.allocator, .limit = limit };
+        verify: {
+            var pool = try bp_mod.BufferPool.initAuto(budget.allocator(), t.io, limit, 4096);
+            defer pool.deinit();
+            var input = Input{};
+            var output = Output{ .budget = &budget, .dedup = dedup };
+            var token = cancel.Token{ .at = switch (mode) {
+                .cancel_worker => .sort_worker,
+                .cancel_merge => .merge,
+                else => null,
+            }, .skip = 1 };
+            const prior = cancel.bind(&token);
+            defer _ = cancel.bind(prior);
+            const result = sortRows(budget.allocator(), &pool, &schema, &input, &output, .{
+                .keys = &.{.{ .col = 0 }},
+                .nodupkey = dedup,
+                .total_memory_budget = limit,
+                .run_memory_budget = 1025 * 20,
+                .max_merge_fan_in = 2,
+                .packed_runs = true,
+                .sequential_runs = true,
+                .worker_budget = if (mode == .serial) null else &budget,
+            });
+            try t.expect(!budget.exceeded and budget.peak <= limit);
+            if (token.at != null) {
+                try t.expectError(error.QueryCanceled, result);
+                try t.expect(token.requested() and pool.stats.bytes_written_disk > 0);
+                try t.expectEqual(0, output.key);
+                try t.expectEqual(0, output.id);
+                break :verify;
+            }
+            const stats = try result;
+            const concurrent = mode == .parallel or dedup;
+            try t.expectEqual(@as(usize, if (concurrent) 7 else 0), stats.parallel_runs);
+            try t.expectEqual(@as(usize, if (concurrent) run_sort.Worker.bytes else 0), stats.worker_bytes);
+            if (concurrent) try t.expect(budget.peak >= run_sort.Worker.bytes + 1025 * 20);
+            try t.expectEqual(8, stats.runs_created);
+            try t.expectEqual(3, stats.merge_passes);
+            try t.expectEqual(17, output.key);
+            try t.expectEqual(@as(usize, if (dedup) 17 else rows), stats.rows_out);
+            try t.expectEqual(pool.stats.bytes_written_disk, pool.stats.bytes_read_disk);
+        }
+        try t.expectEqual(0, budget.used);
     }
 }

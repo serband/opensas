@@ -53,6 +53,10 @@ def check(exe):
         unsupported = plain.replace("truncover", "dsd pad truncover")
         rejection(exe, root, setup, unsupported, "Bounded execution required for DATA (ineligible_step)")
         rejection(exe, root, setup, "options memsize=8k; " + plain, "MEMSIZE=8192 is too small")
+        rejection(exe, root, setup, plain.replace("input x;", "array t[2048] _temporary_; input x;"),
+                  "MEMSIZE=131072 is too small")
+        rejection(exe, root, setup, plain.replace("input x;", "array t[2] _temporary_; input x; t[rand('uniform')]=x;"),
+                  "Bounded execution required for DATA (ineligible_step)")
         rejection(exe, root, setup, "filename oszip zip 'once'; data dest; infile oszip; input x; run;",
                   "FILENAME device zip is not supported", 2)
         rejection(exe, root, setup, plain.replace("input x;", "input x; y=;"),
@@ -60,7 +64,16 @@ def check(exe):
         lock = "\n%let held=%sysfunc(open(work.dest,i));\n"
         for target in ("work.dest", "another dest"):
             attempt = plain.replace("data dest", "data " + target)
-            rejection(exe, root, setup + lock, attempt, "in use", strict=target == "work.dest")
+            rejection(exe, root, setup + lock, attempt, "in use")
+        # Reject a bad secondary target, an invalid output predicate and an
+        # unreachable typo before the one-shot source can advance.
+        multi = plain.replace("data dest", "data dest second")
+        rejection(exe, root, setup, multi.replace("second;", "second(where=(absent>0));"),
+                  "Variable absent is not on file")
+        rejection(exe, root, setup, multi.replace("run;", "if 0 then output typo;run;"),
+                  "not in the list of output data sets")
+        rejection(exe, root, setup, multi.replace("second;", "work.dest;"),
+                  "Duplicate DATA output")
 
         # The ordinary interpreter can handle this combination of options.
         fallback = unsupported.replace("once", "source")

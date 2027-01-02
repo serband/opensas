@@ -215,7 +215,7 @@ pub const PutItem = union(enum) {
     // (index null → every element) (BUG-putarrayref). `named` = `put a[i]=;` —
     // named output, prints "<element-name>=<value>" (FEAT-putarraynamed).
     // `fmt` = `put a[i] 8.2;` / `put a[i]= 8.2;` (GAP-putlistblank rider).
-    array_elem: struct { name: []const u8, elements: []const []const u8, index: ?*const Expr, special: ?SpecialArr = null, named: bool = false, fmt: ?[]const u8 = null },
+    array_elem: struct { name: []const u8, line: usize = 0, elements: []const []const u8, index: ?*const Expr, special: ?SpecialArr = null, named: bool = false, fmt: ?[]const u8 = null },
 };
 
 /// one `var → format` pairing from a `format`/`informat` statement.
@@ -238,7 +238,7 @@ pub const Infile = struct {
     path: []const u8,
     dlm: ?[]const u8 = null, // delimiter SET — each byte is an independent single-char delimiter (null → whitespace, SAS default). DLM='|;' splits on '|' AND ';' (BUG-dlmmultichar).
     dsd: bool = false, // quoted fields; consecutive delimiters → missing
-    firstobs: usize = 1, // 1-based first line to read (skips a header)
+    firstobs: ?usize = null, // 1-based first line to read (skips a header)
     inline_data: bool = false, // path is a DATALINES/CARDS device → read the embedded block, not a file
     overflow: OverflowMode = .flowover, // record-boundary behavior (BUG-infilemissover)
     /// LRECL=n (from INFILE, or from its FILENAME): an external record longer

@@ -59,6 +59,8 @@ pub const Evaluator = struct {
     pdv: *pdv_mod.Pdv,
     diags: *diag.Diagnostics,
     call_fn: ?CallFn = null,
+    // A fatal array error in a PUT item needs an observation dump on the log.
+    subscript_error: bool = false,
     // CALL SET links belong to one DATA step, never to a global PDV pointer.
     set_links: std.AutoHashMapUnmanaged(u64, @import("dsfns.zig").SetBinding) = .empty,
     fetch_message: []const u8 = "",
@@ -151,7 +153,7 @@ pub const Evaluator = struct {
     }
 
     /// `a{i}`: evaluate the subscript, then read the i-th (1-based) member
-    /// variable from the PDV. A missing subscript → missing; an out-of-range one
+    /// variable from the PDV. A missing or out-of-range subscript
     /// is a SAS ERROR that halts the step (BUG-arrayoorerror, see subscriptOor).
     /// A special-list array (`array v{*} _numeric_;`) resolves its members from the
     /// live PDV here (GH#48). The parser folds `{lo:hi}` subscripts to 1-based
@@ -162,19 +164,18 @@ pub const Evaluator = struct {
 
     /// The backing variable NAME of an array element reference: evaluates the
     /// subscript once and range-checks it (an out-of-range subscript aborts).
-    fn arrayElemName(self: *Evaluator, ar: ast.ArrayRef) Error![]const u8 {
+    pub fn arrayElemName(self: *Evaluator, ar: ast.ArrayRef) Error![]const u8 {
         const elements = if (ar.special) |k| try specialArrayMembers(self.arena, self.pdv, ar.name, k) else ar.elements;
-        const x = try self.toNum(try self.eval(ar.index));
-        // Compare against bounds as a float first: a huge/negative subscript may
-        // not fit i64, so guard before @intFromFloat (which panics on overflow).
-        // A MISSING (NaN) subscript is out of range too (BUG-arraysubmissing): NaN
-        // fails every `<`/`>` compare, so it must be caught explicitly or it slips
-        // past the span check — SAS 9.4 halts the step, same as any OOR.
-        const xf = @floor(x);
-        if (std.math.isNan(x) or xf < 1 or xf > @as(f64, @floatFromInt(elements.len)))
-            return self.subscriptOor(xf, ar.name, ar.line);
-        const i: i64 = @intFromFloat(xf);
-        return elements[@intCast(i - 1)];
+        return elements[try self.arrayIndex(ar.name, ar.line, ar.index, elements.len)];
+    }
+
+    /// Reads, writes and PUT all evaluate the index exactly once. Check the
+    /// floating-point value first so missing and huge indices fail safely.
+    pub fn arrayIndex(self: *Evaluator, name: []const u8, line: usize, expr: *const ast.Expr, len: usize) Error!usize {
+        const index = @floor(try self.toNum(try self.eval(expr)));
+        if (!(index >= 1 and index <= @as(f64, @floatFromInt(len))))
+            return self.subscriptOor(index, name, line);
+        return @as(usize, @intFromFloat(index)) - 1;
     }
 
     /// BUG-arrayoorerror: SAS 9.4 treats an out-of-range array subscript as an
@@ -185,6 +186,7 @@ pub const Evaluator = struct {
     /// source line of the subscript reference (NOTE-arrayoorlineno; 0 = unknown,
     /// e.g. a synthetic index); tokens carry no column, so column stays 0.
     fn subscriptOor(self: *Evaluator, xf: f64, name: []const u8, line: usize) Error {
+        self.subscript_error = true;
         const e = self.diags.fail(error.ExecError, line, "Array subscript {d} out of range for {s} at line {d} column 0.", .{ xf, name, line });
         self.setError() catch {}; // _ERROR_=1; losing it to OOM doesn't soften the abort
         return e;
@@ -330,6 +332,8 @@ pub const Evaluator = struct {
         // an out-of-range one fails loud via the SAME path as the flat-index guard
         // (subscriptOor / BUG-arrayoorerror). Returns the 1-based row-major flat index.
         if (std.ascii.eqlIgnoreCase(c.name, "__dimchk")) {
+            if (!validDimensionCheck(c))
+                return self.diags.fail(error.ExecError, 0, "Malformed array dimension check.", .{});
             const name = c.args[0].str;
             const line: usize = @intFromFloat(c.args[1].num);
             const ndims = (c.args.len - 2) / 3;
@@ -471,7 +475,7 @@ pub const Evaluator = struct {
                 const pfx = arg.call.args[0].str;
                 var matched = false;
                 for (self.pdv.vars.items) |v| {
-                    if (isAutoVar(v.name)) continue;
+                    if (v.array_temp or isAutoVar(v.name)) continue;
                     if (std.ascii.startsWithIgnoreCase(v.name, pfx)) {
                         try argv.append(v.value);
                         matched = true;
@@ -501,7 +505,7 @@ pub const Evaluator = struct {
                     continue;
                 }
                 for (self.pdv.vars.items) |v| {
-                    if (isAutoVar(v.name)) continue;
+                    if (v.array_temp or isAutoVar(v.name)) continue;
                     const num = v.type == .num;
                     if (kind == .all or (kind == .numeric and num) or (kind == .character and !num))
                         try argv.append(v.value);
@@ -769,25 +773,43 @@ pub fn isAutoVar(name: []const u8) bool {
 /// data vars only, auto/BY-flag helpers skipped. The set is a runtime fact, so
 /// array_ref / array_assign / dim all resolve it here (GH#48; mirrors the
 /// `of _character_` handling in evalCall).
-/// ponytail: expands against the WHOLE PDV, like `of _numeric_` and PROC SORT's
-/// special lists (#26). SAS's exact rule is "vars of that type defined BEFORE the
-/// array statement", so a same-type loop index / temp declared later is also
-/// swept in — harmless for the common `do i=1 to dim(v); v[i]=…` pattern (i is
-/// last, its stray write is invisible). Upgrade to source-position filtering if a
-/// program's dim()/binding depends on excluding later-declared vars.
 /// STAT-ARRAYLIST-001: the members of special-list ARRAY `name` — the list the
 /// executor's declare walk froze at the ARRAY statement (variables defined
 /// before it), else (no walk ran: standalone evaluator use) the whole PDV.
 pub fn specialArrayMembers(arena: std.mem.Allocator, pdv: *const pdv_mod.Pdv, name: []const u8, kind: ast.SpecialArr) Error![]const []const u8 {
+    return frozenArray(pdv, name) orelse specialArrayNames(arena, pdv, kind);
+}
+
+/// Resolve the declared slots without recomputing a special list from later variables.
+pub fn arrayMembers(pdv: *const pdv_mod.Pdv, ref: ast.ArrayRef) ?[]const []const u8 {
+    return if (ref.special == null) ref.elements else frozenArray(pdv, ref.name);
+}
+
+fn frozenArray(pdv: *const pdv_mod.Pdv, name: []const u8) ?[]const []const u8 {
     var buf: [64]u8 = undefined;
-    if (name.len <= buf.len) if (pdv.frozen_arrays.get(std.ascii.lowerString(&buf, name))) |m| return m;
-    return specialArrayNames(arena, pdv, kind);
+    if (name.len <= buf.len) return pdv.frozen_arrays.get(std.ascii.lowerString(&buf, name));
+    var it = pdv.frozen_arrays.iterator();
+    while (it.next()) |entry| if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, name)) return entry.value_ptr.*;
+    return null;
+}
+
+/// A parser-generated multi-axis check contains a source location followed
+/// by a triple (expression, lower bound, extent) for each dimension.
+pub fn validDimensionCheck(c: ast.Call) bool {
+    if (c.args.len < 8 or (c.args.len - 2) % 3 != 0 or c.args[0] != .str or c.args[1] != .num) return false;
+    const line = c.args[1].num;
+    if (!(line >= 0 and line < @as(f64, @floatFromInt(std.math.maxInt(usize))))) return false;
+    var i: usize = 2;
+    while (i < c.args.len) : (i += 3) {
+        if (c.args[i + 1] != .num or c.args[i + 2] != .num) return false;
+    }
+    return true;
 }
 
 pub fn specialArrayNames(arena: std.mem.Allocator, pdv: *const pdv_mod.Pdv, kind: ast.SpecialArr) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (pdv.vars.items) |v| {
-        if (isAutoVar(v.name)) continue;
+        if (v.array_temp or isAutoVar(v.name)) continue;
         const num = v.type == .num;
         const match = switch (kind) { .all => true, .numeric => num, .character => !num };
         if (match) try out.append(arena, v.name);

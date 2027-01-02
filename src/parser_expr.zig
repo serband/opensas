@@ -146,7 +146,7 @@ pub const Parser = struct {
             var flat: f64 = 1; // 1-based: elements[flat-1]
             for (dims, 0..) |dim, m| {
                 const v = @floor(indices[m].num); // SAS truncates each subscript
-                const hi = dim.lo + @as(i64, @intCast(dim.size)) - 1;
+                const hi = @as(i128, dim.lo) + dim.size - 1;
                 if (v < @as(f64, @floatFromInt(dim.lo)) or v > @as(f64, @floatFromInt(hi)))
                     return self.diags.fail(error.ParseError, name_tok.line, "Array subscript {d} out of range for {s} at line {d} column 0.", .{ v, name_tok.text, name_tok.line });
                 var mult: i64 = 1;
@@ -949,21 +949,24 @@ pub const Parser = struct {
                     // parse-time constant — a dynamic k on such an array isn't supported.
                     var kdim: usize = 1;
                     if (args.items.len >= 2) {
-                        if (args.items[1] == .num) kdim = @intFromFloat(args.items[1].num) else {
+                        if (args.items[1] == .num) {
+                            const axis = args.items[1].num;
+                            if (!(axis >= 1 and axis <= @as(f64, @floatFromInt(def.dims.len))))
+                                return self.diags.fail(error.ParseError, name_tok.line, "{s}: dimension {d} is out of range for array {s} ({d} dimension(s))", .{ name_tok.text, axis, nm, def.dims.len });
+                            kdim = @intFromFloat(axis);
+                        } else {
                             // `dim(arr, k)` with a runtime k is valid SAS 9.4 we don't
                             // fold — an opensas gap → exit 2 (D-009; parser.failGap's twin).
                             diag.markGap();
                             return self.diags.fail(error.ParseError, name_tok.line, "{s}: a non-constant dimension index is not supported for array {s}", .{ name_tok.text, nm });
                         }
                     }
-                    if (kdim < 1 or kdim > def.dims.len)
-                        return self.diags.fail(error.ParseError, name_tok.line, "{s}: dimension {d} is out of range for array {s} ({d} dimension(s))", .{ name_tok.text, kdim, nm, def.dims.len });
                     const d = def.dims[kdim - 1];
                     const size: i64 = @intCast(d.size);
                     const val: f64 = if (std.ascii.eqlIgnoreCase(name_tok.text, "lbound"))
                         @floatFromInt(d.lo)
                     else if (std.ascii.eqlIgnoreCase(name_tok.text, "hbound"))
-                        @floatFromInt(d.lo + size - 1)
+                        @floatFromInt(@as(i128, d.lo) + size - 1)
                     else
                         @floatFromInt(size); // dim
                     return self.mk(.{ .num = val });

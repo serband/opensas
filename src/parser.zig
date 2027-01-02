@@ -1873,7 +1873,9 @@ pub const Parser = struct {
                         if (neg_hi) hi = -hi;
                         if (hi < first)
                             return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: upper bound {d} is below lower bound {d}", .{ name, hi, first });
-                        try dims_list.append(self.p.arena, .{ .lo = first, .size = @intCast(hi - first + 1) });
+                        const size = arrayExtent(first, hi) orelse
+                            return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: dimension too large", .{name});
+                        try dims_list.append(self.p.arena, .{ .lo = first, .size = size });
                     } else if (self.p.eat(.star)) {
                         try dims_list.append(self.p.arena, .{ .lo = first, .size = 0 }); // {lo:*} — inferred
                     } else return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: expected an upper bound after ':'", .{name});
@@ -1881,7 +1883,9 @@ pub const Parser = struct {
                     // a bare `{n}` is an element COUNT — a negative one is nonsense
                     if (neg)
                         return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: negative dimension {d}; use lo:hi for a negative lower bound", .{name, first});
-                    try dims_list.append(self.p.arena, .{ .lo = 1, .size = @intCast(first) }); // bare `{n}`
+                    const size = std.math.cast(usize, first) orelse
+                        return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: dimension too large", .{name});
+                    try dims_list.append(self.p.arena, .{ .lo = 1, .size = size });
                 }
             } else if (!neg and self.p.eat(.star)) {
                 try dims_list.append(self.p.arena, .{ .lo = 1, .size = 0 }); // `{*}` — inferred
@@ -1904,7 +1908,8 @@ pub const Parser = struct {
         // element count = product of the dimensions (0 = inferred → use members/inits)
         var dim: usize = if (inferred) 0 else 1;
         if (!inferred) for (dims_list.items) |d| {
-            dim *= d.size;
+            dim = std.math.mul(usize, dim, d.size) catch
+                return self.p.diags.fail(error.ParseError, dim_line, "ARRAY {s}: too many elements", .{name});
         };
 
         // Numeric ARRAY widths follow the SAS 9.4 UNIX/Windows range.
@@ -2322,7 +2327,7 @@ pub const Parser = struct {
                         // `put r[i] 8.;` printed `2 8` (SAS: `       2`).
                         const efmt = try self.putItemFormat(t, named);
                         try self.refuseVarying(t, efmt);
-                        break :blk .{ .array_elem = .{ .name = t.text, .elements = r.def.elements, .index = r.index, .special = r.def.special, .named = named, .fmt = efmt } };
+                        break :blk .{ .array_elem = .{ .name = t.text, .line = t.line, .elements = r.def.elements, .index = r.index, .special = r.def.special, .named = named, .fmt = efmt } };
                     };
                     // Named output, `put x= fmt.` or `put x= :fmt.`.
                     if (self.p.eat(.eq)) {
@@ -2786,6 +2791,9 @@ pub const Parser = struct {
     /// `"src(keep=a b)"` — and the executor splits + applies them at read time.
     fn parseDatasetRefs(self: *Parser, comptime kw: []const u8) Error![]const []const u8 {
         _ = self.p.advance(); // keyword
+        var keyed = false;
+        var reset = false;
+        var point = false;
         self.has_set = true; // set/merge read rows via io.loadRow, which sets `_setobs_`
         var names: std.ArrayList([]const u8) = .empty;
         while (self.p.check(.name)) {
@@ -2794,6 +2802,7 @@ pub const Parser = struct {
             if (self.p.check(.eq)) {
                 _ = self.p.advance(); // '='
                 const optvar = if (self.p.check(.name)) self.p.advance().text else "";
+                if (std.ascii.eqlIgnoreCase(base, "point")) point = true;
                 // nobs=v: io.loadRow exposes the source's obs count in `_setobs_`;
                 // desugar `nobs=v` to `v = _setobs_` (injected right after the set).
                 if (optvar.len > 0 and std.ascii.eqlIgnoreCase(base, "nobs")) {
@@ -2830,16 +2839,15 @@ pub const Parser = struct {
                         try names.append(self.p.arena, "\x00updatemode=nomissingcheck")
                     else if (!std.ascii.eqlIgnoreCase(optvar, "missingcheck"))
                         return self.p.diags.fail(error.ParseError, self.p.peek().line, "UPDATEMODE= must be MISSINGCHECK or NOMISSINGCHECK", .{});
-                } else if (optvar.len > 0 and std.ascii.eqlIgnoreCase(base, "key") and
-                    (std.mem.eql(u8, kw, "modify") or std.mem.eql(u8, kw, "set")))
-                {
-                    // GAP-modifykey: KEY= is keyed/indexed direct access (SET and
-                    // MODIFY). opensas has no dataset-index layer at all (no INDEX=/
-                    // INDEX CREATE, no key→row map, no _IORC_) and building one is
-                    // out of scope — so fail loud with a clear indexed-access
-                    // diagnostic, never the generic unknown-option arm (and never a
-                    // silent sequential read).
+                } else if (optvar.len > 0 and std.ascii.eqlIgnoreCase(base, "key") and std.mem.eql(u8, kw, "modify")) {
                     return failGap(self.p.diags, self.p.peek().line, "{s} KEY= (indexed access) is not supported yet", .{kw});
+                } else if (optvar.len > 0 and std.mem.eql(u8, kw, "set") and
+                    (std.ascii.eqlIgnoreCase(base, "key") or std.ascii.eqlIgnoreCase(base, "keyreset")))
+                {
+                    const is_key = std.ascii.eqlIgnoreCase(base, "key");
+                    if (if (is_key) keyed else reset) return self.p.diags.fail(error.ParseError, self.p.peek().line, "Repeated {s}= option", .{base});
+                    if (is_key) keyed = true else reset = true;
+                    try names.append(self.p.arena, try std.fmt.allocPrint(self.p.arena, "\x00{s}={s}", .{ if (is_key) "key" else "keyreset", optvar }));
                 } else if (optvar.len > 0 and std.mem.eql(u8, kw, "set") and
                     (std.ascii.eqlIgnoreCase(base, "indsname") or std.ascii.eqlIgnoreCase(base, "curobs")))
                 {
@@ -2892,6 +2900,15 @@ pub const Parser = struct {
             else
                 base;
             try names.append(self.p.arena, name);
+        }
+        if (reset and !keyed) return self.p.diags.fail(error.ParseError, self.p.peek().line, "KEYRESET= requires KEY=", .{});
+        if (keyed and point) return self.p.diags.fail(error.ParseError, self.p.peek().line, "KEY= cannot be used with POINT=", .{});
+        if (keyed and self.p.check(.slash)) {
+            _ = self.p.advance();
+            if (!self.p.check(.name) or !std.ascii.eqlIgnoreCase(self.p.peek().text, "unique"))
+                return self.p.diags.fail(error.ParseError, self.p.peek().line, "Expected UNIQUE after '/'", .{});
+            _ = self.p.advance();
+            try names.append(self.p.arena, "\x00unique=1");
         }
         _ = try self.p.expect(.semicolon, "';' after " ++ kw);
         return names.toOwnedSlice(self.p.arena);
@@ -3258,7 +3275,8 @@ fn expandArrayStars(a: std.mem.Allocator, toks: []const Token) Error![]const Tok
                 // maps back to 0-based `elements`, so a lo!=1 / multi-dim array
                 // expands correctly (GAP-multidimarray).
                 var total: usize = 1;
-                for (dl) |d| total *= d.size;
+                // Leave impossible shapes for parseArray to diagnose before expanding OF.
+                for (dl) |d| total = std.math.mul(usize, total, d.size) catch return toks;
                 const counter = try a.alloc(usize, dl.len);
                 @memset(counter, 0);
                 var e: usize = 0;
@@ -3708,6 +3726,13 @@ pub fn expandProcNumberedRanges(a: std.mem.Allocator, diags: *diag.Diagnostics, 
     return if (changed) out.items else toks;
 }
 
+// Avoid overflowing signed subtraction on a range spanning zero or narrowing
+// an otherwise valid 64-bit dimension on a 32-bit target.
+fn arrayExtent(lo: i64, hi: i64) ?usize {
+    const size = std.math.cast(i64, @as(i128, hi) - lo + 1) orelse return null;
+    return std.math.cast(usize, size);
+}
+
 /// Token-level scan of an array's dimension spec, starting at the `{`/`[` token:
 /// parse the comma-separated dimensions (`n` / `lo:hi` / `*`) into per-dim lo/size
 /// (size 0 = `*`, inferred), returning them and the position just past the closing
@@ -3735,13 +3760,13 @@ fn scanStarDims(a: std.mem.Allocator, toks: []const Token, brace: usize) Error!?
                     var hi = std.fmt.parseInt(i64, toks[j].text, 10) catch first;
                     if (neg_hi) hi = -hi;
                     j += 1;
-                    try list.append(a, .{ .lo = first, .size = if (hi >= first) @intCast(hi - first + 1) else 0 });
+                    try list.append(a, .{ .lo = first, .size = if (hi >= first) arrayExtent(first, hi) orelse return null else 0 });
                 } else if (j < toks.len and toks[j].tag == .star) {
                     j += 1;
                     try list.append(a, .{ .lo = first, .size = 0 }); // lo:* — inferred
                 } else return null;
             } else if (neg) return null // a bare negative count is nonsense — parseArray fails loud
-            else try list.append(a, .{ .lo = 1, .size = @intCast(first) });
+            else try list.append(a, .{ .lo = 1, .size = std.math.cast(usize, first) orelse return null });
         } else if (!neg and j < toks.len and toks[j].tag == .star) {
             j += 1;
             try list.append(a, .{ .lo = 1, .size = 0 }); // * — inferred
@@ -4610,23 +4635,29 @@ test "UPDATEMODE= parses to a NUL-sentinel; unknown value fails loud (GAP-update
     try testing.expectError(error.ParseError, prog(a, &diags, "set m updatemode=nomissingcheck;"));
 }
 
-test "MODIFY/SET KEY= fails LOUD with a clear indexed-access message (GAP-modifykey)" {
+test "SET KEY= preserves indexed options and MODIFY KEY= still reports the gap" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var diags = diag.Diagnostics.init(a);
 
-    // KEY= is recognized as a statement option (never parsed as a dataset/variable)
-    // and rejected with a specific indexed-access diagnostic — opensas has no
-    // dataset-index layer to build the keyed lookup on. Assert via the CAPTURED
-    // reporter, never a spawned process.
     try testing.expectError(error.ParseError, prog(a, &diags, "modify master key=id;"));
     try testing.expect(diags.hasErrors());
     try testing.expectEqualStrings("modify KEY= (indexed access) is not supported yet", diags.list.items[diags.list.items.len - 1].message);
 
     var diags2 = diag.Diagnostics.init(a);
-    try testing.expectError(error.ParseError, prog(a, &diags2, "set master key=id;"));
-    try testing.expectEqualStrings("set KEY= (indexed access) is not supported yet", diags2.list.items[diags2.list.items.len - 1].message);
+    const program = try prog(a, &diags2, "set master KEY=id keyreset=r / unique;");
+    try testing.expect(program.len >= 2 and program[1] == .set);
+    const stmt = program[1].set;
+    try testing.expectEqual(4, stmt.len);
+    try testing.expectEqualStrings("\x00key=id", stmt[1]);
+    try testing.expectEqualStrings("\x00keyreset=r", stmt[2]);
+    try testing.expectEqualStrings("\x00unique=1", stmt[3]);
+    for ([_][]const u8{ "set m key=id point=p;", "set m keyreset=r;", "set m key=k / bad;", "set m key=a key=b;" }) |src| {
+        var bad = diag.Diagnostics.init(a);
+        try testing.expectError(error.ParseError, prog(a, &bad, src));
+        try testing.expect(bad.hasErrors());
+    }
 
     // …and the failure stays step-local: a later clean step still parses.
     var diags3 = diag.Diagnostics.init(a);
@@ -4945,9 +4976,7 @@ test "SET/MERGE unknown option (KEY=/CUROBS=) fails LOUD; supported ones stay qu
     const a = arena.allocator();
     var diags = diag.Diagnostics.init(a);
 
-    // `set m key=id;` used to drop key= and read m sequentially → wrong data at
-    // rc=0. Now a captured parse ERROR (D-002/D-003), never a silent drop.
-    try testing.expectError(error.ParseError, prog(a, &diags, "set m key=id;"));
+    try testing.expectError(error.ParseError, prog(a, &diags, "merge m key=id;"));
     try testing.expect(diags.hasErrors());
 
     var diags2 = diag.Diagnostics.init(a);
@@ -6029,4 +6058,21 @@ test "GH#103: numeric array widths accept named and generated members, reject ba
         try testing.expectError(error.ParseError, prog(a, &bad, source));
         try testing.expectEqualStrings("ERROR 352-185: The length of numeric variables is 3-8.", bad.list.items[0].message);
     }
+}
+
+test "reject impossible dimensions before expanding ARRAY elements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "array a{4294967296,4294967296} _temporary_; n=sum(of a{*});",
+        "array b{-9223372036854775807:2} _temporary_;",
+    }) |source| {
+        var bad = diag.Diagnostics.init(a);
+        try std.testing.expectError(error.ParseError, prog(a, &bad, source));
+        try std.testing.expect(std.mem.indexOf(u8, bad.list.items[0].message, "ARRAY") != null);
+    }
+    var bad = diag.Diagnostics.init(a);
+    try std.testing.expectError(error.ParseError, prog(a, &bad, "array t{2,2} _temporary_; v=dim(t,1e99);"));
+    try std.testing.expect(std.mem.indexOf(u8, bad.list.items[0].message, "out of range") != null);
 }

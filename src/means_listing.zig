@@ -51,9 +51,9 @@ pub const Table = struct {
 pub fn statHead(a: A, text: []const u8, data_w: usize) !struct { head: []const []const u8, width: usize } {
     if (text.len <= data_w) return .{ .head = try one(a, text), .width = data_w };
     const splits = [_][2][]const u8{
-        .{ "N Miss", "N" },               .{ "N Obs", "N" },
+        .{ "N Miss", "N" },                    .{ "N Obs", "N" },
         .{ "Coeff of Variation", "Coeff of" }, .{ "Lower Quartile", "Lower" },
-        .{ "Upper Quartile", "Upper" },   .{ "Quartile Range", "Quartile" },
+        .{ "Upper Quartile", "Upper" },        .{ "Quartile Range", "Quartile" },
     };
     for (splits) |sp| if (std.mem.eql(u8, text, sp[0])) {
         const lines = try a.alloc([]const u8, 2);
@@ -132,6 +132,16 @@ fn panelWidth(keys: []const Col, stats: []const Col, kgap: usize, sgap: usize) u
 
 /// Append the table's panels; each starts with a blank line.
 pub fn render(a: A, out: *Out, lay: Layout, t: Table) !void {
+    for (try panels(a, lay, t)) |p| {
+        try p.header(a, out, lay, t);
+        try p.body(a, out, t, t, 0, false);
+        try p.footer(a, out);
+    }
+}
+
+/// Plan once from column widths. The native reporter can then replay
+/// bounded groups through the same layout as a resident table.
+pub fn panels(a: A, lay: Layout, t: Table) ![]Panel {
     // Panels: as many statistics as fit with 2-blank gutters.
     var ends: std.ArrayList(usize) = .empty;
     var start: usize = 0;
@@ -152,51 +162,72 @@ pub fn render(a: A, out: *Out, lay: Layout, t: Table) !void {
         while (kgap > 2 and panelWidth(t.keys, t.stats[start..end], kgap, kgap) > lay.ls) kgap -= 1;
         start = end;
     }
+    const result = try a.alloc(Panel, ends.items.len);
     start = 0;
-    for (ends.items) |end| {
+    for (ends.items, result) |end, *p| {
         const stats = t.stats[start..end];
         var sgap: usize = 4;
         while (sgap > 2 and panelWidth(t.keys, stats, sgap, sgap) > lay.ls) sgap -= 1;
-        try panel(a, out, lay, t, stats, kgap, sgap);
+        const width = panelWidth(t.keys, stats, kgap, sgap);
+        p.* = .{ .first = start, .end = end, .key_gap = kgap, .stat_gap = sgap, .offset = lay.offset(width), .width = width };
         start = end;
     }
+    return result;
 }
 
-fn panel(a: A, out: *Out, lay: Layout, t: Table, stats: []const Col, kgap: usize, sgap: usize) !void {
-    const width = panelWidth(t.keys, stats, kgap, sgap);
-    const off = lay.offset(width);
-    try out.append(a, '\n');
-    if (t.title) |title| {
-        const len = title.len;
-        // Centred over the table; the odd blank goes left, or right when the
-        // first column is left-aligned (SAS runs: a character CLASS column).
-        // A title wider than the table is centred in LINESIZE (CENTER) or
-        // starts the line.
-        const first_left = t.keys.len > 0 and !t.keys[0].right;
-        const toff = if (width > len) off + (width - len + @as(usize, if (first_left) 0 else 1)) / 2 else lay.offset(len);
-        try out.appendNTimes(a, ' ', toff);
-        try out.appendSlice(a, title);
-        try out.appendSlice(a, "\n \n");
+pub const Panel = struct {
+    first: usize,
+    end: usize,
+    key_gap: usize,
+    stat_gap: usize,
+    offset: usize,
+    width: usize,
+
+    pub fn header(p: Panel, a: A, out: *Out, lay: Layout, t: Table) !void {
+        const stats = t.stats[p.first..p.end];
+        const kgap = p.key_gap;
+        const sgap = p.stat_gap;
+        const width = p.width;
+        const off = p.offset;
+        try out.append(a, '\n');
+        if (t.title) |title| {
+            const len = title.len;
+            // Centred over the table; the odd blank goes left, or right when the
+            // first column is left-aligned (SAS runs: a character CLASS column).
+            // A title wider than the table is centred in LINESIZE (CENTER) or
+            // starts the line.
+            const first_left = t.keys.len > 0 and !t.keys[0].right;
+            const toff = if (width > len) off + (width - len + @as(usize, if (first_left) 0 else 1)) / 2 else lay.offset(len);
+            try out.appendNTimes(a, ' ', toff);
+            try out.appendSlice(a, title);
+            try out.appendSlice(a, "\n \n");
+        }
+        var nhead: usize = 0;
+        for (t.keys) |c| nhead = @max(nhead, c.head.len);
+        for (stats) |c| nhead = @max(nhead, c.head.len);
+        for (0..nhead) |l| {
+            var line: Out = .empty;
+            for (t.keys, 0..) |c, k| try cell(a, &line, c, if (l + c.head.len >= nhead) c.head[l + c.head.len - nhead] else "", if (k > 0) kgap else 0);
+            for (stats, 0..) |c, k| try cell(a, &line, c, if (l + c.head.len >= nhead) c.head[l + c.head.len - nhead] else "", if (k > 0) sgap else if (t.keys.len > 0) kgap else 0);
+            try emitLine(a, out, off, line.items);
+        }
+        try rule(a, out, off, width);
     }
-    var nhead: usize = 0;
-    for (t.keys) |c| nhead = @max(nhead, c.head.len);
-    for (stats) |c| nhead = @max(nhead, c.head.len);
-    for (0..nhead) |l| {
-        var line: Out = .empty;
-        for (t.keys, 0..) |c, k| try cell(a, &line, c, if (l + c.head.len >= nhead) c.head[l + c.head.len - nhead] else "", if (k > 0) kgap else 0);
-        for (stats, 0..) |c, k| try cell(a, &line, c, if (l + c.head.len >= nhead) c.head[l + c.head.len - nhead] else "", if (k > 0) sgap else if (t.keys.len > 0) kgap else 0);
-        try emitLine(a, out, off, line.items);
+
+    pub fn body(p: Panel, a: A, out: *Out, shape: Table, t: Table, repeated: usize, later: bool) !void {
+        for (t.blank_before, 0..) |blank, r| {
+            if (blank or (later and r == 0)) try out.append(a, '\n');
+            var line: Out = .empty;
+            for (t.keys, 0..) |c, k| try cell(a, &line, shape.keys[k], if (k < repeated) "" else c.cells[r], if (k > 0) p.key_gap else 0);
+            for (p.first..p.end) |k| try cell(a, &line, shape.stats[k], t.stats[k].cells[r], if (k > p.first) p.stat_gap else if (t.keys.len > 0) p.key_gap else 0);
+            try emitLine(a, out, p.offset, line.items);
+        }
     }
-    try rule(a, out, off, width);
-    for (t.blank_before, 0..) |blank, r| {
-        if (blank) try out.append(a, '\n');
-        var line: Out = .empty;
-        for (t.keys, 0..) |c, k| try cell(a, &line, c, c.cells[r], if (k > 0) kgap else 0);
-        for (stats, 0..) |c, k| try cell(a, &line, c, c.cells[r], if (k > 0) sgap else if (t.keys.len > 0) kgap else 0);
-        try emitLine(a, out, off, line.items);
+
+    pub fn footer(p: Panel, a: A, out: *Out) !void {
+        try rule(a, out, p.offset, p.width);
     }
-    try rule(a, out, off, width);
-}
+};
 
 fn cell(a: A, line: *Out, c: Col, text: []const u8, gutter: usize) !void {
     try line.appendNTimes(a, ' ', gutter);
@@ -224,13 +255,13 @@ test "GAP-meanslisting default decimals follow the magnitude (SAS runs)" {
     defer arena.deinit();
     const a = arena.allocator();
     const cases = [_]struct { f64, []const u8 }{
-        .{ 4.2002468, "4.2002468" },       .{ 0.001234, "0.0012340" },
-        .{ -123.3, "-123.3000000" },      .{ 999.99999999, "1000.00" },
-        .{ 123456.7, "123456.70" },       .{ -12345678.91, "-12345678.91" },
-        .{ 99999999.995, "100000000" },   .{ 123456789012, "123456789012" },
+        .{ 4.2002468, "4.2002468" },        .{ 0.001234, "0.0012340" },
+        .{ -123.3, "-123.3000000" },        .{ 999.99999999, "1000.00" },
+        .{ 123456.7, "123456.70" },         .{ -12345678.91, "-12345678.91" },
+        .{ 99999999.995, "100000000" },     .{ 123456789012, "123456789012" },
         .{ 1234567890123, "1.2345679E12" }, .{ 0.0001234, "0.000123400" },
-        .{ 0.00099999999, "0.001000000" }, .{ 1.234e-6, "1.234E-6" },
-        .{ 0, "0" },                      .{ 1e-8, "1E-8" },
+        .{ 0.00099999999, "0.001000000" },  .{ 1.234e-6, "1.234E-6" },
+        .{ 0, "0" },                        .{ 1e-8, "1E-8" },
     };
     for (cases) |c| try std.testing.expectEqualStrings(c[1], try decimalText(a, c[0], null));
     try std.testing.expectEqualStrings("2000024693.7", try decimalText(a, 2000024693.7, 3));

@@ -2629,18 +2629,19 @@ fn captureDsOpts(toks: []const Token, i: *usize) ?[]const Token {
 /// dataset — mutating it would corrupt later reads) via the shared DATA-step
 /// implementation, so where=/keep=/drop=/rename=/obs=/firstobs= all behave
 /// exactly as they do on a SET (GH#33). No opts → the source, untouched.
-fn withOptions(arena: std.mem.Allocator, diags: *diag.Diagnostics, src: *Dataset, opts: ?[]const Token) !*Dataset {
+fn withOptions(arena: std.mem.Allocator, diags: *diag.Diagnostics, src: *Dataset, opts: ?[]const Token, mode: enum { single, join }) !*Dataset {
     // F3: INOBS= caps rows READ from EACH source table. This is the one choke point
     // every FROM/JOIN/dict source load routes through, so the cap lands once here.
     // No opts and no INOBS → the source, untouched.
-    if (opts == null and g_opts.inobs == null) return src;
+    if (opts == null and g_opts.inobs == null and (mode == .single or !io.globalObsActive())) return src;
     const cp = try arena.create(Dataset);
     cp.* = Dataset.init(arena, src.name);
     for (src.columns.items) |c| try cp.columns.append(arena, c);
     try cp.rows.appendSlice(arena, src.rows.items); // shares Value cells; option funcs never mutate them
     if (g_opts.inobs) |n| if (cp.rows.items.len > n) cp.rows.shrinkRetainingCapacity(n); // read only the first N
-    if (opts) |ot|
-        try io.applyDatasetOptions(arena, cp, ot, diags, true); // FROM/JOIN is INPUT: DKRICOND=ERROR (GH#71)
+    // A single source counts matches of both WHERE clauses. Join input
+    // options still apply to each source before constructing the join.
+    try io.applyDatasetOptionsObs(arena, cp, opts orelse &.{}, diags, true, mode == .single, null, &.{});
     return cp;
 }
 
@@ -2698,7 +2699,7 @@ pub const StreamSelect = struct {
         for (toks[tail..]) |tk| if (tk.tag != .semicolon and tk.tag != .eof) return null;
         const body = try sqlOperatorRules(a, &d, toks[start..end]);
         if (d.count() != 0) return null;
-        return try nested(a, body, if (listing) listing_name else toks[i + 3].text);
+        return try nestedAt(a, body, if (listing) listing_name else toks[i + 3].text, 0, true);
     }
 
     pub const Field = Item;
@@ -2707,10 +2708,10 @@ pub const StreamSelect = struct {
     /// The enclosing statement has already normalized operators and dotted
     /// names. Validate every query block separately before starting a scan.
     pub fn nested(a: std.mem.Allocator, body: []const Token, output: []const u8) !?StreamSelect {
-        return nestedAt(a, body, output, 0);
+        return nestedAt(a, body, output, 0, false);
     }
 
-    fn nestedAt(a: std.mem.Allocator, body: []const Token, output: []const u8, depth: usize) anyerror!?StreamSelect {
+    fn nestedAt(a: std.mem.Allocator, body: []const Token, output: []const u8, depth: usize, allow_range: bool) anyerror!?StreamSelect {
         if (depth > 16) return null;
         const split = try splitSetOps(a, body);
         if (split.ops.len != 0) {
@@ -2723,8 +2724,8 @@ pub const StreamSelect = struct {
             const rhs = body[split.arms[k + 1].ptr - body.ptr ..];
             const left = try a.create(StreamSelect);
             const right = try a.create(StreamSelect);
-            left.* = try nestedAt(a, lhs, "_left", depth + 1) orelse return null;
-            right.* = try nestedAt(a, rhs, "_right", depth + 1) orelse return null;
+            left.* = try nestedAt(a, lhs, "_left", depth + 1, false) orelse return null;
+            right.* = try nestedAt(a, rhs, "_right", depth + 1, false) orelse return null;
             if (left.q.order.len != 0) return null;
             const order = right.q.order;
             right.q.order = &.{};
@@ -2736,7 +2737,11 @@ pub const StreamSelect = struct {
         }
         const q = try parseQueryMode(a, body, true);
         if (plainCalculated(q) != null) return null;
-        if (q.from_opts != null or (q.from_sub == null and q.table.len == 0) or
+        if (q.from_opts) |opts| {
+            if (!allow_range) return null;
+            if (q.joins.len != 0 or q.from_sub != null or io.streamRange(opts) == null) return error.UnsupportedInputOptions;
+        }
+        if ((q.from_sub == null and q.table.len == 0) or
             q.into.len != 0 or q.order_agg != null or (!q.star and q.items.len == 0)) return null;
         for (q.items) |*it| {
             if (it.case_toks) |inner| {
@@ -4417,11 +4422,11 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
     const ds = if (q.joins.len > 0)
         (try buildJoin(arena, lib, diags, q.table, q.alias, q.from_opts, q.joins, q.where)) orelse return null
     else if (lib.find(q.table)) |d|
-        try withOptions(arena, diags, d, q.from_opts) // GH#33: apply from T(where=/keep=/…)
+        try withOptions(arena, diags, d, q.from_opts, .single) // GH#33: apply from T(where=/keep=/…)
     else if (dictKind(q.table) != null)
         // a `dictionary.*` / `sashelp.v*` introspection view — synthesized fresh
         // from live library/macro state at query time (ISS-dictviews).
-        try withOptions(arena, diags, (try synthDictView(arena, lib, q.table)) orelse return null, q.from_opts)
+        try withOptions(arena, diags, (try synthDictView(arena, lib, q.table)) orelse return null, q.from_opts, .single)
     else if (isUnsupportedDict(q.table)) {
         unsupportedDict(arena, q.table);
         return null;
@@ -4538,6 +4543,13 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
         }
     } else {
         for (ds.rows.items, 0..) |_, ri| try kept.append(arena, ri);
+    }
+    // Slice row indices, never the library member or an already windowed view.
+    if (q.joins.len == 0 and q.from_sub == null) {
+        const span = io.observationRange(q.from_opts orelse &.{}).bounds(kept.items.len);
+        const selected = kept.items[span.lo..span.hi];
+        if (span.lo != 0) std.mem.copyForwards(usize, kept.items[0..selected.len], selected);
+        kept.shrinkRetainingCapacity(selected.len);
     }
 
     const has_agg = !q.star and blk: {
@@ -5170,7 +5182,7 @@ fn buildJoin(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
         if (!isUnsupportedDict(t1name)) return tableNotFound(arena, diags, t1name, 0);
         unsupportedDict(arena, t1name);
         return null;
-    }, t1opts); // GH#33: apply the FROM table's dataset options before joining
+    }, t1opts, .join); // GH#33: apply the FROM table's dataset options before joining
     var acc = try arena.create(Dataset);
     acc.* = Dataset.init(arena, "_join");
     // An alias hides the table name — qualify columns by it so `x.col` resolves
@@ -5194,7 +5206,7 @@ fn buildJoin(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
             if (!isUnsupportedDict(step.table)) return tableNotFound(arena, diags, step.table, 0);
             unsupportedDict(arena, step.table);
             return null;
-        }, step.opts); // GH#33: apply the joined table's dataset options
+        }, step.opts, .join); // GH#33: apply the joined table's dataset options
         // `from lib.a, lib.b` answers to `a.x` / `b.x`. Two members of one name
         // from different librefs keep the libref so their columns stay distinct.
         if (step.alias == null and step.from_sub == null) {
@@ -5829,6 +5841,7 @@ fn classifyRef(text: []const u8, q: Query, iq: Query, ds: *Dataset, itbl: *Datas
 ///   • IN form: IN-lhs ≠ the outer correlation column, or the select is not the
 ///     single inner correlation column (agg/expr/CASE/`*`/multi-col → bail)
 fn trySemiJoin(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, q: Query, ds: *Dataset) diag.Error!?std.ArrayList(usize) {
+    if (io.globalObsActive()) return null;
     _ = diags;
     const toks = q.where orelse return null;
     // ---- outer shape: `[<ocol>] [not] (in|exists) ( <sub> )` spanning the whole WHERE ----
@@ -6057,6 +6070,7 @@ fn probeIneqSel(sel: *const IneqSel, key: []const u8, t0: f64) Value {
 /// unqualified refs, or inner join/derived/from-opts/GROUP BY/HAVING/ORDER/INTO.
 /// Conservative: correctness beats coverage.
 fn detectScalarSubq(arena: std.mem.Allocator, lib: *Library, q: Query, ds: *Dataset, expr_toks: []const Token) diag.Error!?ScalarShape {
+    if (io.globalObsActive()) return null;
     if (expr_toks.len < 2 or expr_toks[0].tag != .lparen) return null;
     var depth: usize = 1;
     var j: usize = 1;

@@ -30,6 +30,7 @@ const Token = sas.lexer.Token;
 const max_file: Io.Limit = .limited(1 << 31);
 
 const means_plan = @import("means_plan.zig");
+const ods_plan = @import("ods_plan.zig");
 const sql_plan = @import("sql_plan.zig");
 var trace_plan: bool = false;
 var require_engine: bool = false;
@@ -750,6 +751,12 @@ fn checkProcOutput(ctx: *StepCtx, io: Io, toks: []const Token) sas.diag.Error!vo
     const sql = eqi(toks[1].text, "sql");
     const sort = eqi(toks[1].text, "sort");
     if (!sql and !sort and !eqi(toks[1].text, "means") and !eqi(toks[1].text, "summary")) return;
+    if (!sql and !sort) for (ods_capture.requests.items) |request| {
+        if (!eqi(request.table, "Summary")) continue;
+        try checkDataOutput(ctx.lib, ctx.diags, request.target, toks[1].line);
+        try checkPermanentOutput(ctx.lib, ctx.diags, io, ctx.librefs.items, request.target, toks[1].line, false);
+        if (ctx.diags.hasStepErrors()) return;
+    };
     var i: usize = 2;
     while (i + 2 < toks.len) {
         if (toks[i].tag == .lparen) {
@@ -837,9 +844,18 @@ fn runBoundStep(ctx: *StepCtx, step_toks: []const Token) sas.diag.Error!void {
     if (ctx.io) |iov| {
         if (!data) {
             try checkProcOutput(ctx, iov, step_toks);
-            if (ctx.diags.hasStepErrors()) return;
+            if (ctx.diags.hasStepErrors()) {
+                endStreamProc();
+                return;
+            }
         }
-        streamed = try tryEngine(ctx, step_toks, iov);
+        // Ordinary runProc owns its ODS lifetime. A consumed fast plan
+        // (including a strict refusal) must end the same procedure scope.
+        streamed = tryEngine(ctx, step_toks, iov) catch |err| {
+            if (!data) endStreamProc();
+            return err;
+        };
+        if (streamed and !data) endStreamProc();
         if (!streamed) {
             const load_toks = try coalesceLibrefs(a, step_toks, ctx.librefs.items);
             try loadLibInputs(a, iov, ctx.lib, ctx.librefs.items, load_toks, ctx.loaded_ro, ctx.damaged, ctx.diags);
@@ -1579,15 +1595,14 @@ fn streamOptionGroup(toks: []const Token, value_idx: usize, next: *usize) []cons
 }
 
 fn streamSortBenignOption(name: []const u8) bool {
-    inline for (.{ "tagsort", "equals", "noequals", "threads", "nothreads", "overwrite", "datecopy" }) |o|
+    inline for (.{ "tagsort", "equals", "noequals", "overwrite", "datecopy" }) |o|
         if (eqi(name, o)) return true;
     return false;
 }
 
-/// The streaming SORT hook only accepts KEEP=/DROP=/RENAME= dataset options.
-/// WHERE=, OBS=, data-set labels and other changing options fall back to the
-/// already-tested Dataset path in proc.zig.
-fn streamSortOptionsSupported(opts: []const Token, allow_encryption: bool) bool {
+/// SORT accepts projections and input observation limits. Encryption
+/// still goes through the separate check before reading any rows.
+fn streamSortOptionsSupported(opts: []const Token, input: bool) bool {
     var depth: usize = 0;
     for (opts, 0..) |t, i| {
         if (t.tag == .lparen) {
@@ -1596,7 +1611,7 @@ fn streamSortOptionsSupported(opts: []const Token, allow_encryption: bool) bool 
             if (depth > 0) depth -= 1;
         } else if (depth == 0 and t.tag == .name and i + 1 < opts.len and opts[i + 1].tag == .eq) {
             if (!(eqi(t.text, "keep") or eqi(t.text, "drop") or eqi(t.text, "rename") or
-                (allow_encryption and (eqi(t.text, "encrypt") or eqi(t.text, "encryptkey"))))) return false;
+                (input and (eqi(t.text, "obs") or eqi(t.text, "firstobs") or eqi(t.text, "encrypt") or eqi(t.text, "encryptkey"))))) return false;
         }
     }
     return true;
@@ -1705,6 +1720,13 @@ fn loadStreamedLast(ptr: *anyopaque, name: []const u8) ?*sas.dataset.Dataset {
     return ctx.lib.find(name);
 }
 
+fn endStreamProc() void {
+    ods_listing.endProc();
+    // Streamed tables publish directly. Consume that request (or a strict
+    // refusal) instead of attaching it to the next procedure.
+    ods_capture.deinit();
+}
+
 /// Decide before the ordinary loader. Only binding and admission can
 /// decline. Once a reader advances or a writer starts, errors are final.
 fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
@@ -1722,17 +1744,22 @@ fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
                 return ctx.diags.fail(error.ExecError, toks[1].line, "MEMSIZE={d} is too small for DATA step buffers", .{limit});
             return err;
         }
-    else if (eqi(toks[1].text, "sort")) blk: {
-        const sorted = tryStreamingSort(ctx, toks, io, &budget) catch |err| {
+    else if (ods_capture.requests.items.len != 0 and
+        (!(eqi(toks[1].text, "means") or eqi(toks[1].text, "summary")) or ods_capture.onlyTarget("Summary") == null))
+        .ods_output
+    else if (ods_listing.trace != null)
+        .ods_trace
+    else if (eqi(toks[1].text, "sort"))
+        tryStreamingSort(ctx, toks, io, &budget) catch |err| {
             if (err == error.OutOfMemory and budget.exceeded)
                 return ctx.diags.fail(error.ExecError, toks[1].line, "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset", .{limit});
             return err;
-        };
-        break :blk if (sorted) .executed else .ineligible_sort;
-    } else if (eqi(toks[1].text, "means") or eqi(toks[1].text, "summary") or eqi(toks[1].text, "sql"))
+        }
+    else if (eqi(toks[1].text, "means") or eqi(toks[1].text, "summary") or eqi(toks[1].text, "sql"))
         runTablePlan(ctx, toks, io, &budget) catch |err| {
             if (err == error.QueryCanceled) return cancel.report(ctx.diags);
             if (err == error.ExecError and ctx.diags.hasStepErrors()) return error.ExecError;
+            if (err == error.ParseError and ctx.diags.hasStepErrors()) return error.ParseError;
             if (err == error.OutOfMemory and !budget.exceeded) return error.OutOfMemory;
             if (err == error.OutOfMemory or err == error.OutOfBufferMemory or err == error.MemoryBudgetTooSmall)
                 return ctx.diags.fail(error.ExecError, toks[1].line, "MEMSIZE={d} is too small for this execution plan", .{limit});
@@ -1747,6 +1774,11 @@ fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
     // diagnoses its own program once, and strict runs never load it.
     ctx.diags.list.shrinkRetainingCapacity(mark);
     ctx.diags.warning_status = warning_status;
+    if (trace_plan) std.debug.print("OPENSAS_PLAN {s} op={s} reason={s}\n", .{
+        if (require_engine) "declined=strict" else "fallback=ordinary",
+        if (data) "data" else toks[1].text,
+        @tagName(decision),
+    });
     if (require_engine) {
         try ctx.diags.report(.err, toks[1].line, "Bounded execution required for {s} ({s})", .{
             if (data) "DATA" else toks[1].text, @tagName(decision),
@@ -1754,9 +1786,6 @@ fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
         return true;
     }
     if (data and trace_step) std.debug.print("OPENSAS_STEP fallback=ordinary\n", .{});
-    if (trace_plan and decision != .unsupported_procedure) {
-        std.debug.print("OPENSAS_PLAN fallback=ordinary {s}reason={s}\n", .{ if (data) "op=data " else "", @tagName(decision) });
-    }
     return false;
 }
 
@@ -1839,9 +1868,38 @@ fn publishResult(ctx: *StepCtx, io: Io, a: std.mem.Allocator, target: Target, na
 }
 
 const TableDecision = enum {
-    executed, ineligible_step, output_schema, ineligible_sort, unsupported_procedure,
-    session_options, unsupported_syntax, output_library,
-    member_state, not_fresh, loaded_disk_member, input_library, native_reader, schema,
+    executed,
+    ineligible_step,
+    output_schema,
+    unsupported_procedure,
+    firstobs_max,
+    observation_limits_join,
+    observation_limits_subquery,
+    observation_limits_set,
+    ods_output,
+    ods_summary_syntax,
+    ods_summary_schema,
+    ods_trace,
+    ods_filtered_statements,
+    sortseq_linguistic,
+    set_options,
+    summary_options,
+    summary_where,
+    sql_input_options,
+    sort_where,
+    sort_input_options,
+    sort_output_options,
+    sort_by,
+    sort_header,
+    resident_sort,
+    unsupported_syntax,
+    output_library,
+    member_state,
+    not_fresh,
+    loaded_disk_member,
+    input_library,
+    native_reader,
+    schema,
 };
 
 const PlanInput = struct {
@@ -1862,6 +1920,7 @@ fn openPlanInput(input: *PlanInput, ctx: *StepCtx, a: std.mem.Allocator, io: Io,
         if (!workMember(ctx, name) or sas.engine.work.rowWidth(ds) == null) return .loaded_disk_member;
         input.descriptor = try streamCloneMetadata(a, ds, name);
         input.descriptor.sorted_by = ds.sorted_by;
+        for (ds.indexes.items) |idx| try input.descriptor.addIndex(idx.name, idx.columns);
         input.source = if (ds.work_file != null) .{ .work = ds } else .{ .memory = ds };
     } else {
         const src = splitTwoLevel(ctx.librefs.items, name) orelse return .input_library;
@@ -1957,7 +2016,7 @@ const SqlBlock = struct {
     fn bind(self: *SqlBlock, ctx: *StepCtx, a: std.mem.Allocator, io: Io, budget: *sas.engine.Budget, request: sas.sql.StreamSelect, output: []const u8, depth: usize, parent: ?*sql_plan.Plan) anyerror!?TableDecision {
         if (depth > 16) return .unsupported_syntax;
         if (request.compound) |compound| {
-            if (sas.io.global_sortseq_linguistic) return .session_options;
+            if (sas.io.global_sortseq_linguistic) return .sortseq_linguistic;
             self.plan = .{ .a = a, .pdv = sas.pdv.Pdv.init(a), .out = undefined, .parent = parent, .sides = &.{}, .joined = undefined };
             self.children = try a.alloc(?*SqlBlock, 2);
             @memset(self.children, null);
@@ -1983,6 +2042,8 @@ const SqlBlock = struct {
             error.OutOfMemory => return err,
             else => return .unsupported_syntax,
         };
+        if ((sas.io.globalObsActive() or req.q.from_opts != null) and
+            (req.q.from_sub != null or probes.len != 0)) return .observation_limits_subquery;
         req.normalize(a) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return .unsupported_syntax,
@@ -2005,7 +2066,7 @@ const SqlBlock = struct {
             const child = &self.children[i];
             const body = if (i == 0) req.q.from_sub else if (i < n) req.q.joins[i - 1].from_sub else null;
             if (body != null or i >= n) {
-                if (sas.io.global_sortseq_linguistic) return .session_options;
+                if (sas.io.global_sortseq_linguistic) return .sortseq_linguistic;
                 const sub = if (body) |tokens|
                     (sas.sql.StreamSelect.nested(a, tokens, "_view") catch |err| switch (err) {
                         error.OutOfMemory => return err,
@@ -2205,26 +2266,31 @@ const SqlBlock = struct {
 fn runSelectPlan(ctx: *StepCtx, a: std.mem.Allocator, toks: []const Token, io: Io, budget: *sas.engine.Budget) !TableDecision {
     const req = (sas.sql.StreamSelect.parse(a, toks) catch |err| switch (err) {
         error.OutOfMemory => return err,
+        error.UnsupportedInputOptions => return .sql_input_options,
         else => return .unsupported_syntax,
     }) orelse return .unsupported_syntax;
-    if ((req.grouped() or req.q.joins.len != 0 or req.q.distinct or req.q.order.len != 0) and sas.io.global_sortseq_linguistic) return .session_options;
+    if ((req.grouped() or req.q.joins.len != 0 or req.q.distinct or req.q.order.len != 0) and sas.io.global_sortseq_linguistic) return .sortseq_linguistic;
     if ((workMember(ctx, req.output) and ctx.lib.peek(req.output) != null) or eqi(streamStripWork(req.q.table), streamStripWork(req.output))) return .not_fresh;
     var spool = Spool{};
     defer spool.deinit();
     const listing = eqi(req.output, sas.sql.StreamSelect.listing_name);
-    if (listing and ods_listing.trace != null) return .session_options;
+
+    const range = sas.io.observationRange(req.q.from_opts orelse &.{});
+    if (range.first == std.math.maxInt(usize)) return .firstobs_max;
+    if (range.active() and req.compound != null) return .observation_limits_set;
+    if (range.active() and req.q.joins.len != 0) return .observation_limits_join;
     const target: Target = if (listing) .{ .work = &spool } else try engineTarget(ctx, a, io, req.output, &spool, budget, .table) orelse return .not_fresh;
     defer target.discardPending(io);
     var root = SqlBlock{};
     defer root.deinit();
     if (try root.bind(ctx, a, io, budget, req, req.output, 0, null)) |reason| return reason;
     const plan = &root.plan;
+    plan.range = range;
     const sources = root.sources;
     const inputs = sources;
     var nested = NestedStats{};
     const stats = try root.execute(budget, io, ctx.diags, target, &nested);
     if (listing) {
-        defer ods_listing.endProc();
         try spool.finishWrites();
         if (!eqi(toks[2].text, "noprint")) {
             if (stats.output == 0) {
@@ -2279,18 +2345,87 @@ fn runSelectPlan(ctx: *StepCtx, a: std.mem.Allocator, toks: []const Token, io: I
     return .executed;
 }
 
+fn runOdsSummary(ctx: *StepCtx, input_range: RangedInput, io: Io, budget: *sas.engine.Budget, dest: ?[]const u8) !TableDecision {
+    var arena = std.heap.ArenaAllocator.init(budget.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const toks = input_range.tokens;
+    const request = try ods_plan.Request.parse(a, ctx.diags, toks) orelse return if (dest != null) .ods_summary_syntax else .unsupported_syntax;
+    const is_summary = eqi(toks[1].text, "summary");
+    // A named path can select just one BY page, so test it during replay.
+    const visible = ods_listing.open and ods_listing.overall != .none and ods_listing.destination != .none and
+        (request.by.names.len != 0 or ods_listing.accepts(if (is_summary) "Summary.Summary" else "Means.Summary"));
+    if (input_range.range.first == std.math.maxInt(usize)) return .firstobs_max;
+    var input = PlanInput{};
+    defer input.deinit();
+    if (try openPlanInput(&input, ctx, a, io, budget, request.input, toks[1].line)) |reason| return reason;
+    const n = input.source.count() orelse return .ods_summary_schema;
+    const bounds = input_range.range.bounds(n);
+    const bound = try request.bind(a, input.descriptor, bounds.hi - bounds.lo) orelse return .ods_summary_schema;
+    const opts = bound.opts;
+    var result = if (dest == null)
+        try sas.proc.ods_summary.Table.initListing(a, input.descriptor, opts)
+    else
+        try sas.proc.ods_summary.Table.init(a, ctx.diags, input.descriptor, opts);
+    var spool = Spool{};
+    defer spool.deinit();
+    const target: Target = if (dest) |name| try engineTarget(ctx, a, io, name, &spool, budget, .table) orelse return .not_fresh else .{ .work = &spool };
+    defer target.discardPending(io);
+    // A visible report reuses the staged packed output. A permanent
+    // destination receives the same bytes only after formatting succeeds.
+    const capture: Target = if (visible) .{ .work = &spool } else target;
+    const stats = try ods_plan.execute(budget, io, input.source, input_range.range, bound, capture, &result, ctx.diags);
+    if (stats.groups == 0) {
+        if (dest != null) try ods_capture.finish(ctx.lib, ctx.diags);
+    } else {
+        const start = ctx.out.items.len;
+        errdefer ctx.out.shrinkRetainingCapacity(start);
+        var staged = sas.engine.delivery.Channel{ .io = io, .dest = .stdout(), .staged = true };
+        defer staged.deinit();
+        if (visible) {
+            try spool.finishWrites();
+            try @import("ods_report.zig").render(budget.allocator(), .{
+                .staged = if (ctx.diags.delivery != null) &staged else null,
+                .a = ctx.a,
+                .out = ctx.out,
+            }, .{ .arena = a, .diags = ctx.diags, .lib = ctx.lib, .listing = &ods_listing, .page_titles = ctx.globals }, input.descriptor, opts, &result, &spool, is_summary);
+            if (target == .native) try ods_plan.copyToNative(budget, io, target, &result.ds, &spool);
+            try cancel.check(.publish);
+            if (ctx.diags.delivery) |delivery| {
+                staged.publish(&delivery.listing);
+                if (staged.failure) |err| return err;
+                try delivery.checkpoint(true);
+            }
+        }
+        if (dest) |name| try publishResult(ctx, io, a, target, name, &result.ds, stats.groups, true);
+    }
+    if (trace_plan) std.debug.print("OPENSAS_PLAN scan={s} op={s} object=Summary columns={d} group={s} sink={s} rows={d} selected={d} batches={d} replayed={d} groups={d} limit={d} peak={d} runs={d} passes={d} spill_write={d} spill_read={d}\n", .{
+        @tagName(input.source),                            if (dest == null) "report" else "ods", bound.columns.len, if (sas.proc.ods_summary.quantiles.needed(opts.stats)) "percentiles" else if (request.class.len == 0 and opts.by.len == 0) "overall" else @tagName(stats.strategy),
+        if (dest == null) "listing" else @tagName(target), stats.rows,                            stats.selected,    stats.batches,
+        stats.replayed,                                    stats.groups,                          budget.limit,      budget.peak,
+        stats.runs,                                        stats.passes,                          stats.spill_write, stats.spill_read,
+    });
+    return .executed;
+}
+
 fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) !TableDecision {
-    if (sas.io.globalObsActive() or ods_capture.requests.items.len != 0) return .session_options;
     var arena = std.heap.ArenaAllocator.init(budget.parent);
     defer arena.deinit();
     const a = arena.allocator();
-    const request = means_plan.Request.parse(toks) orelse {
-        if (eqi(toks[1].text, "sql")) return runSelectPlan(ctx, a, toks, io, budget);
-        return .unsupported_syntax;
+    const sql = eqi(toks[1].text, "sql");
+    if (sql and ods_listing.filtered() and try sas.sql.StreamSelect.statements(a, toks) != null)
+        return .ods_filtered_statements;
+    const input_range = try inputRange(a, toks, if (sql) .sql else .summary) orelse return .summary_options;
+    if (!sql and (ods_capture.wants("Summary") or !procHasStmt(toks, "output")))
+        return runOdsSummary(ctx, input_range, io, budget, ods_capture.onlyTarget("Summary"));
+    const request = means_plan.Request.parse(input_range.tokens) orelse {
+        if (sql) return runSelectPlan(ctx, a, toks, io, budget);
+        return if (procHasStmt(toks, "where")) .summary_where else .unsupported_syntax;
     };
+    if (input_range.range.first == std.math.maxInt(usize)) return .firstobs_max;
+    if (request.sql and sas.io.global_sortseq_linguistic) return .sortseq_linguistic;
     if (request.sql and ((workMember(ctx, request.output) and ctx.lib.peek(request.output) != null) or
-        eqi(streamStripWork(request.input), streamStripWork(request.output)) or
-        sas.io.global_sortseq_linguistic)) return .member_state;
+        eqi(streamStripWork(request.input), streamStripWork(request.output)))) return .member_state;
     var spool = Spool{};
     defer spool.deinit();
     const target = try engineTarget(ctx, a, io, request.output, &spool, budget, .table) orelse return .not_fresh;
@@ -2300,7 +2435,8 @@ fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.
     if (try openPlanInput(&input, ctx, a, io, budget, request.input, toks[1].line)) |reason| return reason;
     const source = input.source;
     const descriptor = input.descriptor;
-    const bound = try request.bind(a, descriptor, toks) orelse return .schema;
+    var bound = try request.bind(a, descriptor, input_range.tokens) orelse return .schema;
+    bound.plan.range = input_range.range;
     const stats = try bound.execute(budget, io, source, target);
     try publishResult(ctx, io, a, target, request.output, bound.out, stats.groups, true);
     if (request.sql) try setSqlCounts(ctx, a, stats.groups);
@@ -2311,62 +2447,161 @@ fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.
     return .executed;
 }
 
+const RangedInput = struct { tokens: []const Token, range: sas.io.ObservationRange };
+
+/// DATA= on SUMMARY has a single source. Peel off only a
+/// complete row range and give the original grammar the remaining tokens.
+/// SQL owns its FROM options, including parentheses in expressions.
+fn inputRange(a: std.mem.Allocator, toks: []const Token, kind: enum { summary, sql }) !?RangedInput {
+    const plain = RangedInput{ .tokens = toks, .range = sas.io.observationRange(&.{}) };
+    if (kind == .sql) return plain;
+    for (toks, 0..) |t, i| {
+        if (t.tag == .semicolon) break;
+        if (t.tag != .name or !eqi(t.text, "data") or i + 1 >= toks.len or toks[i + 1].tag != .eq) continue;
+        const name = i + 2;
+        if (name + 1 >= toks.len or toks[name].tag != .name or toks[name + 1].tag != .lparen) return plain;
+        var end = name + 1;
+        const opts = skipParens(toks, &end);
+        if (opts.len == 0 or end != name + opts.len + 3) return null;
+        const range = sas.io.streamRange(opts) orelse return null;
+        return .{ .tokens = try std.mem.concat(a, Token, &.{ toks[0 .. name + 1], toks[end..] }), .range = range };
+    }
+    return plain;
+}
+
+fn sameDataOutput(out: *const stream_step.Output, prior: []const u8) bool {
+    switch (out.target.?) {
+        .work => return eqi(streamStripWork(out.ds.name), streamStripWork(prior)),
+        .native => |dest| for (dest.pending.?.aliases) |name| {
+            if (eqi(name, prior)) return true;
+        },
+    }
+    return false;
+}
+
 /// Decide before the ordinary loader reads the member or a writer starts.
 fn tryStreamingStep(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) sas.diag.Error!TableDecision {
-    if (toks.len < 6 or toks[1].tag != .name or toks[2].tag != .semicolon) return .ineligible_step;
-    const input = stream_step.sourceOf(toks[3..]) orelse return .ineligible_step;
-    if (input == .dataset and sas.io.globalObsActive()) return .ineligible_step;
-    const target = toks[1].text;
+    if (toks.len < 6 or toks[1].tag != .name) return .ineligible_step;
     var arena = std.heap.ArenaAllocator.init(budget.parent);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = if (input == .infile) try resolveFilerefs(a, toks[3..]) else toks[3..];
-    var spool = Spool{};
-    defer spool.deinit();
-    const dest: ?sas.engine.output.Target = if (eqi(target, "_null_")) null else try engineTarget(ctx, a, io, target, &spool, budget, .table) orelse return .output_library;
-    defer if (dest) |sink| sink.discardPending(io);
+    var header: usize = 1;
+    var list: std.ArrayList(stream_step.Output) = .empty;
+    while (header < toks.len and toks[header].tag == .name) {
+        const name = try dataName(a, toks, &header);
+        const opts = if (header < toks.len and toks[header].tag == .lparen) skipParens(toks, &header) else &.{};
+        // Route protected writes through the interpreter's existing checks.
+        for (opts, 0..) |opt, j| {
+            if (opt.tag == .name and j + 1 < opts.len and opts[j + 1].tag == .eq and
+                (eqi(opt.text, "encrypt") or eqi(opt.text, "encryptkey"))) return .ineligible_step;
+        }
+        try list.append(a, .{ .ds = sas.dataset.Dataset.init(a, name), .options = opts });
+    }
+    if (header >= toks.len or toks[header].tag != .semicolon) return .ineligible_step;
+    const outputs = list.items;
+    const raw_body = toks[header + 1 ..];
+    const arrays = stream_step.hasArrays(raw_body);
+    const input = (stream_step.sourceOf(a, raw_body, outputs.len > 1 or arrays) catch |err| switch (err) {
+        error.SetOptions => return .set_options,
+        error.OutOfMemory => return error.OutOfMemory,
+    }) orelse return .ineligible_step;
+    const members = input.members();
+    for (members) |m| {
+        if (m.range.first == std.math.maxInt(usize)) return .firstobs_max;
+    }
+    const body = if (input == .infile) try resolveFilerefs(a, raw_body) else raw_body;
+    // Bind only after the list is stable. Each WORK target points into it.
+    defer for (outputs) |*o| o.deinit(io);
+    for (outputs, 0..) |*o, i| {
+        const name = o.ds.name;
+        o.ds.stamp();
+        if (eqi(name, "_null_")) {
+            if (outputs.len != 1 or o.options.len != 0) return .ineligible_step;
+            continue;
+        }
+        if (i != 0) {
+            try checkDataOutput(ctx.lib, ctx.diags, name, toks[1].line);
+            try checkPermanentOutput(ctx.lib, ctx.diags, io, ctx.librefs.items, name, toks[1].line, false);
+            if (ctx.diags.hasStepErrors()) return .executed;
+        }
+        o.target = try engineTarget(ctx, a, io, name, &o.spool, budget, .table) orelse return .output_library;
+        for (outputs[0..i]) |*prior| {
+            if (sameDataOutput(o, prior.ds.name))
+                return ctx.diags.fail(error.ExecError, toks[1].line, "Duplicate DATA output {s}", .{name});
+        }
+    }
+    const dest = outputs[0].target;
     // Discard speculative diagnostics on fallback. The ordinary path will
     // parse the original program and report any errors exactly once.
     var probe = sas.diag.Diagnostics.init(a);
-    var parser = sas.parser.Parser.init(a, try withEof(a, body), &probe);
+    // The number of array elements can be much larger than the source.
+    // Charge expanded names, the PDV and per-step state before the first read.
+    var array_state = std.heap.ArenaAllocator.init(budget.allocator());
+    defer array_state.deinit();
+    const state = if (arrays) array_state.allocator() else a;
+    var parser = sas.parser.Parser.init(state, try withEof(a, body), &probe);
     const program = parser.parseProgram() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .ineligible_step,
     };
     if (probe.count() != 0 or !stream_step.supported(program, input)) return .ineligible_step;
-    var bound = PlanInput{};
-    defer bound.deinit();
-    var table: ?stream_step.Table = null;
+    if (input == .infile) for (program) |stmt| {
+        if (stmt == .infile and (stmt.infile.firstobs orelse sas.io.global_firstobs) == std.math.maxInt(usize)) return .firstobs_max;
+    };
+    // SET reuses a file in sequence. Each MERGE or UPDATE input needs an
+    // independent cursor, even when two references name the same file.
+    const count = members.len;
+    const bound = try a.alloc(PlanInput, count);
+    @memset(bound, .{});
+    defer for (bound) |*b| b.deinit();
+    const tables = try a.alloc(stream_step.Table, count);
     var columns: usize = 0;
-    if (input == .dataset) {
-        if (try openPlanInput(&bound, ctx, a, io, budget, input.dataset, toks[1].line)) |reason| return reason;
-        table = .{ .source = bound.source, .descriptor = bound.descriptor };
-        columns = bound.descriptor.columns.items.len;
+    if (count > 0) {
+        for (members, 0..) |m, i| {
+            const prior_members = if (input.independentCursors() or input == .direct) members[0..0] else members[0..i];
+            for (prior_members, 0..) |prior, j| {
+                if (eqi(streamStripWork(m.name), streamStripWork(prior.name))) {
+                    tables[i] = tables[j];
+                    tables[i].range = m.range;
+                    break;
+                }
+            } else {
+                const b = &bound[i];
+                if (try openPlanInput(b, ctx, a, io, budget, m.name, toks[1].line)) |reason| return reason;
+                tables[i] = .{ .source = b.source, .descriptor = b.descriptor, .range = m.range };
+                columns = @max(columns, b.descriptor.columns.items.len);
+                if (input == .dataset and count > 1) {
+                    if (b.reader) |*r| r.park();
+                }
+            }
+        }
     } else for (program) |stmt| {
         if (stmt == .input) columns = stmt.input.len;
     }
-    var out = sas.dataset.Dataset.init(a, target);
-    out.stamp();
     const declared = try lengthVars(a, body, ctx.diags);
     if (ctx.diags.hasStepErrors()) return .executed;
     defer sas.io.resetStepCaches();
-    const stats = (stream_step.run(a, io, ctx.diags, table, &out, dest, ctx.globals, program, declared, budget) catch |err| switch (err) {
+    const stats = (stream_step.run(state, io, ctx.diags, tables, input, outputs, ctx.globals, program, declared, budget) catch |err| switch (err) {
         error.Fallback => return .output_schema,
         else => |e| return e,
     }) orelse return .executed;
-    if (dest) |sink| try publishResult(ctx, io, a, sink, target, &out, stats.rows_out, true);
+    if (outputs.len > 1) {
+        try publishDataGroup(ctx, io, a, outputs, budget);
+    } else if (dest) |sink| {
+        try publishResult(ctx, io, a, sink, outputs[0].ds.name, &outputs[0].ds, stats.rows_out, true);
+    }
+    if (trace_plan and input == .direct) std.debug.print("OPENSAS_DIRECT probes={d} hits={d} index_written={d}\n", .{ stats.probes, stats.hits, stats.index_bytes });
     if (trace_step) std.debug.print("OPENSAS_STEP rows_in={d} rows_out={d} buffer_bytes={d}\n", .{ stats.rows_in, stats.rows_out, budget.peak });
     if (trace_plan) std.debug.print("OPENSAS_PLAN scan={s} columns={d} op=data eval=ordered sink={s} rows={d} selected={d} batches={d} output={d} limit={d} peak={d}\n", .{
-        if (table) |t| @tagName(t.source) else "infile", columns, if (dest) |sink| @tagName(sink) else "discard", stats.rows_in, stats.selected, stats.batches, stats.rows_out, budget.limit, budget.peak,
+        if (input == .direct) (if (input.direct.keyed) "key" else "point") else if (input.independentCursors()) @tagName(input) else if (count > 1) "concat" else if (count == 1) @tagName(tables[0].source) else @tagName(input), columns, if (outputs.len > 1) "multiple" else if (dest) |sink| @tagName(sink) else "discard", stats.rows_in, stats.selected, stats.batches, stats.rows_out, budget.limit, budget.peak,
     });
     return .executed;
 }
 
-/// Narrow PR3 fast path. It returns false for every construct outside the
-/// streaming contract so the normal lazy-load + PR2 bridge handles it. It only
-/// touches a destination after all parsing, encryption and budget checks pass.
-fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) sas.diag.Error!bool {
-    if (toks.len < 2 or !eqi(toks[0].text, "proc") or !eqi(toks[1].text, "sort")) return false;
+/// Return the first unmet SORT requirement before consuming any input.
+/// A failure after admission is terminal.
+fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) sas.diag.Error!TableDecision {
+    if (toks.len < 2 or !eqi(toks[0].text, "proc") or !eqi(toks[1].text, "sort")) return .sort_header;
 
     var data_name: ?[]const u8 = null;
     var out_name: ?[]const u8 = null;
@@ -2374,6 +2609,7 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     var out_opts: []const Token = &.{};
     var nodupkey = false;
     var noduprec = false;
+    var parallel = false;
     var linguistic = sas.io.global_sortseq_linguistic;
     var i: usize = 2;
     while (i < toks.len and toks[i].tag != .semicolon) {
@@ -2390,17 +2626,17 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
                 continue;
             }
             if (eqi(t.text, "sortseq") and toks[i + 2].tag == .name) {
-                if (i + 3 < toks.len and toks[i + 3].tag == .lparen) return false;
+                if (i + 3 < toks.len and toks[i + 3].tag == .lparen) return .sort_header;
                 if (eqi(toks[i + 2].text, "linguistic")) {
                     linguistic = true;
                 } else if (eqi(toks[i + 2].text, "ascii")) {
                     linguistic = false;
-                } else return false;
+                } else return .sort_header;
                 i += 3;
                 continue;
             }
-            if (eqi(t.text, "dupout")) return false;
-            return false;
+            if (eqi(t.text, "dupout")) return .sort_header;
+            return .sort_header;
         }
         if (t.tag == .name and eqi(t.text, "nodupkey")) {
             nodupkey = true;
@@ -2408,46 +2644,56 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
         } else if (t.tag == .name and (eqi(t.text, "noduprec") or eqi(t.text, "nodup") or eqi(t.text, "noduprecs"))) {
             noduprec = true;
             i += 1;
+        } else if (t.tag == .name and (eqi(t.text, "threads") or eqi(t.text, "nothreads"))) {
+            parallel = eqi(t.text, "threads");
+            i += 1;
         } else if (t.tag == .name and streamSortBenignOption(t.text)) {
             i += 1;
-        } else return false;
+        } else return .sort_header;
     }
     const header_end = i;
-    if (header_end >= toks.len or toks[header_end].tag != .semicolon) return false;
-    const input_name = data_name orelse return false;
+    if (header_end >= toks.len or toks[header_end].tag != .semicolon) return .sort_header;
+    const input_name = data_name orelse return .sort_header;
     const out_target = out_name orelse input_name;
-    if (eqi(out_target, "_null_")) return false;
-    if (!streamSortOptionsSupported(data_opts, true) or !streamSortOptionsSupported(out_opts, false)) return false;
+    if (eqi(out_target, "_null_")) return .output_library;
+    if (procHasStmt(toks, "where")) return .sort_where;
+    if (!streamSortOptionsSupported(data_opts, true)) return .sort_input_options;
+    if (!streamSortOptionsSupported(out_opts, false)) return .sort_output_options;
+    const range = sas.io.observationRange(data_opts);
+    if (range.first == std.math.maxInt(usize)) return .firstobs_max;
     const in_place = out_name == null or eqi(streamStripWork(out_name.?), streamStripWork(input_name));
 
-    if (ctx.damaged.contains(input_name) or ctx.lib.encryptedMember(input_name) != null or ctx.lib.encryptedMember(out_target) != null) return false;
+    if (ctx.damaged.contains(input_name) or ctx.lib.encryptedMember(input_name) != null or ctx.lib.encryptedMember(out_target) != null) return .member_state;
     const cached = ctx.lib.peek(input_name);
-    if (cached) |ds| if (!workMember(ctx, input_name) or ds.work_file == null) return false;
+    if (cached) |ds| {
+        if (!workMember(ctx, input_name)) return .loaded_disk_member;
+        if (ds.work_file == null) return .resident_sort;
+    }
     var spool = Spool{};
     defer spool.deinit();
     if (ctx.lib.readonlyOut(out_target)) {
         _ = ctx.lib.failReadonly(out_target) catch {};
-        return true;
+        return .executed;
     }
     if (ctx.lib.invalidOut(out_target)) {
         _ = ctx.lib.failInvalid(out_target) catch {};
-        return true;
+        return .executed;
     }
     var scratch_arena = std.heap.ArenaAllocator.init(budget.parent);
     defer scratch_arena.deinit();
     const scratch_a = scratch_arena.allocator();
-    const dest = try engineTarget(ctx, scratch_a, io, out_target, &spool, budget, if (in_place) .sort_in_place else .sort) orelse return false;
+    const dest = try engineTarget(ctx, scratch_a, io, out_target, &spool, budget, if (in_place) .sort_in_place else .sort) orelse return .output_library;
     defer dest.discardPending(io);
     var in_path: []const u8 = "";
     var input_format: sas.engine.stream_sort.InputFormat = .sas7bdat;
     var labels: ?[]const u8 = null;
     var reader: sas.engine.stream_sort.Reader = if (cached) |ds| .{ .work = ds } else blk: {
-        const src = splitTwoLevel(ctx.librefs.items, input_name) orelse return false;
-        if (eqi(src.lr.name, "work") or sas.io.endsWithIgnoreCase(src.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(src.lr.dir, ".xpt")) return false;
+        const src = splitTwoLevel(ctx.librefs.items, input_name) orelse return .input_library;
+        if (eqi(src.lr.name, "work") or sas.io.endsWithIgnoreCase(src.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(src.lr.dir, ".xpt")) return .input_library;
         const files = try resolveMember(scratch_a, io, ctx.diags, src.lr.dir, src.ds);
         in_path = files.existing(".sas7bdat") orelse transport: {
             input_format = .xpt;
-            break :transport files.existing(".xpt") orelse return false;
+            break :transport files.existing(".xpt") orelse return .native_reader;
         };
         labels = files.existing(sas.io.label_ext);
         break :blk sas.engine.stream_sort.Reader.open(budget.allocator(), io, input_format, in_path, input_name) catch |err| switch (err) {
@@ -2457,11 +2703,11 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
             error.KeyRequired, error.WrongKey, error.UnsupportedEncryption, error.PasswordRequired => return ctx.diags.fail(
                 error.ExecError, toks[1].line, "PROC SORT: MEMSIZE= cannot be used with an encrypted input member because out-of-core spill files would contain plaintext", .{},
             ),
-            else => return false,
+            else => return .native_reader,
         };
     };
     defer reader.deinit();
-    if (streamHasEncryptionOption(data_opts)) return false;
+    if (streamHasEncryptionOption(data_opts)) return .member_state;
     const source_ds = try streamCloneMetadata(scratch_a, reader.dataset(), input_name);
     if (labels) |path| {
         if (Io.Dir.cwd().readFileAlloc(io, path, scratch_a, max_file)) |bytes| {
@@ -2478,21 +2724,21 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     if (data_opts.len > 0) {
         sas.io.applyDatasetOptions(scratch_a, in_view, data_opts, ctx.diags, true) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            return true;
+            return .executed;
         };
-        if (ctx.diags.hasStepErrors()) return true;
+        if (ctx.diags.hasStepErrors()) return .executed;
     }
-    const input_projection = try streamMapProjection(scratch_a, source_ds, in_view, in_old.items, in_new.items) orelse return false;
+    const input_projection = try streamMapProjection(scratch_a, source_ds, in_view, in_old.items, in_new.items) orelse return .schema;
 
     var j = header_end;
     while (j < toks.len and toks[j].tag == .semicolon) j += 1;
-    if (j >= toks.len or toks[j].tag != .name or !eqi(toks[j].text, "by")) return false;
+    if (j >= toks.len or toks[j].tag != .name or !eqi(toks[j].text, "by")) return .sort_by;
     j += 1;
     var keys: std.ArrayList(sas.engine.stream_sort.Key) = .empty;
     var desc = false;
     while (j < toks.len and toks[j].tag != .semicolon) : (j += 1) {
         const t = toks[j];
-        if (t.tag != .name) return false;
+        if (t.tag != .name) return .sort_by;
         if (eqi(t.text, "descending")) {
             desc = true;
             continue;
@@ -2508,19 +2754,19 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
             desc = false;
             continue;
         }
-        if (eqi(t.text, "groupformat") or eqi(t.text, "notsorted")) return false;
-        const ci = in_view.indexOf(t.text) orelse return false;
+        if (eqi(t.text, "groupformat") or eqi(t.text, "notsorted")) return .sort_by;
+        const ci = in_view.indexOf(t.text) orelse return .sort_by;
         try keys.append(scratch_a, .{ .col = ci, .desc = desc });
         desc = false;
     }
-    if (keys.items.len == 0 or j >= toks.len or toks[j].tag != .semicolon) return false;
+    if (keys.items.len == 0 or j >= toks.len or toks[j].tag != .semicolon) return .sort_by;
     j += 1;
     while (j < toks.len and toks[j].tag == .semicolon) j += 1;
     if (j < toks.len and toks[j].tag == .name and (eqi(toks[j].text, "run") or eqi(toks[j].text, "quit"))) {
         j += 1;
-    } else if (j < toks.len and toks[j].tag != .eof) return false;
+    } else if (j < toks.len and toks[j].tag != .eof) return .sort_by;
     while (j < toks.len and (toks[j].tag == .semicolon or toks[j].tag == .eof)) j += 1;
-    if (j < toks.len) return false;
+    if (j < toks.len) return .sort_by;
 
     const out_view = try streamCloneMetadata(scratch_a, in_view, if (dest == .work) out_target else splitTwoLevel(ctx.librefs.items, out_target).?.ds);
     // As for ordinary SORT, record the BY keys before applying output
@@ -2540,12 +2786,12 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     if (out_opts.len > 0) {
         sas.io.applyDatasetOptions(scratch_a, out_view, out_opts, ctx.diags, false) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            return true;
+            return .executed;
         };
-        if (ctx.diags.hasStepErrors()) return true;
+        if (ctx.diags.hasStepErrors()) return .executed;
     }
-    if (out_view.columns.items.len == 0) return false;
-    const output_projection = try streamMapProjection(scratch_a, in_view, out_view, out_old.items, out_new.items) orelse return false;
+    if (out_view.columns.items.len == 0) return .output_schema;
+    const output_projection = try streamMapProjection(scratch_a, in_view, out_view, out_old.items, out_new.items) orelse return .output_schema;
     out_view.crdate = null;
     out_view.modate = null;
     out_view.stamp();
@@ -2554,6 +2800,7 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     ctx.lib.beginStep();
     defer ctx.lib.endStep();
     const result = sas.engine.stream_sort.execute(budget, io, &reader, .{
+        .range = range,
         .input_path = in_path,
         .output_path = if (dest == .native) dest.native.path else "",
         .pending = if (dest == .native) dest.native.pending else null,
@@ -2565,6 +2812,7 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
         .linguistic = linguistic,
         .nodupkey = nodupkey,
         .noduprec = noduprec,
+        .parallel = parallel,
         .memory_limit = memory_limit,
         .input_format = input_format,
     }) catch |err| switch (err) {
@@ -2580,8 +2828,8 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
         else => return ctx.diags.fail(error.ExecError, toks[1].line, "PROC SORT: out-of-core sort failed ({s})", .{@errorName(err)}),
     };
 
-    if (trace_plan) std.debug.print("OPENSAS_PLAN scan={s} columns={d} op=sort sink={s} rows={d} batches={d} output={d} limit={d} peak={d} runs={d} passes={d} spill_write={d} spill_read={d}\n", .{
-        if (cached != null) "work" else if (input_format == .xpt) "xpt" else "native", input_projection.len, @tagName(dest), result.rows_in, result.batches, result.rows_out, budget.limit, budget.peak, result.runs_created, result.merge_passes, result.pool_stats.bytes_written_disk, result.pool_stats.bytes_read_disk,
+    if (trace_plan) std.debug.print("OPENSAS_PLAN scan={s} columns={d} op=sort sink={s} rows={d} batches={d} output={d} limit={d} peak={d} runs={d} passes={d} spill_write={d} spill_read={d} workers={d} parallel_runs={d} worker_bytes={d}\n", .{
+        if (cached != null) "work" else if (input_format == .xpt) "xpt" else "native", input_projection.len, @tagName(dest), result.rows_in, result.batches, result.rows_out, budget.limit, budget.peak, result.runs_created, result.merge_passes, result.pool_stats.bytes_written_disk, result.pool_stats.bytes_read_disk, @as(usize, if (result.parallel_runs > 0) 2 else 1), result.parallel_runs, result.worker_bytes,
     });
     if (trace_sort) {
         const stats = result.pool_stats;
@@ -2592,18 +2840,101 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     }
 
     try publishResult(ctx, io, scratch_a, dest, out_target, out_view, result.rows_out, !in_place or data_opts.len > 0);
-    return true;
+    return .executed;
 }
 
-fn publishStreamed(ctx: *StepCtx, io: Io, scratch_a: std.mem.Allocator, pending: *sas.engine.output.Pending, out_target: []const u8, out_view: *const sas.dataset.Dataset, rows: usize, update_last: bool) sas.diag.Error!void {
+/// Finalize all WORK stores and stage the entire directory change set
+/// before installing anything. Only infallible catalog updates follow it.
+fn publishDataGroup(ctx: *StepCtx, io: Io, a: std.mem.Allocator, outputs: []stream_step.Output, budget: *const sas.engine.Budget) sas.diag.Error!void {
+    const member = sas.engine.member_files;
+    const Staged = struct {
+        work: ?*sas.dataset.Dataset = null,
+        stored_name: []const u8 = "",
+        labels: ?Io.File.Atomic = null,
+    };
+    const staged = try a.alloc(Staged, outputs.len);
+    @memset(staged, .{});
+    defer for (staged) |*s| {
+        if (s.labels) |*file| file.deinit(io);
+        if (s.work) |ds| ds.deinit();
+    };
+    // Each packed spool can inflate substantially when unpacked into Values.
+    // Split the remaining conversion space across the simultaneous WORK results.
+    var work_count: usize = 0;
+    for (outputs) |*o| {
+        if (o.target.? == .work) work_count += 1;
+    }
+    const share = (budget.limit -| budget.used) / @max(work_count, 1);
+    var changes: std.ArrayList(member.Companion) = .empty;
+    var retire: usize = 0;
+    const lib = ctx.lib;
+    for (outputs, staged) |*o, *s| {
+        const name = o.ds.name;
+        switch (o.target.?) {
+            .work => |spool| {
+                const ds = try sas.dataset.Dataset.cloneOwned(lib.backing.?, &o.ds, name);
+                s.work = ds;
+                s.stored_name = try lib.arena.dupe(u8, name);
+                spool.resident_limit = @min(spool.resident_limit, share);
+                spool.install(ds) catch |err| {
+                    if (err == error.QueryCanceled) return cancel.report(ctx.diags);
+                    return ctx.diags.fail(error.ExecError, 0, "Cannot finish WORK member {s} ({t})", .{ name, err });
+                };
+                if (ds.rowCount() != o.rows) return ctx.diags.fail(error.ExecError, 0, "Incomplete WORK member {s}", .{name});
+                retire += 1;
+            },
+            .native => |dest| {
+                const pending = dest.pending.?;
+                const files = try stageMember(ctx, io, a, pending, name, &o.ds, &s.labels);
+                try changes.appendSlice(a, &.{
+                    .{ .path = try files.output(a, ".csv"), .existed = pending.expected.csv != null, .staged = null },
+                    .{ .path = try files.output(a, sas.io.label_ext), .existed = pending.expected.labels != null, .staged = if (s.labels) |*f| f else null },
+                    .{ .path = dest.path, .existed = pending.expected.native != null, .staged = &pending.file.? },
+                });
+                retire += pending.aliases.len;
+            },
+        }
+    }
+    try lib.reserveOutputs(retire);
+    const last = &outputs[outputs.len - 1];
+    const last_name = try lib.arena.dupe(u8, last.ds.name);
+    const syslast = try streamQualifiedUpper(lib.arena, last_name);
+    const sysnobs = try std.fmt.allocPrint(lib.arena, "{d}", .{last.rows});
+    if (changes.items.len == 0) try cancel.checkpoint(.publish, ctx.diags);
+    var cleanup_failed = false;
+    member.publishGroup(a, io, changes.items) catch |err| switch (err) {
+        error.QueryCanceled => return cancel.report(ctx.diags),
+        error.CommittedBackupCleanupFailed => cleanup_failed = true,
+        else => return ctx.diags.fail(error.ExecError, 0, "Could not publish DATA outputs ({t}).", .{err}),
+    };
+    for (outputs, staged) |*o, *s| {
+        if (s.work) |ds| {
+            lib.installWork(s.stored_name, ds);
+            s.work = null;
+            o.spool.report(o.ds.name);
+        } else {
+            for (o.target.?.native.pending.?.aliases) |alias| {
+                sas.dsfns.invalidateDiskMember(alias);
+                if (streamFindCachedSlot(lib, alias)) |slot| lib.removeAt(slot);
+            }
+        }
+        if (trace_plan) std.debug.print("OPENSAS_OUTPUT member={s} sink={s} rows={d} columns={d}\n", .{ o.ds.name, @tagName(o.target.?), o.rows, o.ds.columns.items.len });
+    }
+    lib.streamed_last = if (last.target.? == .native) .{ .name = last_name, .ctx = ctx, .load = loadStreamedLast } else null;
+    lib.macro_vars.putAssumeCapacity("syslast", syslast);
+    lib.macro_vars.putAssumeCapacity("sysnobs", sysnobs);
+    if (cleanup_failed) try ctx.diags.report(.err, 0, "Published DATA outputs but could not remove a backup.", .{});
+}
+
+fn stageMember(ctx: *StepCtx, io: Io, scratch_a: std.mem.Allocator, pending: *sas.engine.output.Pending, out_target: []const u8, out_view: *const sas.dataset.Dataset, labels: *?Io.File.Atomic) sas.diag.Error!sas.io.MemberFiles {
     const out_two = splitTwoLevel(ctx.librefs.items, out_target).?;
     const initial = sas.io.MemberFiles{ .dir = out_two.lr.dir, .member = out_two.ds };
     const lpath = if (pending.expected.labels) |old| old.path else try initial.output(scratch_a, sas.io.label_ext);
-    var labels: ?Io.File.Atomic = if (try sas.io.labelSidecar(scratch_a, out_view)) |meta|
+    labels.* = if (try sas.io.labelSidecar(scratch_a, out_view)) |meta|
         stageFile(io, lpath, meta) catch |err| return ctx.diags.fail(error.ExecError, 0, "Could not write label sidecar {s} ({t}).", .{ lpath, err })
     else
         null;
-    defer if (labels) |*file| file.deinit(io);
+
     // Re-resolve after staging. Never upgrade a new-only link to a
     // replacement, or retire a companion changed during the scan.
     const final = try resolveMember(scratch_a, io, ctx.diags, out_two.lr.dir, out_two.ds);
@@ -2611,6 +2942,13 @@ fn publishStreamed(ctx: *StepCtx, io: Io, scratch_a: std.mem.Allocator, pending:
         return ctx.diags.fail(error.ExecError, 0, "Cannot publish member {s} ({t}).", .{ out_target, err });
     if (!pending.expected.matches(current))
         return ctx.diags.fail(error.ExecError, 0, "Member {s} changed during execution.", .{out_target});
+    return final;
+}
+
+fn publishStreamed(ctx: *StepCtx, io: Io, scratch_a: std.mem.Allocator, pending: *sas.engine.output.Pending, out_target: []const u8, out_view: *const sas.dataset.Dataset, rows: usize, update_last: bool) sas.diag.Error!void {
+    var labels: ?Io.File.Atomic = null;
+    defer if (labels) |*file| file.deinit(io);
+    const final = try stageMember(ctx, io, scratch_a, pending, out_target, out_view, &labels);
     try cancel.checkpoint(.publish, ctx.diags);
     // Streamed members omit CSV. Retire an old CSV only as part of the
     // same publication as the native rows and their label metadata.
@@ -4865,15 +5203,16 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     for (extras, xds) |*x, xd| try applyDataOutput(a, &ex, x, xd, refs.items, stopped);
     if (diags.errSince(mark)) return;
 
+    // SAS reports the last declared member in SYSLAST and SYSNOBS.
+    if (!eqi(name, "_null_") and try commitOut(a, lib, diags, name, ds, stopped)) {
+        ds_committed = true;
+        try recordEncryptedOutput(lib, name, &primary.intent);
+    }
     for (extras, xds, 0..) |*x, xd, i| {
         if (try commitOut(a, lib, diags, x.name, xd, stopped)) {
             xds_committed[i] = true;
             try recordEncryptedOutput(lib, x.name, &x.intent);
         }
-    }
-    if (!eqi(name, "_null_") and try commitOut(a, lib, diags, name, ds, stopped)) {
-        ds_committed = true;
-        try recordEncryptedOutput(lib, name, &primary.intent);
     }
 }
 
@@ -5333,7 +5672,7 @@ fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *
     var discard: std.ArrayList(u8) = .empty;
     // STAT-CALIS-003: CALIS tests its tables itself (calis_groups.zig) and
     // fails loud on any selection it cannot honour.
-    const routed = eqi(proc, "univariate") or eqi(proc, "corr") or eqi(proc, "ttest") or eqi(proc, "npar1way") or eqi(proc, "mixed") or eqi(proc, "contents") or eqi(proc, "genmod") or eqi(proc, "calis") or eqi(proc, "freq");
+    const routed = eqi(proc, "means") or eqi(proc, "summary") or eqi(proc, "univariate") or eqi(proc, "corr") or eqi(proc, "ttest") or eqi(proc, "npar1way") or eqi(proc, "mixed") or eqi(proc, "contents") or eqi(proc, "genmod") or eqi(proc, "calis") or eqi(proc, "freq");
     // STAT-CONTENTS-001: DATASETS' CONTENTS statement produces the same ODS
     // tables but does not route them — a filtered listing would drop it silently.
     if (eqi(proc, "datasets") and ods_listing.open and ods_listing.filtered() and ods_listing.overall != .none and ods_listing.destination != .none and procHasStmt(toks, "contents"))
@@ -5344,11 +5683,11 @@ fn runProc(session_a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *
     // cannot honour an ODS SELECT/EXCLUDE list of object names: its listing
     // is held back and, when it printed anything, the step fails loudly
     // instead of listing nothing (SELECT) or everything (EXCLUDE). The Base
-    // reporting procedures below produce only Print, Summary, Report, Table
+    // reporting procedures below produce only Print, Report, Table
     // and SQL_Results, none of them a selectable name, so dropping (SELECT)
     // or keeping (EXCLUDE) their whole listing is what SAS 9.4 does (verified,
-    // STAT-ODSSEL-001 runs: PRINT, MEANS, REPORT, TABULATE, SQL).
-    const whole_listing = for ([_][]const u8{ "print", "means", "summary", "report", "tabulate", "sql" }) |b| {
+    // STAT-ODSSEL-001 runs: PRINT, REPORT, TABULATE, SQL).
+    const whole_listing = for ([_][]const u8{ "print", "report", "tabulate", "sql" }) |b| {
         if (eqi(proc, b)) break true;
     } else false;
     // CANDISC, HPCANDISC, DISCRIM and ACECLUS test each table against the
@@ -9028,7 +9367,7 @@ test "GAP-gapsexitingone §5d: main.zig's gaps exit 2 — and every split's typo
     try std.testing.expect(std.mem.indexOf(u8, log, "system option NOVNFERR is not supported") != null);
     // FILENAME concatenation, ODS OUTPUT/SELECT/EXCLUDE/TRACE, DATA-step LIST
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "filename both ('fa.txt' 'fb.txt');\n", &log));
-    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods output Summary=s;\n", &log));
+    try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods output EquivLimits=s;\n", &log));
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods select MyTable;\n", &log));
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods exclude MyTable;\n", &log));
     try std.testing.expectEqual(@as(u8, 2), try rcOf(a, &out, "ods trace on / excluded;\n", &log));
@@ -10129,7 +10468,7 @@ test "ODS destination wrappers preserve output and unsupported object or trace o
     inline for (.{
         .{ "ods select MyTable;\n", "ODS: unsupported selection object" },
         .{ "ods exclude MyTable;\n", "ODS: unsupported selection object" },
-        .{ "ods output Summary=s;\n", "ODS OUTPUT: unsupported table" },
+        .{ "ods output EquivLimits=s;\n", "ODS OUTPUT: unsupported table" },
         .{ "ods trace on / excluded;\n", "ODS TRACE: unsupported option" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -10340,6 +10679,18 @@ test "BUG-marginunitmmpt: OPTIONS margin units accept IN/CM but reject MM/PT" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "SQL limits count WHERE matches before ordering and preserve the input" {
+    try expectPutLog(
+        "data src; do id=1 to 9; g=mod(id,2); obs=1; output; end; run;\n" ++
+            "options firstobs=2 obs=4; proc sql;\n" ++
+            "create table a as select id from src where g=1 order by id desc;\n" ++
+            "create table b as select id from src(where=(obs=1) obs=3) where g=1; quit;\n" ++
+            "options firstobs=1 obs=max; data _null_; set a; put id; run;\n" ++
+            "data _null_; set b; put id; run; data _null_; set src(firstobs=max); put id; run;\n",
+        "7\n5\n3\n3\n5\n9\n",
+    );
 }
 
 test "BUG-optionsstmtswallow: OPTIONS fails LOUD on typos/unsupported; the inert allowlist + honoured set stay accepted" {
@@ -12746,6 +13097,44 @@ test "histogram statistical insets reuse EDF bounds, formatted skewness and labe
     try std.testing.expect(std.mem.indexOf(u8, out.items, "Pr > D >0.150") != null);
 }
 
+test "ODS Summary captures raw statistics alongside OUTPUT and respects path selection" {
+    try expectPutLog(
+        \\data d; do x=1 to 3; output; end; run;
+        \\ods exclude Means.Summary;
+        \\ods output Summary=s;
+        \\proc means data=d n mean n std maxdec=0;
+        \\  var x;
+        \\  output out=o sum=total;
+        \\run;
+        \\data _null_; set s; put x_N= x_Mean= x_StdDev=; run;
+        \\data _null_; set o; put total=; run;
+    , "x_N=3 x_Mean=2 x_StdDev=1\ntotal=6\n");
+}
+
+test "ODS Summary is distinct from silent SUMMARY and MEANS NOPRINT" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = sas.diag.Diagnostics.init(a);
+    var listing: std.ArrayList(u8) = .empty;
+    try interpret(a, &listing, &d,
+        \\data d; x=1; run;
+        \\data keepme; marker=77; run;
+        \\ods output Summary=keepme;
+        \\proc means data=d noprint sum; var x; run;
+        \\ods output Summary=s;
+        \\proc summary data=d sum; var x; run;
+        \\ods output Summary=e;
+        \\proc means data=d; where 1=0; var x; run;
+        \\data _null_; set keepme; a=exist('work.s'); b=exist('work.e'); put marker= a= b=; run;
+    , null);
+    try std.testing.expect(!d.hasErrors());
+    try std.testing.expectEqualStrings("", listing.items);
+    const log = try d.render();
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "Output 'Summary' was not created"));
+    try std.testing.expect(std.mem.indexOf(u8, log, "marker=77 a=0 b=0") != null);
+}
+
 test "unmatched ODS OUTPUT warns and lets CORR and later steps run" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -13542,10 +13931,14 @@ test "OPTIONS MEMSIZE validates its value and resets between runs" {
     try std.testing.expect(std.mem.indexOf(u8, log, "Invalid value for the MEMSIZE option.") != null);
     try std.testing.expectEqual(@as(?usize, 2 * 1024 * 1024), sas.io.global_memsize_bytes);
 
-    // A generated WORK row now obeys the same limit. Test admission and
-    // SORT separately so an earlier DATA failure cannot mask the SORT.
+    // Generated loops reserve their buffers before execution. CALL MISSING
+    // still takes the ordinary route and reaches the WORK row check.
     try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out,
         "options memsize=1; data d; do x=1 to 2; output; end; run;",
+        &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, log, "MEMSIZE=1 is too small for DATA step buffers") != null);
+    try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out,
+        "options memsize=1; data d; do x=1 to 2; call missing(y); output; end; run;",
         &log, std.testing.io));
     try std.testing.expect(std.mem.indexOf(u8, log, "is too small for one WORK row") != null);
     try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out,
@@ -14260,7 +14653,68 @@ test "streaming DATA step filters before _N_, retains across pages and writes pr
     try t.expectEqualStrings("seq,Index,5.,\n", try tmp.dir.readFileAlloc(t.io, "view.labels", a, .limited(1024)));
 }
 
-test "streaming DATA step leaves random, multiple and variable-width inputs to the interpreter" {
+test "streaming UPDATE runs the program per transaction and automatically writes only the last change" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const setup = try std.fmt.allocPrint(a, "libname o '{s}'; data o.master; id=2; x=20; run; " ++
+        "data o.changes; id=2; x=7; output; x=.; output; id=4; x=9; output; run;", .{dir});
+    try t.expectEqual(0, try rcOfIo(a, &out, setup, &log, t.io));
+    const job = try std.fmt.allocPrint(a, "libname o '{s}'; options memsize=128k; data o.updated; " ++
+        "update o.master(in=m) o.changes(in=c) end=done; by id; " ++
+        "x=x+100; iter=_n_; mask=m+2*c; final=done; run;", .{dir});
+    try t.expectEqual(0, try rcOfIo(a, &out, job, &log, t.io));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "updated.csv", .{}));
+    const file = try tmp.dir.readFileAlloc(t.io, "updated.sas7bdat", a, .limited(1024 * 1024));
+    const ds = try sas.sas7bdat.read(a, file, "updated");
+    try t.expectEqual(2, ds.rowCount());
+    try t.expectEqual(5, ds.columns.items.len);
+    const expected = [_][5]f64{ .{ 2, 207, 2, 3, 0 }, .{ 4, 109, 3, 2, 1 } };
+    for (expected, 0..) |row, i| {
+        for ([_][]const u8{ "id", "x", "iter", "mask", "final" }, row) |col, value|
+            try t.expectEqual(value, ds.row(i)[ds.indexOf(col).?].num);
+    }
+}
+
+test "streaming positional MERGE reads through the longest input and clears exhausted columns" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const setup = try std.fmt.allocPrint(a, "libname o '{s}'; data o.a; x=31; output; x=11; output; run; data o.b; y=9; run;", .{dir});
+    try t.expectEqual(0, try rcOfIo(a, &out, setup, &log, t.io));
+    const job = try std.fmt.allocPrint(a, "libname o '{s}'; options memsize=128k; data o.paired; " ++
+        "merge o.a(in=l) o.b(in=r) end=done; mask=l+2*r; final=done; run;", .{dir});
+    try t.expectEqual(0, try rcOfIo(a, &out, job, &log, t.io));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "paired.csv", .{}));
+    const file = try tmp.dir.readFileAlloc(t.io, "paired.sas7bdat", a, .limited(1024 * 1024));
+    const ds = try sas.sas7bdat.read(a, file, "paired");
+    try t.expectEqual(2, ds.rowCount());
+    try t.expectEqual(4, ds.columns.items.len);
+    for ([_]f64{ 31, 11 }, 0..) |x, i| {
+        const row = ds.row(i);
+        try t.expectEqual(x, row[ds.indexOf("x").?].num);
+        try t.expectEqual(@as(f64, if (i == 0) 3 else 1), row[ds.indexOf("mask").?].num);
+        try t.expectEqual(@as(f64, @floatFromInt(i)), row[ds.indexOf("final").?].num);
+    }
+    try t.expectEqual(9, ds.row(0)[ds.indexOf("y").?].num);
+    try t.expect(ds.row(1)[ds.indexOf("y").?].isMissing());
+}
+
+test "streaming DATA step repeats SET members, reads by position and declines interleaving" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -14273,8 +14727,17 @@ test "streaming DATA step leaves random, multiple and variable-width inputs to t
     var log: []const u8 = "";
     const setup = try std.fmt.allocPrint(a, "libname o '{s}'; data o.src; s='abc'; output; s='xyz'; output; run;", .{dir});
     try t.expectEqual(0, try rcOfIo(a, &out, setup, &log, t.io));
+    const repeat_program = try std.fmt.allocPrint(a, "libname o '{s}'; options memsize=128k; data o.twice; set o.src o.src; run;", .{dir});
+    try t.expectEqual(0, try rcOfIo(a, &out, repeat_program, &log, t.io));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "twice.csv", .{}));
+    const file = try tmp.dir.readFileAlloc(t.io, "twice.sas7bdat", a, .limited(1024 * 1024));
+    const twice = try sas.sas7bdat.read(a, file, "twice");
+    try t.expectEqual(4, twice.rowCount());
+    for ([_][]const u8{ "abc", "xyz", "abc", "xyz" }, 0..) |s, i|
+        try t.expectEqualStrings(s, twice.row(i)[twice.indexOf("s").?].str);
+
     const cases = [_][]const u8{
-        "data o.both; set o.src o.src; run;",
+        "data o.both; set o.src o.src; by s; run;",
         "data o.lookup; p=2; set o.src point=p; output; stop; run;",
         "data o.unknown; set o.src; retain t; if _n_=1 then t=s; run;",
         "data o.stateful; set o.src; prev=ranuni(1); run;",
@@ -14282,12 +14745,112 @@ test "streaming DATA step leaves random, multiple and variable-width inputs to t
     for (cases, [_][]const u8{ "both", "lookup", "unknown", "stateful" }, [_]usize{ 4, 1, 2, 2 }) |body, name, count| {
         const src = try std.fmt.allocPrint(a, "libname o '{s}'; options memsize=1m; {s}", .{ dir, body });
         try t.expectEqual(0, try rcOfIo(a, &out, src, &log, t.io));
-        try tmp.dir.access(t.io, try std.fmt.allocPrint(a, "{s}.csv", .{name}), .{});
+        const csv = try std.fmt.allocPrint(a, "{s}.csv", .{name});
+        if (eqi(name, "lookup")) try t.expectError(error.FileNotFound, tmp.dir.access(t.io, csv, .{})) else try tmp.dir.access(t.io, csv, .{});
         const path = try std.fmt.allocPrint(a, "{s}.sas7bdat", .{name});
         const bytes = try tmp.dir.readFileAlloc(t.io, path, a, .limited(1024 * 1024));
         const ds = try sas.sas7bdat.read(a, bytes, name);
         try t.expectEqual(count, ds.rowCount());
         if (eqi(name, "lookup")) try t.expectEqualStrings("xyz", ds.row(0)[ds.indexOf("s").?].str);
+    }
+}
+
+test "DATA arrays retain every initialized member and keep temporary slots private" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const saved = require_engine;
+    require_engine = true;
+    defer require_engine = saved;
+    const setup = "data src;id=1;output;id=2;output;run;";
+    const body =
+        \\data _null_;set src;
+        \\array tmp[2] _temporary_ (1 2);
+        \\array v[2] x y (7);
+        \\array nums[*] _numeric_;
+        \\if id=1 then y=8;
+        \\do i=1 to dim(v);tmp[i]+v[i];end;
+        \\n=dim(nums);put 'ROW ' id n tmp[1] tmp[2];run;
+    ;
+    for ([_][]const u8{ "", "options memsize=128k;" }) |limit| {
+        const job = try std.mem.concat(a, u8, &.{ setup, limit, body });
+        try t.expectEqual(0, try rcOfIo(a, &out, job, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, "Partial value initialization of the array v.") != null);
+        try t.expect(std.mem.indexOf(u8, log, "ROW 1 3 8 10\nROW 2 3 15 18") != null);
+        const bad = try std.mem.concat(a, u8, &.{ limit, "data _null_;array x[2] _temporary_;i=3;put x[i];put 'AFTER';run;" });
+        try t.expectEqual(1, try rcOfIo(a, &out, bad, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, "Array subscript 3 out of range") != null);
+        try t.expect(std.mem.indexOf(u8, log, "i=3 _ERROR_=1 _N_=1") != null);
+        try t.expect(std.mem.indexOf(u8, log, "AFTER") == null);
+    }
+}
+
+test "multiple OUTPUT destinations preserve the row at each write and use independent descriptors" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const setup = "data src;id=1;v=10;output;id=2;v=20;output;run;";
+    const body =
+        \\data one(keep=id v rename=(v=first)) two(keep=v rename=(v=y) where=(y>10)) empty(keep=id);
+        \\set src;
+        \\if id=1 then do; output ONE two;v=11;output work.one two;delete;end;
+        \\output two two;
+        \\run;
+        \\%put LAST &syslast &sysnobs;
+        \\data _null_;set one;put 'ONE ' id first;run;
+        \\data _null_;set two;put 'TWO ' y;run;
+    ;
+    const saved = require_engine;
+    require_engine = true;
+    defer require_engine = saved;
+    for ([_][]const u8{ "", "options memsize=128k;" }) |limit| {
+        const job = try std.mem.concat(a, u8, &.{setup, limit, body});
+        try t.expectEqual(0, try rcOfIo(a, &out, job, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, "LAST WORK.EMPTY 0") != null);
+        try t.expect(std.mem.indexOf(u8, log, "ONE 1 10\nONE 1 11") != null);
+        try t.expect(std.mem.indexOf(u8, log, "TWO 11\nTWO 20\nTWO 20") != null);
+        const bad = try std.mem.concat(a, u8, &.{ setup, limit, "data a b; set src; put 'BAD ROW';if 0 then output typo;run;" });
+        try t.expectEqual(1, try rcOfIo(a, &out, bad, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, "not in the list of output data sets") != null);
+        try t.expect(std.mem.indexOf(u8, log, "BAD ROW") == null);
+    }
+}
+
+test "indexed SET preserves duplicate order, errors and the last lookup across misses" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    defer resetRcSignals();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    var log: []const u8 = "";
+    const setup =
+        \\data x(index=(pair=(id g)));length g $1;g='a';id=1;v=12;output;v=9;output;run;
+        \\data driver; length g $1;g='a';id=1;output;output;output;g='b';output;g='a';output;run;
+    ;
+    const job =
+        \\data y;set driver nobs=m;set x key=pair nobs=n;
+        \\rc=_iorc_;err=_error_;_error_=0;run;
+        \\data _null_;set y;put 'K ' v rc err;run;
+        \\data _null_;do i=n to 0 by -1;set x point=i nobs=n;put 'P ' v _error_;_error_=0;end;stop;run;
+    ;
+    for ([_][]const u8{ "", "options memsize=128k;" }) |limit| {
+        const src = try std.mem.concat(a, u8, &.{setup, limit, job});
+        try t.expectEqual(0, try rcOfIo(a, &out, src, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, "K 12 0 0\nK 9 0 0\nK 9 1230015 1\nK 9 1230015 1\nK 12 0 0") != null);
+        try t.expect(std.mem.indexOf(u8, log, "P 9 0\nP 12 0") != null);
+        try t.expect(std.mem.indexOf(u8, log, "P 12 1") != null);
+        const bad = try std.mem.concat(a, u8, &.{ setup, limit, "data y;set driver;set x key=id;run;" });
+        try t.expectEqual(1, try rcOfIo(a, &out, bad, &log, t.io));
+        try t.expect(std.mem.indexOf(u8, log, "does not contain the index") != null);
     }
 }
 

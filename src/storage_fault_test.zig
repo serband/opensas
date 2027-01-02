@@ -154,6 +154,7 @@ pub fn memberFailures(run: anytype) !void {
     const no_labels = try std.mem.concat(a, u8, &.{ prefix, "data o.dest; id=99;run;" });
     const in_place = try std.mem.concat(a, u8, &.{ prefix, "options memsize=1m; proc sort data=o.dest; by id;run;" });
     const create = try std.mem.concat(a, u8, &.{ prefix, "options memsize=1m; data o.fresh;set o.src;run;" });
+    const group = try std.mem.concat(a, u8, &.{ prefix, "options memsize=256k; data o.dest w o.fresh; set o.src; output; run;" });
     const names = [_][]const u8{ "dest.sas7bdat", "dest.csv", "dest.labels" };
     var saved: [names.len][]const u8 = undefined;
     for (names, &saved) |name, *bytes| bytes.* = try tmp.dir.readFileAlloc(t.io, name, a, .limited(65536));
@@ -178,6 +179,10 @@ pub fn memberFailures(run: anytype) !void {
         .{ .job = no_labels, .fault = .{ .kind = .rename, .suffix = ".sas7bdat" } },
         .{ .job = in_place, .fault = .{ .kind = .rename, .suffix = ".sas7bdat" } },
         .{ .job = create, .fault = .{ .kind = .link, .suffix = ".sas7bdat" } },
+        // The first member has already replaced its old rows and labels.
+        // The second must roll it back, including the retired CSV.
+        .{ .job = group, .fault = .{ .kind = .link, .suffix = "fresh.labels" } },
+        .{ .job = group, .fault = .{ .kind = .link, .suffix = "fresh.sas7bdat" } },
     }) |case| {
         const rc = try run(a, &out, case.job, &log, Fault.arm(case.fault));
         try Fault.check();
@@ -388,7 +393,7 @@ pub fn cancellations(run: anytype) !void {
     var log: []const u8 = "";
     const setup = try std.mem.concat(a, u8, &.{
         prefix,
-        \\data o.src; length tag $48; label id='Incoming'; tag='x'; do id=2048 to 1 by -1;output;end;run;
+        \\data o.src(index=(id)); length tag $48; label id='Incoming'; tag='x'; do id=2048 to 1 by -1;output;end;run;
         \\data o.dest; label id='Original'; id=77;output;id=42;output;run;
     });
     try t.expectEqual(0, try run(a, &out, setup, &log, t.io));
@@ -409,10 +414,16 @@ pub fn cancellations(run: anytype) !void {
     const Case = struct { at: cancel.Point, job: []const u8, skip: usize = 0, spilled: bool = false };
     for ([_]Case{
         .{ .at = .scan, .job = copy },
+        // All tags match. Cancel inside a transaction group, after explicit
+        // OUTPUT has already staged several batches in the replacement.
+        .{ .at = .data, .job = "data o.dest; update o.src(obs=1) o.src; by tag; output; run;", .skip = 1100 },
         .{ .at = .sort_run, .job = sort },
+        .{ .at = .sort_worker, .job = "options memsize=1m; proc sort data=o.src out=o.dest threads equals; by id; run;" },
         .{ .at = .merge, .job = sort, .skip = 1, .spilled = true },
         .{ .at = .work_flush, .job = "data w; set o.src; run;", .spilled = true },
         .{ .at = .publish, .job = "data w; set o.src; run;", .spilled = true },
+        .{ .at = .index_probe, .job = "data o.dest; do j=1 to 2048; set o.src point=j; output; end; stop; run;", .skip = 1000 },
+        .{ .at = .index_probe, .job = "data o.dest; do id=1 to 2048; set o.src key=id; output; end; stop; run;", .skip = 40, .spilled = true },
         .{ .at = .index_build, .job = join, .spilled = true },
         .{ .at = .index_probe, .job = join, .skip = 3, .spilled = true },
         .{
@@ -423,9 +434,13 @@ pub fn cancellations(run: anytype) !void {
         },
         .{ .at = .publish, .job = "proc sql; select id from o.src; quit;" },
         .{ .at = .data, .job = "%macro loop; %do i=1 %to 3; data o.dest; set o.src; run; %put SHOULD_NOT_RUN; %end; %mend; %loop;", .skip = 20 },
+        .{ .at = .data, .job = "data o.dest; array a[2] _temporary_ (1 2); do id=1 to 2048; a[1]+id; output; end; run;", .skip = 75 },
         .{ .at = .output, .job = copy },
         .{ .at = .publish, .job = copy },
+        .{ .at = .publish, .job = "data o.dest w o.second; set o.src; run;", .skip = 1, .spilled = true },
+        .{ .at = .output, .job = "data o.dest w o.second; set o.src; run;", .skip = 1, .spilled = true },
     }) |case| {
+        if (@import("builtin").single_threaded and case.at == .sort_worker) continue;
         var counts = resources.Counters{};
         const previous = resources.active;
         resources.active = &counts;

@@ -10,6 +10,7 @@ const Budget = @import("budget.zig").Budget;
 pub const Options = struct {
     keys: []const sort.SortKey,
     nodupkey: bool = false,
+    parallel: bool = false,
     linguistic: bool = false,
     block_size: usize = 65536,
 };
@@ -59,6 +60,7 @@ pub fn executeRows(budget: *Budget, io: ?std.Io, schema: []const ct.ColSpec, cou
         .run_memory_budget = @min(workspace / 2, run_bytes),
         .packed_runs = pack,
         .sequential_runs = pack and io != null,
+        .worker_budget = if (opts.parallel and pack and io != null) budget else null,
     });
     return .{ .stats = stats, .pool = pool.getStats() };
 }

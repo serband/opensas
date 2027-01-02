@@ -886,9 +886,10 @@ fn toNum(v: Value) f64 {
 
 // The listing table is 76 columns wide: N in a right-justified width-12 field,
 // then Mean / Std Dev / Minimum / Maximum each right-justified in width 16.
-const default_stats = [_]StatKind{ .n, .mean, .std, .min, .max };
+pub const ods_summary = @import("stat/ods_summary.zig");
+pub const default_stats = [_]StatKind{ .n, .mean, .std, .min, .max };
 
-const Stats = struct {
+pub const Stats = struct {
     n: usize,
     sumw: f64 = std.math.nan(f64), // Σ wᵢ (== n unweighted); stderr/t/probt/lclm/uclm divide by this, not n (BUG-meanswstderr)
     se_ok: bool = true, // PROC MEANS/SUMMARY: STDERR/T/PROBT/LCLM/UCLM are missing unless VARDEF=DF
@@ -929,9 +930,9 @@ const Stats = struct {
 /// VARDEF= divisor for variance/std/CV/stderr (BUG-statvardef): DF = n−1
 /// (default), N = n, WEIGHT/WGT = Σwᵢ, WDF = Σwᵢ−1. Unweighted Σwᵢ == n, so
 /// WGT↔N and WDF↔DF coincide without a WEIGHT statement.
-const VarDef = enum { df, n, wgt, wdf };
+pub const VarDef = enum { df, n, wgt, wdf };
 
-fn varDefFromName(v: []const u8) ?VarDef {
+pub fn varDefFromName(v: []const u8) ?VarDef {
     if (eqi(v, "df")) return .df;
     if (eqi(v, "n")) return .n;
     if (eqi(v, "weight") or eqi(v, "wgt")) return .wgt;
@@ -945,9 +946,13 @@ fn varDefFromName(v: []const u8) ?VarDef {
 /// (Base SAS 9.4 Procedures Guide, PROC MEANS statement, printed pp.1491–1492) is
 /// P1/P5/P10/P20/P25(Q1)/P30/P40/P50(MEDIAN)/P60/P70/P75(Q3)/P80/P90/P95/P99 plus
 /// QRANGE — all decoded below (GAP-meanspctlkeywords added the middle six).
-const StatKind = enum { n, mean, std, min, max, sum, sumwgt, nmiss, median, q1, q3, var_, cv, stderr, range, p1, p5, p10, p20, p30, p40, p60, p70, p80, p90, p95, p99, qrange, mode, css, uss, lclm, uclm, t, probt, skewness, kurtosis };
+pub const StatKind = enum { n, mean, std, min, max, sum, sumwgt, nmiss, median, q1, q3, var_, cv, stderr, range, p1, p5, p10, p20, p30, p40, p60, p70, p80, p90, p95, p99, qrange, mode, css, uss, lclm, uclm, t, probt, skewness, kurtosis };
 
-fn statFromKw(text: []const u8) ?StatKind {
+pub fn statHeadOverride(kw: []const u8) []const u8 {
+    return if (eqi(kw, "p25")) "25th Pctl" else if (eqi(kw, "p50")) "50th Pctl" else if (eqi(kw, "p75")) "75th Pctl" else "";
+}
+
+pub fn statFromKw(text: []const u8) ?StatKind {
     if (eqi(text, "n")) return .n;
     if (eqi(text, "mean")) return .mean;
     if (eqi(text, "std") or eqi(text, "stddev")) return .std;
@@ -1353,7 +1358,7 @@ fn clmValueAlpha(has_l: bool, has_u: bool, alpha: f64) f64 {
     return if (has_l != has_u) 2.0 * alpha else alpha;
 }
 
-fn clmAlphaKinds(stats: []const StatKind, alpha: f64) f64 {
+pub fn clmAlphaKinds(stats: []const StatKind, alpha: f64) f64 {
     var l = false;
     var u = false;
     for (stats) |k| {
@@ -1375,7 +1380,7 @@ fn clmAlphaOut(oss: []const OutStat, alpha: f64) f64 {
 
 /// statValue with ALPHA-aware CLM limits (BUG-meansoptnoop): mean ± t(1−α/2, n−1)·SE.
 /// alpha == 0.05 (the default) reproduces statValue's hard-coded 95% exactly.
-fn statValueA(k: StatKind, s: Stats, alpha: f64) f64 {
+pub fn statValueA(k: StatKind, s: Stats, alpha: f64) f64 {
     // MEANS/SUMMARY: SUMWGT of no nonmissing value is missing in the listing
     // and in OUT= (SAS run), not UNIVARIATE's 0.
     if (k == .sumwgt and s.n == 0) return std.math.nan(f64);
@@ -1621,7 +1626,7 @@ pub fn runMeans(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) diag.
                     try stats.append(arena, sk);
                     // P25/P50/P75 head their column by the keyword (SAS run:
                     // `25th Pctl`, not `Lower Quartile`).
-                    try stat_heads.append(arena, if (eqi(kw, "p25")) "25th Pctl" else if (eqi(kw, "p50")) "50th Pctl" else if (eqi(kw, "p75")) "75th Pctl" else "");
+                    try stat_heads.append(arena, statHeadOverride(kw));
                 }
                 else if (is_opt) {
                     // SUMSIZE= is a memory-allowance tuning knob (SAS 9.4 PROC
@@ -1920,14 +1925,17 @@ pub fn runMeans(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) diag.
     const fcol = try selection.Roles.numeric(ds, freq_var, "FREQ", diags, toks[0].line);
     const wcol = try selection.Roles.numeric(ds, weight_var, "WEIGHT", diags, toks[0].line);
     const input_view = try selection.View.init(arena, selected_input, .{ .frequency = fcol, .weight = wcol });
+    // EXCLNPWGT excludes measurements. The Summary object still has a
+    // level and its original N Obs even when all weights are excluded.
+    const exclude_at_level = exclnpwgt and wcol != null and out_stmts.items.len == 0;
     const analysis_view = try input_view.select(arena, .{
         .frequency = .truncate_positive,
         // MEANS counts zero/negative weights unless EXCLNPWGT is requested.
         // Missing weights remain here for existing NMISS/CLASS accounting;
         // each numerical kernel applies its own per-variable missing policy.
-        .weight = if (exclnpwgt) .positive_only else .preserve,
+        .weight = if (exclnpwgt and !exclude_at_level) .positive_only else .preserve,
     });
-    if (fcol != null or exclnpwgt) ds = try analysis_view.dataset(arena, true, diags);
+    if (fcol != null or (exclnpwgt and !exclude_at_level)) ds = try analysis_view.dataset(arena, true, diags);
 
     // FORMAT on a CLASS var → group + display by the formatted value
     // (NOTE-freqtablesfmt, tick167:176). Before the default analysis-var scan
@@ -1980,8 +1988,8 @@ pub fn runMeans(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) diag.
         var w: usize = 0;
         for (stats.items, 0..) |k, r| {
             var dup = false;
-            for (stats.items[0..r]) |e| {
-                if (e == k) dup = true;
+            for (stats.items[0..w], stat_heads.items[0..w]) |e, head| {
+                if (e == k and eqi(head, stat_heads.items[r])) dup = true;
             }
             if (!dup) {
                 stats.items[w] = k;
@@ -2261,33 +2269,64 @@ pub fn runMeans(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) diag.
     const slices = try bySlices(arena, ds.rows.items, obcols.items);
     const plain = [_][]const usize{ccols.items};
     const sets: []const []const usize = if (combos_req) combos.items else if (ccols.items.len > 0) &plain else &.{&.{}};
-    const ctx: MeansListing = .{ .ds = ds, .acols = acols.items, .wcol = wcol, .stats = chosen, .vardef = vardef, .maxdec = maxdec, .alpha = alpha, .heads = if (stats.items.len > 0) stat_heads.items else &.{}, .nobs = !nonobs, .count_w = if (fcol != null) 12 else std.fmt.count("{d}", .{countBasis(toks, raw, selected_input.ds)}), .classed = ccols.items.len > 0, .fmt_levels = fmt_levels.items };
+    const ctx: MeansListing = .{ .ds = ds, .exclude_at_level = exclude_at_level, .acols = acols.items, .wcol = wcol, .stats = chosen, .vardef = vardef, .maxdec = maxdec, .alpha = alpha, .heads = if (stats.items.len > 0) stat_heads.items else &.{}, .nobs = !nonobs, .count_w = if (fcol != null) 12 else std.fmt.count("{d}", .{countBasis(toks, raw, selected_input.ds)}), .classed = ccols.items.len > 0, .fmt_levels = fmt_levels.items };
     // SAS prints nothing for an input without observations.
     if (ds.rows.items.len == 0) return;
+    var capture: ?ods_summary.Table = if (cx.capture != null and cx.capture.?.wants("Summary"))
+        try ods_summary.Table.init(arena, diags, ds, .{
+            .by = obcols.items,
+            .class = ccols.items,
+            .variables = ctx.acols,
+            .stats = chosen,
+            .heads = ctx.heads,
+            .nobs = ctx.nobs,
+            .count_width = ctx.count_w,
+            .maxdec = maxdec,
+            .alpha = alpha,
+        })
+    else
+        null;
+    var printed = false;
+    for (slices, 0..) |bs, page| {
+        const proc_name: []const u8 = if (is_summary) "Summary" else "Means";
+        const path = if (bs.rep != null)
+            try std.fmt.allocPrint(arena, "{s}.ByGroup{d}.Summary", .{ proc_name, page + 1 })
+        else if (is_summary) "Summary.Summary" else "Means.Summary";
+        if (cx.listing) |listing| try listing.traceObject(arena, "Summary", "Summary statistics", "base.summary", path);
+        const visible = if (cx.listing) |listing| listing.accepts(path) else true;
+        if (!visible and capture == null) continue;
+        if (capture) |*result| if (bs.rep) |r| {
+            for (obcols.items, 0..) |ci, pos| result.cells[pos] = r[ci];
+        };
+        if (visible and !printed) try meansTitle(arena, out, lay, cx.page_titles);
+        for (sets) |cols| {
+            const groups = try collectGroupsRows(arena, bs.rows, cols, .data);
+            try sortClassGroups(arena, groups, bs.rows, cols, try ordsFor(arena, ccols.items, cords, cols), fmt_levels.items);
+            const values = try ctx.values(arena, groups, cols, ccols.items, obcols.items.len, &capture, visible);
+            if (!visible) continue;
+            if (printed) try out.append(arena, '\n');
+            if (bs.rep) |r| if (!io.global_nobyline) {
+                if (printed) try out.append(arena, '\n');
+                try meansByLine(arena, out, lay, ds, r, obcols.items);
+                if (!printed) try out.append(arena, '\n');
+            };
+            if (!printed) try lay.line(arena, out, if (is_summary) "The SUMMARY Procedure" else "The MEANS Procedure");
+            try means_listing.render(arena, out, lay, try ctx.table(arena, diags, cols, groups, values, null));
+            printed = true;
+        }
+    }
+    if (capture) |*result| if (result.ds.rows.items.len > 0) try cx.capture.?.publish(arena, diags, "Summary", &result.ds);
+}
+
+pub fn meansTitle(arena: std.mem.Allocator, out: *std.ArrayList(u8), lay: listing_center.Layout, page_titles: ?*const @import("sql.zig").Titles) !void {
     try out.append(arena, '\n');
-    if (cx.page_titles) |titles| {
+    if (page_titles) |titles| {
         var any = false;
         for (titles.titles) |ln| if (ln) |text| {
             try lay.line(arena, out, text);
             any = true;
         };
         if (any) try out.append(arena, '\n');
-    }
-    for (slices, 0..) |bs, page| {
-        for (sets, 0..) |cols, k| {
-            // Every table after the first starts after an extra blank line,
-            // under its BY line again (SAS run: `types () h` within BY g).
-            if (page > 0 or k > 0) try out.append(arena, '\n');
-            if (bs.rep) |r| if (!io.global_nobyline) {
-                if (page > 0 or k > 0) try out.append(arena, '\n');
-                try meansByLine(arena, out, lay, ds, r, obcols.items);
-                if (page == 0 and k == 0) try out.append(arena, '\n');
-            };
-            if (page == 0 and k == 0) try lay.line(arena, out, if (is_summary) "The SUMMARY Procedure" else "The MEANS Procedure");
-            const groups = try collectGroupsRows(arena, bs.rows, cols, .data);
-            try sortClassGroups(arena, groups, bs.rows, cols, try ordsFor(arena, ccols.items, cords, cols), fmt_levels.items);
-            try means_listing.render(arena, out, lay, try ctx.table(arena, diags, cols, groups, bs.rows));
-        }
     }
 }
 
@@ -2305,7 +2344,7 @@ fn countBasis(toks: []const Token, raw: *Dataset, selected: *Dataset) usize {
 /// The BY line of a MEANS page (SAS runs): `label=value` keys, flush left
 /// under NOCENTER, a dashed rule of LINESIZE with the keys centred under
 /// CENTER (the odd dash on the right).
-fn meansByLine(arena: std.mem.Allocator, out: *std.ArrayList(u8), lay: listing_center.Layout, ds: *Dataset, row: []const Value, bcols: []const usize) !void {
+pub fn meansByLine(arena: std.mem.Allocator, out: *std.ArrayList(u8), lay: listing_center.Layout, ds: *Dataset, row: []const Value, bcols: []const usize) !void {
     var keys: std.ArrayList(u8) = .empty;
     for (bcols, 0..) |ci, k| {
         const info = ds.columns.items[ci];
@@ -2323,9 +2362,43 @@ fn meansByLine(arena: std.mem.Allocator, out: *std.ArrayList(u8), lay: listing_c
 }
 
 /// The variable's label, when it has one.
-fn meansLabel(c: Column) ?[]const u8 {
+pub fn meansLabel(c: Column) ?[]const u8 {
     const l = std.mem.trimEnd(u8, c.label orelse return null, " ");
     return if (l.len == 0) null else l;
+}
+
+pub fn meansHeader(arena: std.mem.Allocator, sk: StatKind, alpha: f64) ![]const u8 {
+    return switch (sk) {
+        .sumwgt => "Sum Wgts",
+        .uss => "USS",
+        else => statHeaderA(arena, sk, alpha),
+    };
+}
+
+/// Format one already-reduced level for a streamed listing. Only the
+/// CLASS positions in rep are needed. The original observations stay on disk.
+pub fn summaryLevel(a: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, opts: ods_summary.Options, result: *const ods_summary.Table, rep: []Value) diag.Error!means_listing.Table {
+    for (opts.class, opts.by.len..) |ci, pos| rep[ci] = result.cells[pos];
+    const m = MeansListing{
+        .ds = ds,
+        .acols = opts.variables,
+        .wcol = null,
+        .stats = opts.stats,
+        .vardef = .df,
+        .maxdec = opts.maxdec,
+        .alpha = opts.alpha,
+        .heads = opts.heads,
+        .nobs = opts.nobs,
+        .count_w = opts.count_width,
+        .classed = opts.class.len > 0,
+        .fmt_levels = &.{},
+    };
+    const raw = try a.alloc(f64, m.stats.len * m.acols.len);
+    for (result.starts, 0..) |start, v| {
+        for (0..m.stats.len) |j| raw[j * m.acols.len + v] = result.cells[start + j].num;
+    }
+    const count: usize = if (result.nobs) |n| @intFromFloat(result.cells[n].num) else 0;
+    return m.table(a, diags, opts.class, &.{.{ .rep = rep, .rows = &.{} }}, raw, count);
 }
 
 /// The cells of one MEANS table (GAP-meanslisting, SAS runs). Integer counts
@@ -2334,6 +2407,7 @@ fn meansLabel(c: Column) ?[]const u8 {
 /// Pr > |t| PVALUE6.4 under its 8-wide header.
 const MeansListing = struct {
     ds: *Dataset,
+    exclude_at_level: bool = false,
     acols: []const usize,
     wcol: ?usize,
     stats: []const StatKind,
@@ -2352,20 +2426,43 @@ const MeansListing = struct {
     classed: bool,
     fmt_levels: []const FmtLevels,
 
-    fn listingHeader(arena: std.mem.Allocator, sk: StatKind, alpha: f64) ![]const u8 {
-        return switch (sk) {
-            .sumwgt => "Sum Wgts",
-            .uss => "USS",
-            else => statHeaderA(arena, sk, alpha),
-        };
+    // Compute each variable once per group, before any display formatting.
+    // A suppressed listing needs no display matrix.
+    fn values(m: MeansListing, arena: std.mem.Allocator, levels: []const MeansGroup, cols: []const usize, classes: []const usize, nby: usize, capture: *?ods_summary.Table, visible: bool) ![]const f64 {
+        const nrows = levels.len * m.acols.len;
+        const raw = try arena.alloc(f64, if (visible) nrows * m.stats.len else 0);
+        const val_alpha = clmAlphaKinds(m.stats, m.alpha);
+        for (levels, 0..) |g, l| {
+            if (capture.*) |*result| {
+                for (classes, nby..) |ci, i| {
+                    result.cells[i] = if (idxIn(cols, ci)) g.rep[ci] else if (m.ds.columns.items[ci].type == .char) .{ .str = "" } else Value.missing;
+                }
+                result.frequency(g.rows.len);
+            }
+            const measurements = if (m.exclude_at_level) blk: {
+                var kept: std.ArrayList([]const Value) = .empty;
+                for (g.rows) |row| if (row[m.wcol.?].num > 0) try kept.append(arena, row);
+                break :blk kept.items;
+            } else g.rows;
+            for (m.acols, 0..) |ci, v| {
+                var s = computeStatsV(measurements, ci, m.wcol, m.vardef);
+                if (m.wcol) |wc| {
+                    if (s.sumw == 0) s.uss = Value.missing.num;
+                    if (ods_summary.quantiles.needed(m.stats)) try ods_summary.quantiles.weighted(arena, measurements, ci, wc, &s);
+                }
+                for (m.stats, 0..) |sk, j| {
+                    const x: f64 = if (sk == .nmiss) @floatFromInt(nmissCountW(measurements, ci, m.wcol)) else statValueA(sk, s, val_alpha);
+                    if (visible) raw[j * nrows + l * m.acols.len + v] = x;
+                    if (capture.*) |*result| result.set(v, j, x);
+                }
+            }
+            if (capture.*) |*result| try result.ds.appendRow(result.cells);
+        }
+        return raw;
     }
 
-    fn table(m: MeansListing, arena: std.mem.Allocator, diags: *diag.Diagnostics, cols: []const usize, groups: []const MeansGroup, rows: []const []const Value) !means_listing.Table {
+    fn table(m: MeansListing, arena: std.mem.Allocator, diags: *diag.Diagnostics, cols: []const usize, levels: []const MeansGroup, raw: []const f64, streamed_count: ?usize) !means_listing.Table {
         const multi = m.acols.len > 1;
-        // Row layout: one row per (level, variable); a level without CLASS
-        // variables is the whole BY group.
-        const whole = [_]MeansGroup{.{ .rep = &.{}, .rows = rows }};
-        const levels: []const MeansGroup = if (cols.len == 0) &whole else groups;
         const nrows = levels.len * m.acols.len;
         const blank = try arena.alloc(bool, nrows);
         for (blank, 0..) |*b, r| b.* = r > 0 and r % m.acols.len == 0;
@@ -2374,7 +2471,7 @@ const MeansListing = struct {
         if (m.classed and m.nobs) {
             const cells = try arena.alloc([]const u8, nrows);
             for (levels, 0..) |g, l| for (0..m.acols.len) |v| {
-                cells[l * m.acols.len + v] = if (v == 0) try std.fmt.allocPrint(arena, "{d}", .{g.rows.len}) else "";
+                cells[l * m.acols.len + v] = if (v == 0) try std.fmt.allocPrint(arena, "{d}", .{streamed_count orelse g.rows.len}) else "";
             };
             const h = try means_listing.statHead(arena, "N Obs", @max(m.count_w, widest(cells)));
             try keys.append(arena, .{ .head = h.head, .width = h.width, .right = true, .cells = cells });
@@ -2391,20 +2488,15 @@ const MeansListing = struct {
             try keys.append(arena, .{ .head = try oneLine(arena, "Variable"), .width = @max(8, widest(names)), .right = false, .cells = names });
             if (any_label) try keys.append(arena, .{ .head = try oneLine(arena, "Label"), .width = @max(5, widest(labels)), .right = false, .cells = labels });
         }
-        const val_alpha = clmAlphaKinds(m.stats, m.alpha); // one-sided when LCLM or UCLM alone
         var stat_cols: std.ArrayList(means_listing.Col) = .empty;
         for (m.stats, 0..) |sk, j| {
             const cells = try arena.alloc([]const u8, nrows);
-            for (levels, 0..) |g, l| for (m.acols, 0..) |ci, v| {
-                const s = computeStatsV(g.rows, ci, m.wcol, m.vardef);
-                cells[l * m.acols.len + v] = switch (sk) {
-                    .n => try std.fmt.allocPrint(arena, "{d}", .{s.n}),
-                    .nmiss => try std.fmt.allocPrint(arena, "{d}", .{nmissCountW(g.rows, ci, m.wcol)}),
+            for (cells, raw[j * nrows ..][0..nrows]) |*cell, x| {
+                cell.* = switch (sk) {
+                    .n, .nmiss => try std.fmt.allocPrint(arena, "{d}", .{@as(usize, @intFromFloat(x))}),
                     else => blk: {
-                        const x = statValueA(sk, s, val_alpha);
                         // Missing or ±inf (BUG-procinf) prints `.`: at the decimal
                         // point under t Value and Pr > |t| (SAS run), else last.
-                        if (sk == .sumwgt and s.n == 0) break :blk ".";
                         // MAXDEC=d aligns it at the decimal point as well.
                         if (!std.math.isFinite(x)) break :blk if (sk == .t) ".  " else if (sk == .probt) ".    " else if (m.maxdec) |d| try std.fmt.allocPrint(arena, ".{s}", .{("        ")[0..d]}) else ".";
                         break :blk switch (sk) {
@@ -2414,14 +2506,14 @@ const MeansListing = struct {
                         };
                     },
                 };
-            };
+            }
             const data_w: usize = switch (sk) {
                 .n, .nmiss => @max(m.count_w, widest(cells)),
                 .t => 7,
                 .probt => 6,
                 else => @max(12, widest(cells)),
             };
-            const named = if (j < m.heads.len and m.heads[j].len > 0) m.heads[j] else try listingHeader(arena, sk, m.alpha);
+            const named = if (j < m.heads.len and m.heads[j].len > 0) m.heads[j] else try meansHeader(arena, sk, m.alpha);
             const h = try means_listing.statHead(arena, named, data_w);
             try stat_cols.append(arena, .{ .head = h.head, .width = h.width, .right = true, .cells = cells });
         }
@@ -2542,7 +2634,7 @@ fn rjust(arena: std.mem.Allocator, text: []const u8, w: usize) ![]const u8 {
 /// `wcol` names a WEIGHT column (BUG-meansweight): Mean = Σwᵢxᵢ/Σwᵢ, Sum = Σwᵢxᵢ,
 /// weighted Std/Var (CSS = Σwᵢ(xᵢ−x̄w)² over the VARDEF divisor), N = the non-
 /// missing-weight obs count. With `wcol == null` every weight is 1, so the math is
-/// identical to the unweighted case. Min/Max/median/quantiles ignore weights (SAS).
+/// identical to the unweighted case. Zero weights can still set the extremes.
 /// Resolve the WEIGHT column index. A named-but-absent weight var is an ERROR
 /// (BUG-weightvarcheck): `ds.indexOf` returning null is indistinguishable from
 /// "no WEIGHT statement", so a typo'd weight var silently produced UNWEIGHTED
@@ -2921,7 +3013,7 @@ fn appendCentered(arena: std.mem.Allocator, out: *std.ArrayList(u8), text: []con
     try out.append(arena, '\n');
 }
 
-fn byEqual(l: []const Value, r: []const Value, bcols: []const usize) bool {
+pub fn byEqual(l: []const Value, r: []const Value, bcols: []const usize) bool {
     for (bcols) |ci| if (cmpValue(l[ci], r[ci]) != .eq) return false;
     return true;
 }
@@ -3148,7 +3240,7 @@ fn statSuffix(kw: []const u8, k: StatKind) []const u8 {
 }
 
 /// SAS's spelling of a statistic keyword in AUTONAME output vars (`x_Mean`).
-fn statSasName(k: StatKind) []const u8 {
+pub fn statSasName(k: StatKind) []const u8 {
     return switch (k) {
         .n => "N",           .nmiss => "NMiss", .mean => "Mean", .std => "StdDev",
         .sumwgt => "SumWgt",
@@ -7381,7 +7473,7 @@ test "UNIVARIATE tests-for-location: exact signed-rank DP + p-value formatting (
 }
 
 /// Average finite measurements without overflowing their sum or halving subnormals.
-fn univMidpoint(lo: f64, hi: f64) f64 {
+pub fn univMidpoint(lo: f64, hi: f64) f64 {
     const sum = lo + hi;
     return if (std.math.isInf(sum)) lo / 2 + hi / 2 else sum / 2;
 }

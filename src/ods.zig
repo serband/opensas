@@ -6,7 +6,7 @@ const Dataset = @import("dataset.zig").Dataset;
 const Library = @import("exec.zig").Library;
 const Value = @import("value.zig").Value;
 const eq = std.ascii.eqlIgnoreCase;
-pub const names = [_][]const u8{ "ModelInfo", "ClassLevels", "Dimensions", "NObs", "IterHistory", "ConvergenceStatus", "CovParms", "FitStatistics", "Tests3", "ParmSearch", "LRT", "Statistics", "ConfLimits", "TTests", "Equality", "PearsonCorr", "SpearmanCorr", "KendallCorr", "PolychoricCorr", "PolyserialCorr", "SimpleStats", "OneWayFreqs", "CrossTabFreqs", "BarnardsTest", "RelRisk1ExactCL", "RelRisk2ExactCL", "RiskDiffCol1", "RiskDiffCol2", "Moments", "Quantiles", "BasicMeasures", "ParameterEstimates", "FitQuantiles", "GoodnessOfFit", "Bins", "HistogramBins", "PPPlot", "QQPlot", "FisherPearsonCorr", "FisherSpearmanCorr", "FisherPearsonPartialCorr", "FisherSpearmanPartialCorr", "VarInformation", "Cov", "Csscp", "Sscp", "PartialCov", "PartialCsscp", "CronbachAlpha", "CronbachAlphaDel", "HoeffdingCorr", "PartialPearsonCorr", "PartialSpearmanCorr", "PartialKendallCorr", "NLevels", "ChiSq", "OneWayChiSq", "OneWayLRChiSq", "List", "CrossList", "FishersExact", "PearsonChiSq", "LRChiSq", "MHChiSq", "FishersExactMC", "OneWayChiSqMC", "OneWayLRChiSqMC", "PearsonChiSqMC", "LRChiSqMC", "MHChiSqMC", "JTTestMC", "KappaMC", "WtKappaMC", "SymmetryMC", "PearsonCorrMC", "SpearmanCorrMC", "SomersDCRMC", "SomersDRCMC", "TauBMC", "TauCMC", "TrendTestMC", "OddsRatioExactCL", "CommonOddsRatioCL", "CommonOddsRatioTest", "EqualOddsRatios", "JTTest", "TrendTest", "McNemarsTest", "SymmetryTest", "KappaTest", "WtKappaTest" };
+pub const names = [_][]const u8{ "Summary", "ModelInfo", "ClassLevels", "Dimensions", "NObs", "IterHistory", "ConvergenceStatus", "CovParms", "FitStatistics", "Tests3", "ParmSearch", "LRT", "Statistics", "ConfLimits", "TTests", "Equality", "PearsonCorr", "SpearmanCorr", "KendallCorr", "PolychoricCorr", "PolyserialCorr", "SimpleStats", "OneWayFreqs", "CrossTabFreqs", "BarnardsTest", "RelRisk1ExactCL", "RelRisk2ExactCL", "RiskDiffCol1", "RiskDiffCol2", "Moments", "Quantiles", "BasicMeasures", "ParameterEstimates", "FitQuantiles", "GoodnessOfFit", "Bins", "HistogramBins", "PPPlot", "QQPlot", "FisherPearsonCorr", "FisherSpearmanCorr", "FisherPearsonPartialCorr", "FisherSpearmanPartialCorr", "VarInformation", "Cov", "Csscp", "Sscp", "PartialCov", "PartialCsscp", "CronbachAlpha", "CronbachAlphaDel", "HoeffdingCorr", "PartialPearsonCorr", "PartialSpearmanCorr", "PartialKendallCorr", "NLevels", "ChiSq", "OneWayChiSq", "OneWayLRChiSq", "List", "CrossList", "FishersExact", "PearsonChiSq", "LRChiSq", "MHChiSq", "FishersExactMC", "OneWayChiSqMC", "OneWayLRChiSqMC", "PearsonChiSqMC", "LRChiSqMC", "MHChiSqMC", "JTTestMC", "KappaMC", "WtKappaMC", "SymmetryMC", "PearsonCorrMC", "SpearmanCorrMC", "SomersDCRMC", "SomersDRCMC", "TauBMC", "TauCMC", "TrendTestMC", "OddsRatioExactCL", "CommonOddsRatioCL", "CommonOddsRatioTest", "EqualOddsRatios", "JTTest", "TrendTest", "McNemarsTest", "SymmetryTest", "KappaTest", "WtKappaTest" };
 const Request = struct { table: []const u8, target: []const u8, result: ?*Dataset = null };
 pub const Capture = struct {
     requests: std.ArrayList(Request) = .empty,
@@ -24,6 +24,11 @@ pub const Capture = struct {
             }
         }
         self.requests.clearRetainingCapacity();
+    }
+    /// A direct writer may consume the request only if it is the sole target.
+    pub fn onlyTarget(self: *const Capture, name: []const u8) ?[]const u8 {
+        if (self.requests.items.len != 1 or !self.wants(name)) return null;
+        return self.requests.items[0].target;
     }
     pub fn wants(self: *const Capture, name: []const u8) bool {
         for (self.requests.items) |r| if (eq(r.table, name)) return true;
@@ -209,7 +214,7 @@ test "FEAT-odsoutput parser is atomic and malformed unsupported requests stay lo
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_][]const u8{ "ods output Summary=x;", "ods output Moments=;", "ods output Moments=x(bogus);", "ods output Moments=x Summary=y;", "ods output Moments;", "ods output;", "ods output close junk;" }) |source| {
+    for ([_][]const u8{ "ods output EquivLimits=x;", "ods output Moments=;", "ods output Moments=x(bogus);", "ods output Moments=x EquivLimits=y;", "ods output Moments;", "ods output;", "ods output close junk;" }) |source| {
         var d = diag.Diagnostics.init(a);
         var capture: Capture = .{};
         try std.testing.expectError(error.ParseError, capture.parse(a, &d, try lex.tokenize(a, source, &d)));

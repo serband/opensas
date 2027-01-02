@@ -39,6 +39,7 @@ DS v1 label=[] type=[]
 V v1 1 grp 2 6 f=0.0 i=0.0 l=[Group]
 V v1 2 xx 1 8 f=8.2 i=0.0 l=[The X]
 S v1 copy=0 self=0
+NOTE: MERGE statement has more than one data set with repeats of BY values.
 DS v2 label=[two] type=[]
 V v2 1 grp 2 6 f=0.0 i=0.0 l=[Group]
 V v2 2 sub 2 3 f=0.0 i=0.0 l=[]

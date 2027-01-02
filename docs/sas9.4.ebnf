@@ -216,6 +216,10 @@ ods_output_stmt = "ODS" "OUTPUT" ( "CLOSE" | "CLEAR"
                   { ods_table_name "=" ( sas_name | two_level_name ) } ) ";" ; (* opensas *)
 ods_table_name  = name ; (* opensas *)
                  (* src/ods.zig registers the implemented typed producers.
+                    MEANS and SUMMARY PRINT emit Summary, including under
+                    ODS EXCLUDE ALL. Visible CLASS reports, BY, WEIGHT,
+                    FREQ and fixed percentiles can stream with MEMSIZE.
+                    NOPRINT suppresses object creation.
                     BY objects concatenate; requests expire after the next PROC.
                     An unmatched name warns and creates no dataset. Documented
                     statistical objects lacking producers give a gap diagnostic. *)
@@ -242,7 +246,7 @@ data_stmt      = "DATA" [ dataset { dataset } ] ";" ;             (* opensas *)
 dataset        = ( sas_name | two_level_name | "_NULL_" )
                  [ "(" ds_option { ds_option } ")" ] ;             (* opensas *)
 
-(* 3.1 Data set options (in DATA/SET/MERGE/OUTPUT and PROC dataset refs) *)
+(* 3.1 Data set options (in DATA/SET/MERGE and PROC dataset refs) *)
 ds_option      = "KEEP"   "=" var_list                            (* opensas *)
                | "DROP"   "=" var_list                            (* opensas *)
                | "RENAME" "=" "(" { var "=" var } ")"             (* opensas *)
@@ -250,8 +254,10 @@ ds_option      = "KEEP"   "=" var_list                            (* opensas *)
                | "IN"     "=" var                                 (* opensas *)
                | "FIRSTOBS" "=" number                             (* opensas: 1-based first obs read *)
                | "OBS"    "=" number                               (* opensas: last obs NUMBER read (upper bound) *)
-               ;   (* the supported set is exactly KEEP/DROP/RENAME/WHERE/IN/
-                 FIRSTOBS/OBS (io.zig applyDsOptions): any other name= option —
+               | "INDEX" "=" ( var | "(" index_def { index_def } ")" ) (* opensas: output only *)
+               ;
+index_def      = var [ "=" "(" var var { var } ")" ] ;
+               (* Any other dataset option (io.zig applyDatasetOptions),
                  incl. KEY=, WHEREUP=, LABEL=, or a typo like WEHRE= — FAILS LOUD
                  "dataset option X= is not supported" (BUG-wheredsoptswallow).
                  The former name=value catch-all was deleted with that fix: it
@@ -294,16 +300,20 @@ do_until_stmt  = "DO" "UNTIL" "(" expression ")" ";"               (* opensas *)
 do_over_stmt   = "DO" "OVER" array_name ";"                        (* opensas *)
                    { ds_statement } "END" ";" ;
 
-set_stmt       = "SET" [ dataset { dataset } ]                     (* opensas: multiple datasets
-                   concatenate; POINT=/NOBS=/END= honored (fixtures set_stmt_order,
-                   set_stmt_order_point, dowloop) — but KEY= below FAILS LOUD, so
-                   the production is NOT marked *)
-                 [ "POINT" "=" var ] [ "NOBS" "=" var ] [ "END" "=" var ]
-                 [ "KEY" "=" var ]   (* parsed, then FAILS LOUD "set KEY= (indexed
-                   access) is not supported yet" — no index layer (GAP-modifykey,
-                   Language Reference: Concepts p.552, pp.598-608); NOT implemented *)
-                 ";" ;
-merge_stmt     = "MERGE" dataset { dataset } ";" ;                 (* opensas *)
+set_stmt       = "SET" [ dataset { dataset } ]                     (* opensas *)
+                 { "NOBS" "=" var | "END" "=" var | "POINT" "=" var
+                 | "KEY" "=" var | "KEYRESET" "=" var }
+                 [ "/" "UNIQUE" ] ";" ;
+                 (* Bounded sequential SET accepts named members with IN=,
+                    FIRSTOBS= and OBS=, plus statement END= and NOBS=. BY needs
+                    one member on this path (stream_concat.sas). Direct access
+                    uses POINT= or KEY= on one SET, optionally after sequential SET.
+                    KEY= needs one member and a declared index. KEYRESET= and
+                    / UNIQUE require KEY= (stream_direct.sas). *)
+merge_stmt     = "MERGE" dataset { dataset } [ "END" "=" var ] ";" ;
+                 (* opensas: both positional MERGE and ordered BY match-merge
+                    can stream named inputs with IN=, FIRSTOBS= and OBS=
+                    (stream_merge_position.sas and stream_merge.sas). *)
 by_stmt        = "BY" [ "DESCENDING" ] var                        (* opensas: DESCENDING
                    (per-variable — Statements ref p.39-43, Example 2 p.43) and
                    NOTSORTED (statement-wide, contiguous-run grouping, p.41)
@@ -317,15 +327,16 @@ by_stmt        = "BY" [ "DESCENDING" ] var                        (* opensas: DE
                    DATA-step-only syntax, p.40 restriction). NOT implemented *)
                  { [ "DESCENDING" ] var } [ "NOTSORTED" ] [ "GROUPFORMAT" ] ";" ;
 update_stmt    = "UPDATE" dataset dataset                          (* opensas *)
-                 [ "UPDATEMODE" "=" ( "MISSINGCHECK" | "NOMISSINGCHECK" ) ]
+                 { "END" "=" var
+                 | "UPDATEMODE" "=" ( "MISSINGCHECK" | "NOMISSINGCHECK" ) }
                  ";" ;
-                 (* parsed + executed — master+transaction, keyed by BY (exec.zig
-                   buildUpdate/updateNext). UPDATEMODE= honored: MISSINGCHECK
-                   (default) keeps the master on a missing transaction value,
-                   NOMISSINGCHECK lets the missing overwrite; special missings
-                   (.A) overwrite in both modes; any other value fails loud.
-                   Fixtures update_master, update_updatemode (GAP-updatemode
-                   landed). *)
+                 (* A BY statement is required. Ordered master and transaction
+                    members share the MERGE readers. One execution per change,
+                    one automatic write per updated or inserted observation.
+                    MISSINGCHECK keeps blanks and plain missing values from
+                    replacing current values. A lone underscore clears a
+                    character field and ._ clears a numeric field. NOMISSINGCHECK
+                    copies these values literally. See stream_update.sas. *)
 modify_stmt    = "MODIFY" dataset [ dataset ]                     (* opensas: master + transaction,
                    keyed by BY — edits the master in place (fixtures
                    modify_by_p595, modify_by_transdriven) — but KEY= below FAILS
@@ -529,7 +540,11 @@ file_option    = "DLM" "=" value | "DELIMITER" "=" value | "DSD"   (* opensas: h
                  at rc 1 (BUG-fileopts's fail-loud wall — a swallowed DLM=/DSD
                  silently misformats the output file). NOT marked *)
 
-output_stmt    = "OUTPUT" { dataset } ";" ;                        (* opensas *)
+output_stmt    = "OUTPUT" { sas_name | two_level_name } ";" ;     (* opensas *)
+                 (* Names refer to DATA targets. Options belong on the
+                    DATA statement. Bare OUTPUT writes to all targets.
+                    Repeating a name writes the observation again.
+                    See tests/fixtures/stream_outputs.sas. *)
 return_stmt    = "RETURN" ";" ;                                   (* opensas *)
 delete_stmt    = "DELETE" ";" ;                                    (* opensas *)
 stop_stmt      = "STOP" ";" ;                                      (* opensas *)
@@ -559,9 +574,14 @@ initial_value  = constant | "(" { constant } ")" ;                 (* opensas *)
                    string | missing (incl. special .A-.Z) *)
 
 array_stmt     = "ARRAY" array_name                               (* opensas *)
-                 "{" ( number | "*" ) "}" [ "$" [ number ] ]
-                 [ var_list ] [ "(" { constant } ")" ] ";" ;
-                 (* {} may also be [] or () *)
+                 [ "{" array_dim { "," array_dim } "}" ]
+                 [ "$" ] [ number ]
+                 [ var_list | special_var_list | "_TEMPORARY_" ]
+                 [ "(" { [ number "*" ] constant [ "," ] } ")" ] ";" ;
+array_dim      = number | "*" | [ "-" ] number ":" ( [ "-" ] number | "*" ) ;
+                 (* {} may also be [] or (). Inference needs a single
+                   dimension. A partial initializer warns and retains
+                   all members. Temporary slots are retained and private. *)
 
 length_stmt    = "LENGTH" { ( var | special_var_list | var "-" var ) { var | special_var_list | var "-" var } [ "$" ] number } ";" ;  (* opensas *)
                  (* several var-groups per statement, mixed $/numeric, var1-varN
@@ -791,9 +811,10 @@ minmax_expr    = power_expr { ( "><" | "<>" | "MIN" | "MAX" ) power_expr } ;
 power_expr     = unary_expr [ "**" power_expr ] ;   (* ** right-assoc *) (* opensas *)
 unary_expr     = [ "+" | "-" ] postfix_expr ;       (* unary prefix *) (* opensas *)
 
-postfix_expr   = primary { "{" expression "}"       (* array subscript {} [] () *) (* opensas *)
-                         | "[" expression "]"
-                         | "(" expression ")" } ;  (* "(" only when primary names a declared array *)
+postfix_expr   = primary { "{" subscripts "}"       (* array {} [] () *) (* opensas *)
+                         | "[" subscripts "]"
+                         | "(" subscripts ")" } ;  (* "(" only when primary names a declared array *)
+subscripts     = expression { "," expression } ;
 primary        = number | string                                  (* opensas *)
                | date_const | time_const | datetime_const
                | bit_const | hex_const | missing
@@ -873,7 +894,11 @@ proc_print     = "PROC" "PRINT" [ "DATA" "=" dataset ]            (* opensas *)
 
 (* 5.2 PROC SORT *)
 proc_sort      = "PROC" "SORT" "DATA" "=" dataset                 (* opensas *)
-                 [ "OUT" "=" dataset ] [ "NODUPKEY" | "NODUP" ] ";"
+                 [ "OUT" "=" dataset ]
+                 { "NODUPKEY" | "NODUP" | "NODUPREC" | "EQUALS" | "NOEQUALS"
+                 | "THREADS" | "NOTHREADS" } ";"
+                 (* THREADS opts into parallel run construction on the native
+                    streaming path when the worker fits under MEMSIZE. *)
                  "BY" { [ "DESCENDING" ] var } ";" step_boundary ;
 
 (* PROC CORR — Statistical Procedures pp.8–36.
@@ -1482,7 +1507,7 @@ raw_text_line  = ? a physical line of raw data ? ;                (* opensas *)
    %scan/%substr/%upcase/%lowcase, %sysfunc/%sysevalf).
 
    Every (* opensas *) marker above is probe-verified end-to-end. Alternatives
-   that parse but FAIL LOUD rather than execute — set/modify KEY=, BY
+   that parse but FAIL LOUD rather than execute — modify KEY=, BY
    GROUPFORMAT, hash SUMINC:/KEYSUM:, the word forms MIN/MAX inside a WHERE
    predicate, the single-character "!" / "¦" / "¬" operator spellings — are
    NOT marked; each is called out in its production's comment. Both the INPUT

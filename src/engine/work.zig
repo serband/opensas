@@ -22,12 +22,22 @@ pub fn rowWidth(ds: anytype) ?usize {
 
 pub fn pack(ds: anytype, pdv: *const Pdv, names: ?[]const []const u8, raw: []u8) !void {
     if (names) |list| if (list.len != ds.columns.items.len) return error.SchemaMismatch;
+    return packRow(ds, pdv, names, raw);
+}
+
+/// Procedure results already follow the descriptor's column order.
+pub fn packValues(ds: anytype, cells: []const Value, raw: []u8) !void {
+    if (cells.len != ds.columns.items.len) return error.SchemaMismatch;
+    return packRow(ds, cells, null, raw);
+}
+
+fn packRow(ds: anytype, source: anytype, names: ?[]const []const u8, raw: []u8) !void {
     var off: usize = 0;
     for (ds.columns.items, 0..) |c, i| {
         const width = if (c.type == .num) 8 else c.len orelse return error.SchemaMismatch;
         if (width == 0 or width > raw.len - off) return error.SchemaMismatch;
         const name = if (names) |list| list[i] else c.name;
-        const v = pdv.get(name) orelse return error.MissingColumn;
+        const v = if (@TypeOf(source) == []const Value) source[i] else source.get(name) orelse return error.MissingColumn;
         if (c.type == .num) {
             if (v != .num) return error.TypeMismatch;
             ct.writeF64(raw[off..], Pdv.storedValue(v, c.len).num);
@@ -42,8 +52,14 @@ pub fn pack(ds: anytype, pdv: *const Pdv, names: ?[]const []const u8, raw: []u8)
 }
 
 pub fn unpack(ds: anytype, raw: []const u8, cells: []Value) void {
+    std.debug.assert(cells.len == ds.columns.items.len);
+    unpackPrefix(ds, raw, cells);
+}
+
+/// Group reducers return just the packed key columns.
+pub fn unpackPrefix(ds: anytype, raw: []const u8, cells: []Value) void {
     var off: usize = 0;
-    for (ds.columns.items, cells) |c, *cell| {
+    for (ds.columns.items[0..cells.len], cells) |c, *cell| {
         if (c.type == .num) {
             cell.* = .{ .num = ct.readF64(raw[off..]) };
             off += 8;
@@ -115,6 +131,14 @@ pub const Spool = struct {
         self.written = try std.math.add(u64, self.written, self.used);
         self.used = 0;
         try @import("cancel.zig").check(.work_flush);
+    }
+
+    /// Discard a private scratch run, retaining its file and buffer.
+    /// The next spill starts at offset zero. Failed writes stay fatal.
+    pub fn resetRows(self: *Spool) void {
+        self.rows = 0;
+        self.written = 0;
+        self.used = 0;
     }
 
     pub fn reserve(self: *Spool) ![]u8 {
@@ -233,6 +257,16 @@ pub fn materialize(ds: anytype) !void {
 pub const SpoolRows = struct {
     spool: *Spool,
     cursor: usize = 0,
+    reload: bool = false,
+
+    /// Replay a panel from the first row of its BY group.
+    pub fn seek(self: *SpoolRows, row: usize) !void {
+        if (row > self.spool.rows) return error.IncompleteRead;
+        const cap = self.spool.buf.len / self.spool.width;
+        // The current block already contains the previously returned row.
+        if (self.cursor == 0 or (self.cursor - 1) / cap != row / cap) self.reload = true;
+        self.cursor = row;
+    }
 
     pub fn finishIfExhausted(self: *SpoolRows) !bool {
         return self.cursor == self.spool.rows;
@@ -250,9 +284,11 @@ pub const SpoolRows = struct {
         const capacity = s.buf.len / s.width;
         const offset = self.cursor % capacity * s.width;
         if (s.file) |file| {
-            if (offset == 0) {
-                const buf = s.buf[0 .. @min(capacity, s.rows - self.cursor) * s.width];
-                if (try file.readPositionalAll(s.io, buf, self.cursor * s.width) != buf.len) return error.IncompleteRead;
+            if (offset == 0 or self.reload) {
+                const start = self.cursor - self.cursor % capacity;
+                const buf = s.buf[0 .. @min(capacity, s.rows - start) * s.width];
+                if (try file.readPositionalAll(s.io, buf, start * s.width) != buf.len) return error.IncompleteRead;
+                self.reload = false;
             }
         }
         @memcpy(dst, s.buf[offset..][0..s.width]);
@@ -260,6 +296,30 @@ pub const SpoolRows = struct {
         return true;
     }
 };
+
+test "spilled WORK panels seek across blocks and reuse a shorter run" {
+    const t = std.testing;
+    var budget = Budget{ .parent = t.allocator, .limit = 64 };
+    var spool = Spool{};
+    try spool.init(&budget, t.io, 2);
+    defer spool.deinit();
+    for ([_]u8{ 11, 6 }) |n| {
+        spool.resetRows();
+        for (0..n) |i| @memset(try spool.reserve(), @intCast(n + i));
+        try spool.finishWrites();
+        try t.expect(spool.file != null);
+        var reader = SpoolRows{ .spool = &spool };
+        var row: [2]u8 = undefined;
+        for ([_]usize{ n - 1, 1, 0, 4, 2, 3 }) |i| {
+            try reader.seek(i);
+            try t.expect(try reader.nextRawInto(&row));
+            try t.expectEqual(n + i, row[0]);
+        }
+        try reader.seek(n);
+        try t.expect(!try reader.nextRawInto(&row));
+        try t.expectError(error.IncompleteRead, reader.seek(n + 1));
+    }
+}
 
 test "a failed WORK capture discards spilled rows and cannot install a prefix" {
     const t = std.testing;

@@ -1519,6 +1519,27 @@ pub const StreamReader = struct {
     page_rows: usize = 0,
     page_row: usize = 0,
     rows_emitted: usize = 0,
+    geometry: Geometry = .{},
+
+    // Learn the common fixed-page layout while reading metadata. The final
+    // page may be short. Other layouts can still skip whole pages by count.
+    const Geometry = struct {
+        first: usize = 0,
+        stride: usize = 0,
+        last: usize = 0,
+        tail: usize = 0,
+        regular: bool = true,
+
+        fn observe(g: *Geometry, pg: usize, count: usize) void {
+            if (count == 0) return;
+            if (g.stride == 0) {
+                g.first = pg;
+                g.stride = count;
+            } else if (pg != g.last + 1 or g.tail != g.stride or count > g.stride) g.regular = false;
+            g.last = pg;
+            g.tail = count;
+        }
+    };
 
     pub const ColumnInfo = struct {
         name: []const u8,
@@ -1588,12 +1609,19 @@ pub const StreamReader = struct {
         var meta_pages: usize = 0;
         var available: usize = 0;
         var width_limit: usize = lay.page_size;
+        var geometry = Geometry{};
         for (0..lay.page_count) |pg| {
             try @import("engine/cancel.zig").check(.scan);
             const off = lay.header_len + pg * lay.page_size;
             if (try file.readPositionalAll(io, page_buf, off) != lay.page_size) return error.Damaged;
-            if (check_rows) {
-                if (try pageRows(page_buf, lay)) |rows| {
+            const info = pageRows(page_buf, lay) catch |err| blk: {
+                if (check_rows) return err;
+                geometry.regular = false;
+                break :blk null;
+            };
+            if (info) |rows| {
+                geometry.observe(pg, rows.count);
+                if (check_rows) {
                     available = std.math.add(usize, available, rows.count) catch return error.Damaged;
                     if (rows.count != 0) width_limit = @min(width_limit, (page_buf.len - rows.start) / rows.count);
                 }
@@ -1620,6 +1648,7 @@ pub const StreamReader = struct {
         for (proj_cols, 0..) |*p, i| p.* = i;
 
         var reader = StreamReader{
+            .geometry = geometry,
             .allocator = allocator,
             .meta_arena = meta_arena,
             .io = io,
@@ -1690,6 +1719,20 @@ pub const StreamReader = struct {
         self.meta_arena.deinit();
     }
 
+    /// A concatenated SET pins each distinct file and its metadata, but
+    /// only the active member needs a page and a decoded row. Rebind with
+    /// setProjection before reading again, including for a repeated member.
+    pub fn park(self: *StreamReader) void {
+        self.allocator.free(self.page_buf);
+        self.allocator.free(self.proj_cols);
+        self.allocator.free(self.row_scratch);
+        self.page_buf = &.{};
+        self.proj_cols = &.{};
+        self.row_scratch = &.{};
+        self.raw_row_bytes = 0;
+        self.rewind();
+    }
+
     /// Select source columns to decode, at scan time. `null` selects every
     /// column. Projection order is preserved in `nextRawRow`'s output.
     pub fn setProjection(self: *StreamReader, proj: ?[]const usize) !void {
@@ -1707,6 +1750,7 @@ pub const StreamReader = struct {
         }
         const new_scratch = try self.allocator.alloc(u8, raw_bytes);
         errdefer self.allocator.free(new_scratch);
+        if (self.page_buf.len == 0) self.page_buf = try self.allocator.alloc(u8, self.page_size);
         if (self.row_scratch.len > 0) self.allocator.free(self.row_scratch);
         self.allocator.free(old);
         self.proj_cols = new_proj;
@@ -1716,6 +1760,36 @@ pub const StreamReader = struct {
         self.page_rows = 0;
         self.page_row = 0;
         self.rows_emitted = 0;
+    }
+
+    /// Position the next read at a zero-based physical observation. Keep
+    /// the current page hot for repeated, adjacent and reverse requests.
+    pub fn seekRow(self: *StreamReader, row: usize) !void {
+        if (row >= self.metadata.row_count) return error.Damaged;
+        const base = self.rows_emitted - self.page_row;
+        if (row >= base and row - base < self.page_rows) {
+            self.page_row = row - base;
+            self.rows_emitted = row;
+            return;
+        }
+        const g = self.geometry;
+        if (g.regular and g.stride != 0) {
+            if (row / g.stride > g.last - g.first) return error.Damaged;
+            self.cur_page = g.first + row / g.stride;
+            self.rows_emitted = row - row % g.stride;
+        } else if (row < base) {
+            self.rewind();
+        } else {
+            self.rows_emitted = base + self.page_rows;
+        }
+        while (true) {
+            try @import("engine/cancel.zig").check(.scan);
+            if (!try self.nextRowsPage()) return error.Damaged;
+            if (row - self.rows_emitted < self.page_rows) break;
+            self.rows_emitted += self.page_rows;
+        }
+        self.page_row = row - self.rows_emitted;
+        self.rows_emitted = row;
     }
 
     fn nextRowsPage(self: *StreamReader) !bool {

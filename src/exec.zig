@@ -32,6 +32,7 @@ const missingOf = pdv_mod.missingOf;
 const Dataset = @import("dataset.zig").Dataset;
 const eval = @import("eval.zig");
 const io = @import("io.zig");
+const direct_read = @import("engine/direct.zig");
 const text_input = @import("engine/text_input.zig");
 const format = @import("format.zig");
 const lex = @import("lexer.zig");
@@ -555,6 +556,30 @@ pub const Library = struct {
         self.macro_vars.putAssumeCapacity(sysnobs_key, sysnobs_val);
     }
 
+    /// Prepare the catalog before a group of staged files becomes visible.
+    /// The final swaps cannot allocate or fail after the filesystem commit.
+    pub fn reserveOutputs(self: *Library, count: usize) Error!void {
+        try self.names.ensureUnusedCapacity(self.arena, count);
+        try self.sets.ensureUnusedCapacity(self.arena, count);
+        try self.macro_vars.ensureUnusedCapacity(self.arena, 2);
+        try self.step_retired.ensureUnusedCapacity(self.arena, count);
+        try self.deferred_frees.ensureUnusedCapacity(self.arena, count + self.step_retired.items.len);
+    }
+
+    pub fn installWork(self: *Library, stored_name: []const u8, ds: *Dataset) void {
+        std.debug.assert(ds.owned_arena != null and isWork(stored_name));
+        if (self.scanSlot(stripWork(stored_name))) |i| {
+            const old = self.sets.items[i];
+            self.sets.items[i] = ds;
+            self.releaseDataset(old);
+        } else {
+            self.names.appendAssumeCapacity(stored_name);
+            self.sets.appendAssumeCapacity(ds);
+            // slotOf refreshes the optional accelerator on its next use.
+            self.index.clearRetainingCapacity();
+        }
+    }
+
     pub fn putInput(self: *Library, name: []const u8, ds_in: *Dataset) Error!void {
         // A new member supersedes any pending encryption intent for its old
         // contents, and any on-disk encrypted identity for a same-named input.
@@ -770,20 +795,18 @@ const RetainInit = struct { name: []const u8, expr: *const ast.Expr, from_array:
 /// optional seed, expanded against the PDV once declareVars completes it.
 const SpecialRetain = struct { kind: ast.SpecialArr, init: ?*const ast.Expr, key: usize = 0 }; // key: item name address (STAT-ARRAYLIST-001 snapshot)
 
-/// Match-merge cursor. `by_cols[d][j]` is the column index of BY-var `j` in
-/// dataset `d` (null if that dataset lacks it → its key reads missing). Each
-/// `mergeNext` emits one combined observation: within a BY group it reads the
-/// i-th row of every source that still has one (a shorter source retains its
-/// last row; a source without the group contributes nothing → missing).
+/// MERGE and UPDATE share one lookahead per input. UPDATE holds the
+/// first master observation while matching transactions are consumed.
 const MergeState = struct {
     dss: []*Dataset,
     by_cols: []const []const ?usize,
-    cur: []usize, // next unread row per source
-    group_start: []usize, // this group's first row per source
-    group_count: []usize, // this group's row count per source (0 = absent)
-    iter: usize = 0, // iteration within the current group
-    iters: usize = 0, // group size = max group_count
-    active: bool = false, // a group is loaded
+    cur: []usize, // next resident row per source
+    heads: []?[]const Value, // borrowed until that source advances
+    primed: bool = false,
+    unsorted: bool = false,
+    repeated_keys: bool = false,
+    more_transactions: bool = false,
+    duplicate_master: bool = false,
     in_vars: []const ?[]const u8 = &.{}, // per-source `in=` flag variable (or null)
     // Per-BY-var truncation width for the group comparison (BUG-mergebyvarlen):
     // a CHAR BY var's output length is the first source's declared length (SAS
@@ -791,15 +814,10 @@ const MergeState = struct {
     // — so a longer value in a later source collides with the shorter prefix.
     // 0 = numeric or no declared width → compare raw. Length == nby.
     by_len: []const usize = &.{},
-    prev_g: ?[]Value = null, // last group's BY key — detects unsorted input (BUG-mergeunsorted)
     by_ling: bool = false, // sortedness verify collation carried from PROC SORT (else current system default)
     slots: []const []usize = &.{}, // per-source column→PDV-slot maps for loadRow (PERF-loadrowdual)
-    // first./last. BY-flag levels for the current group (BUG-mergefirstlast):
-    // level >= first_level is 1 on the group's first obs (where the key first
-    // differs from the previous group's), level >= last_level is 1 on its final
-    // obs (vs the next group's key; 0 = every level when there is no neighbor).
+    // First differing level or the key length inside the same group.
     first_level: usize = 0,
-    last_level: usize = 0,
 };
 
 /// A hash-object entry: the key value tuple and the data value tuple it maps to.
@@ -892,33 +910,6 @@ const SetState = struct {
     slots: []const []usize = &.{}, // per-source column→PDV-slot maps for loadRow (PERF-loadrowdual)
 };
 
-/// `update master trans; by k;` input. Both sources are sorted by the BY key.
-/// One output row per master observation: the master values
-/// with each matching transaction obs applied in order (a non-missing transaction
-/// value overwrites; a missing one keeps master). A transaction key absent from
-/// the master is added as a new obs; a master key with no transaction passes
-/// through unchanged.
-const UpdateState = struct {
-    master: *Dataset,
-    trans: *Dataset,
-    m_by: []const ?usize, // master's BY column indices
-    t_by: []const ?usize, // transaction's BY column indices
-    mi: usize = 0, // master row cursor
-    ti: usize = 0, // transaction row cursor
-    prev_g: ?[]Value = null, // last group's BY key — detects unsorted input (BUG-setbyunsorted)
-    duplicate_master: bool = false, // current master row repeats the prior BY key
-    by_ling: bool = false, // sortedness verify collation carried from PROC SORT (else current system default)
-    m_slots: []const usize = &.{}, // master's column→PDV-slot map for loadRow (PERF-loadrowdual)
-    t_slots: []const usize = &.{}, // transaction's, for the per-read reset (BUG-prefixmergewipe)
-    // `in=` flags on the two sources (BUG-updateinflag). The Statements ref's
-    // UPDATE Example 2 — `update health(rename=(weight=ORIG) in=a)
-    // fitness(drop=name team in=b); by id;` gated by `if a and b then` —
-    // settles that UPDATE tracks IN= exactly like MERGE: 1 when that source
-    // contributed to the obs being written.
-    in_m: ?[]const u8 = null, // master's `in=` flag (1 = this group came from the master)
-    in_t: ?[]const u8 = null, // transaction's `in=` flag (1 = ≥1 trans obs applied here)
-};
-
 fn byVerifyLing(dss: []const *Dataset) bool {
     for (dss) |ds| if (ds.sortseq_linguistic) |ling| return ling;
     return io.global_sortseq_linguistic;
@@ -994,7 +985,7 @@ const Driver = union(enum) {
     // trailing `@` line hold compose (PG-atptr). loadNext just gates the iteration.
     sets: SetState,
     merge: MergeState,
-    update: UpdateState,
+    update: MergeState,
     modify: ModifyState,
 };
 
@@ -1045,17 +1036,23 @@ const LineSource = struct {
 /// After acceptance, input rows are borrowed until the next read and
 /// append consumes the PDV synchronously, before scratch resets.
 pub const RowStream = struct {
+    /// The member travels with its cells, including across END= lookahead.
+    pub const Row = struct { member: usize, cells: []const Value };
+    direct: ?*direct_read.Access = null,
     records_read: usize = 0,
     inputs: usize = 0,
-    following: ?[]const Value = null,
+    following: ?Row = null,
     primed: bool = false,
     first_level: usize = 0,
     unsorted: bool = false,
     scratch: std.mem.Allocator,
     context: *anyopaque,
-    admit: *const fn (*anyopaque, *const Dataset, *const Pdv) Error!bool,
+    admit: *const fn (*anyopaque, *const Dataset, *const Pdv, []const []const u8) Error!bool,
+    stopped: bool = false,
     declined: bool = false,
-    next: *const fn (*anyopaque, ?*const ast.Expr) Error!?[]const Value,
+    next: *const fn (*anyopaque, ?*const ast.Expr) Error!?Row,
+    // MERGE and UPDATE can advance a subset of their inputs.
+    next_member: ?*const fn (*anyopaque, usize, ?*const ast.Expr) Error!?[]const Value = null,
     append: *const fn (*anyopaque, *const Dataset, *const Pdv, []const []const u8) Error!void,
     names: []const []const u8 = &.{},
 };
@@ -1182,6 +1179,12 @@ pub const Executor = struct {
     nobs_assigns: usize = 0, // STAT-SETEND-001: desugared `v = _setobs_` statements scan saw (any depth)
     nobs_static: bool = false, // STAT-SETEND-001: NOBS= vars set once per statement; the desugared assigns are inert
     extra_end_by_node: std.AutoHashMapUnmanaged(*const ast.Stmt, []const u8) = .empty,
+    direct_in: []const ?[]const u8 = &.{},
+    key_name: ?[]const u8 = null,
+    key_reset: ?[]const u8 = null,
+    key_unique: bool = false,
+    key_cursor: ?direct_read.KeyCursor = null,
+    loop_scratch: ?struct { arenas: *[2]std.heap.ArenaAllocator, cur: *usize } = null,
     set_point_var: ?[]const u8 = null, // `set a point=i;` → direct-access obs i (BUG-setpoint)
     // BUG-pointredefinesnobs: ALL the datasets point= reads from, in statement
     // order, addressed as ONE concatenation — `set a b point=p;` reaches obs
@@ -1376,7 +1379,7 @@ pub const Executor = struct {
         // detectDowSet marks that SET so its read fires at the node (runStmt) and
         // the outer loop only GATES on remaining rows; unsupported shapes (a DOW
         // SET inside an iterative DO, or a DOW mixed with another SET) fail LOUD.
-        if (self.set_point_var == null) try self.detectDowSet(program);
+        if (!self.directSet()) try self.detectDowSet(program);
 
         // SAS builds the PDV at compile time. Pre-declare the `length` variables
         // (define-only, so no value is wiped) so the output columns come out in
@@ -1448,7 +1451,7 @@ pub const Executor = struct {
         // statement silently rewrote it. With two or more source statements,
         // set each NOBS= variable once from ITS statement's data sets and make
         // the desugared assignments inert. Single-source steps keep the old path.
-        if (self.nobs_var != null and (self.extra_sets.items.len > 0 or self.nested_source_nodes.count() > 0))
+        if (self.nobs_var != null and (self.set_point_node != null or self.extra_sets.items.len > 0 or self.nested_source_nodes.count() > 0))
             try self.setStaticNobs(program);
 
         // A fatal error while seeding input columns halts the step before any row
@@ -1662,6 +1665,7 @@ pub const Executor = struct {
         // first-declared source is current until an INFILE executes.
         if (self.sources.items.len > 0) try self.selectSource(0);
 
+        defer if (self.key_cursor) |*key| key.deinit();
         var driver = try self.buildDriver();
         self.driver_ptr = &driver; // DOWLOOP-impl: a DOW SET advances this from runStmt
         if (driver == .modify) self.modify_by = &driver.modify; // REPLACE/OUTPUT routing (BUG-modifybymasterdriven)
@@ -1679,6 +1683,14 @@ pub const Executor = struct {
         };
         // BUG-setpointtemp: the SET point=/nobs= vars are temporary control vars —
         // SAS drops them from the output schema, like SET end= (stripSourceOpts).
+        for (self.direct_in) |flag| if (flag) |v| {
+            try self.keepReadFlag(v);
+            try self.drops.append(self.arena, v);
+        };
+        if (self.key_reset) |v| {
+            try self.keepReadFlag(v);
+            try self.dropSetControlTemp(v);
+        }
         try self.dropSetControlTemp(self.set_point_var);
         try self.dropSetControlTemp(self.nobs_var);
         // BUG-prefixreadflags: the read-flag automatics — first./last. BY flags,
@@ -1704,12 +1716,8 @@ pub const Executor = struct {
             .sets => |*sd| for (sd.in_vars) |iv| {
                 if (iv) |v| try self.keepReadFlag(v);
             },
-            .merge => |*md| for (md.in_vars) |iv| {
+            .merge, .update => |*md| for (md.in_vars) |iv| {
                 if (iv) |v| try self.keepReadFlag(v);
-            },
-            .update => |*ud| {
-                if (ud.in_m) |v| try self.keepReadFlag(v);
-                if (ud.in_t) |v| try self.keepReadFlag(v);
             },
             else => {},
         }
@@ -1734,6 +1742,9 @@ pub const Executor = struct {
                 };
             }
             try self.pdv.set(nv, .{ .num = @floatFromInt(n) });
+            // POINT= and KEY= can miss on the very first read. Keep this
+            // physical count even when no row ever stamps _setobs_.
+            if (self.directSet()) self.nobs_static = true;
         }
 
         defer if (self.stream) |*stream| {
@@ -1747,9 +1758,10 @@ pub const Executor = struct {
             const names = try stream.scratch.alloc([]const u8, out.columns.items.len);
             for (out.columns.items, names) |c, *name| name.* = c.name;
             stream.names = names;
+            for (self.extra_outs) |x| try self.seedSchema(x);
             try self.renameOutputs(out);
             if (self.diags.hasStepErrors()) return;
-            if (!try stream.admit(stream.context, out, self.pdv)) {
+            if (!try stream.admit(stream.context, out, self.pdv, names)) {
                 stream.declined = true;
                 return;
             }
@@ -1769,7 +1781,7 @@ pub const Executor = struct {
         };
         defer for (&scratch) |*s| s.deinit();
         var text: text_input.File = undefined;
-        if (self.stream) |stream| if (self.infile) |inf| {
+        if (self.stream) |stream| if (self.infile) |inf| if (!inf.inline_data) {
             // Reserve both initial iteration buffers before opening a
             // non-rewindable source. Freeing the last allocation rewinds
             // the arena while retaining its backing node for evaluation.
@@ -1790,6 +1802,8 @@ pub const Executor = struct {
         };
 
         var cur: usize = 0;
+        if (self.stream != null) self.loop_scratch = .{ .arenas = &scratch, .cur = &cur };
+        defer self.loop_scratch = null;
         const saved_arena = self.ev.arena;
         const saved_state = self.ev.state_arena;
         const saved_values = self.pdv.value_arena;
@@ -1874,7 +1888,10 @@ pub const Executor = struct {
             }
             switch (flow) {
                 .deleted => {}, // subsetting-if / DELETE dropped the obs: no output
-                .stop => break, // STOP ends the step now; the current obs is not output
+                .stop => {
+                    if (self.stream) |*stream| stream.stopped = true;
+                    break;
+                },
                 // RETURN ends the iteration but still writes the obs (implicit output);
                 // a stray CONTINUE/LEAVE outside a loop just falls through to output too.
                 // GOTO/LINK are consumed inside runProgramRange, so they never reach here.
@@ -1889,9 +1906,11 @@ pub const Executor = struct {
                 // fabricated row set (BUG-pointnoiterate's other half).
                 // BUG-pointsuppressesalloutput: keyed on point_driven — POINT=
                 // actually DRIVING — not on the step merely mentioning POINT=.
-                // A MERGE/UPDATE/INPUT driver has normal EOF detection (Language Reference: Concepts
-                // Table 20.4), so p.477 step 5's automatic output stands.
-                .normal, .continue_, .leave, .returned, .goto_, .link_ => if ((!self.has_output or self.modify_names != null) and !self.obs_handled and !self.point_driven) {
+                // UPDATE executes the program for each transaction, but
+                // automatic output waits for the final change to this row.
+                .normal, .continue_, .leave, .returned, .goto_, .link_ => if ((!self.has_output or self.modify_names != null) and
+                    !self.obs_handled and (!self.point_driven or self.key_name != null) and !(driver == .update and driver.update.more_transactions))
+                {
                     // MODIFY-BY: the implicit REPLACE records a per-master-row
                     // override; the rebuilt master is emitted at driver
                     // exhaustion (modifyFlush), in original order.
@@ -1932,6 +1951,10 @@ pub const Executor = struct {
             cur = nxt;
             self.ev.arena = scratch[cur].allocator();
         }
+
+        // SAS reports this once, after the DATA step's PUT lines.
+        if (driver == .merge and driver.merge.repeated_keys and !self.diags.hasStepErrors())
+            try self.diags.note(0, "MERGE statement has more than one data set with repeats of BY values.", .{});
 
         // MODIFY-BY rebuild-commit (BUG-modifybymasterdriven): emit the rebuilt
         // master — the rows the transaction-driven driver never visited (untouched),
@@ -2252,22 +2275,17 @@ pub const Executor = struct {
                     } else if (bad_char) {
                         self.diags.report(.err, 0, "A character constant is not a valid initial value for the numeric array {s}.", .{decl.name}) catch {};
                     } else {
-                        // A `$` array's members are defined by the declare walk, at
-                        // the statement's position (GAP-charlenunknown).
+                        // SAS retains the entire array even with fewer initial
+                        // values than elements. Unspecified values start missing.
+                        if (decl.inits.len > 0 and decl.inits.len < decl.elements.len)
+                            try self.diags.warn(0, "Partial value initialization of the array {s}.", .{decl.name});
+                        if (decl.temporary or decl.inits.len > 0)
+                            try self.retained.appendSlice(self.arena, decl.elements);
                         for (decl.inits, 0..) |init_expr, k| {
                             if (k >= decl.elements.len) break;
-                            try self.retained.append(self.arena, decl.elements[k]);
                             try self.retain_inits.append(self.arena, .{ .name = decl.elements[k], .expr = init_expr, .from_array = true });
                         }
-                        if (decl.temporary) {
-                            // SAS 9.4: _TEMPORARY_ elements are ALWAYS retained
-                            // across iterations, initialized or not
-                            // (BUG-temparray-noretain) — inits above already
-                            // retained their own elements, so retain the rest.
-                            for (decl.elements[@min(decl.inits.len, decl.elements.len)..]) |e|
-                                try self.retained.append(self.arena, e);
-                            try self.drops.appendSlice(self.arena, decl.elements);
-                        }
+                        if (decl.temporary) try self.drops.appendSlice(self.arena, decl.elements);
                     } // an invalid decl seeds nothing; the
                     // hasStepErrors() gate in run() halts the step.
                 },
@@ -2278,6 +2296,11 @@ pub const Executor = struct {
                 // top-level DO still registers as the driver (BUG-setpoint depends on
                 // it) — only the IF-branch path below suppresses driver registration.
                 .do_ => |d| try self.scan(d.body, nested, false),
+                // SAS checks even unreachable OUTPUT lists before executing
+                // the program. MODIFY control nodes are not dataset names.
+                .output => |names| for (names) |name| {
+                    if (name.len != 0 and name[0] != 0) _ = try self.outputTarget(name);
+                },
                 // recurse into IF then/else branches too — RETAIN/KEEP/DROP and
                 // the other declaratives are compile-time in SAS regardless of the
                 // runtime branch that (never) executes them (BUG-nesteddeclarative).
@@ -2515,6 +2538,13 @@ pub const Executor = struct {
                     } else if (kind != .all) {
                         self.diags.report(.err, 0, "Cannot use {s} as a variable name.", .{v.name}) catch {};
                     }
+                } else if (v.fmt == null and self.driver_stmt != null and self.src_seen == 0 and
+                    !eval.isAutoVar(v.name) and !eqi(v.name, "_iorc_") and !eqi(v.name, "_infile_") and self.pdv.indexOf(v.name) == null)
+                {
+                    // A bare PUT before the read establishes an unknown
+                    // variable as numeric. Let seedColumnsOf diagnose a
+                    // conflicting character source before any rows run.
+                    _ = try self.pdv.define(v.name, .num);
                 },
                 .named => |n| if (specialVarList(n.name)) |kind| {
                     try self.special_snaps.put(self.arena, @intFromPtr(n.name.ptr), try self.specialSnapshot(kind));
@@ -2635,6 +2665,7 @@ pub const Executor = struct {
                 } else for (decl.elements) |e| {
                     const existing = if (self.pdv.indexOf(e)) |id| !self.pdv.vars.items[id].reserved else false;
                     const id = try self.pdv.declare(e, decl.type);
+                    if (decl.temporary) self.pdv.vars.items[id].array_temp = true;
                     // Record an explicit 8 too, so a later SET cannot narrow it.
                     if (!decl.temporary and !existing and decl.num_len >= 3 and decl.num_len <= 8)
                         self.pdv.vars.items[id].numlen = decl.num_len;
@@ -2654,12 +2685,13 @@ pub const Executor = struct {
             // seedInputColumns) — so only the POSITION moves, never a type/width.
             .set => {
                 if (self.set_point_node == s) {
+                    try self.seedSourceAutos(s);
                     for (self.extra_src_names.get(s) orelse &.{}) |name| {
                         if (try self.resolvePointSource(name)) |ds| {
-                            for (ds.columns.items) |c| _ = try self.pdv.define(c.name, c.type);
+                            try self.seedColumnsOf(ds);
                         }
                     }
-                } else if (self.set_point_var != null and self.set_point_node == null and s == self.drv_set and
+                } else if (self.directSet() and self.set_point_node == null and s == self.drv_set and
                     (self.merge_names != null or self.update_names != null or self.modify_names != null))
                 {
                     for (self.set_names orelse &.{}) |name| {
@@ -2685,7 +2717,7 @@ pub const Executor = struct {
         }
         var out: std.ArrayList([]const u8) = .empty;
         for (self.pdv.vars.items) |v| {
-            if (eval.isAutoVar(v.name) or eqi(v.name, "_iorc_") or eqi(v.name, "_infile_")) continue;
+            if (v.array_temp or eval.isAutoVar(v.name) or eqi(v.name, "_iorc_") or eqi(v.name, "_infile_")) continue;
             if (self.isFlagVar(v.name)) continue;
             const num = v.type == .num;
             const match = switch (kind) { .all => true, .numeric => num, .character => !num };
@@ -2845,6 +2877,7 @@ pub const Executor = struct {
         for (decl.elements) |e| {
             const existed = if (self.pdv.indexOf(e)) |i| !self.pdv.vars.items[i].reserved else false;
             const i = try self.pdv.define(e, .char);
+            if (decl.temporary) self.pdv.vars.items[i].array_temp = true;
             if (!existed and def_known) self.pdv.vars.items[i].len = def_len;
         }
     }
@@ -2895,7 +2928,7 @@ pub const Executor = struct {
         for (self.merge_names orelse &.{}) |nm| if (try self.inVarOf(nm)) |v|
             try self.uninit_exempt.append(self.arena, v);
         // BUG-updateinflag: UPDATE's `in=` flags are read-populated too (the
-        // driver sets them per output obs) — exempt them like MERGE's.
+        // driver sets them on each read) — exempt them like MERGE's.
         for (self.update_names orelse &.{}) |nm| if (try self.inVarOf(nm)) |v|
             try self.uninit_exempt.append(self.arena, v);
         for (program) |*s| try self.collectHashTargets(s);
@@ -3034,11 +3067,11 @@ pub const Executor = struct {
     /// GAP-charlenunknown: `a{i}` (any subscript, `_temporary_` or not) has the
     /// length of the LONGEST member (members $3 $12 $5 give 12,
     /// also for `a{1}`; `array t{3} $5 _temporary_` 5, without `$w` 8). Null
-    /// when a member's length is unknown, and for `_character_`-style lists.
+    /// when a member's length or list membership is unknown.
     fn arrayDescLen(self: *Executor, a: ast.ArrayRef) ?usize {
-        if (a.special != null) return null;
+        const members = eval.arrayMembers(self.pdv, a) orelse return null;
         var best: usize = 0;
-        for (a.elements) |e| {
+        for (members) |e| {
             const vr = self.pdv.vars.items[self.pdv.indexOf(e) orelse return null];
             if (vr.type != .char or vr.len == 0) return null;
             best = @max(best, vr.len);
@@ -3406,10 +3439,12 @@ pub const Executor = struct {
             .unary => .num,
             .binary => |b| if (b.op == .concat) .char else .num,
             .variable => |nm| if (self.pdv.indexOf(nm)) |i| self.pdv.vars.items[i].type else .num,
-            .array_ref => |ar| if (ar.elements.len > 0 and self.pdv.indexOf(ar.elements[0]) != null)
-                self.pdv.vars.items[self.pdv.indexOf(ar.elements[0]).?].type
-            else
-                .num,
+            .array_ref => |ar| blk: {
+                const members = eval.arrayMembers(self.pdv, ar) orelse break :blk .num;
+                if (members.len == 0) break :blk .num;
+                const slot = self.pdv.indexOf(members[0]) orelse break :blk .num;
+                break :blk self.pdv.vars.items[slot].type;
+            },
             .call => |c| if (isCharFn(c.name)) .char else .num,
         };
     }
@@ -3493,7 +3528,7 @@ pub const Executor = struct {
         // set e (an INFINITE LOOP on a 2-row input) and the raw \x00 sentinel
         // leaked into the user-visible "File  end=e does not exist". Walk the
         // whole step and give every non-driver SET node the same strip.
-        const set_is_point_lookup = self.set_point_var != null and self.set_point_node == null;
+        const set_is_point_lookup = self.directSet() and self.set_point_node == null;
         var seen_driver = !set_is_point_lookup and
             (self.merge_names != null or self.update_names != null or self.modify_names != null);
         for (program) |*s| {
@@ -3504,7 +3539,7 @@ pub const Executor = struct {
         // MODIFY: POINT=/END= direct-access is NOT implemented in the modify
         // driver. Without this guard the parser's `\x00opt=var` sentinel stayed
         // in modify_names, so `modify m point=p;` had len==2 and misrouted to
-        // buildUpdate — a spurious "UPDATE needs a master and a transaction"
+        // the UPDATE driver — a spurious "UPDATE needs a master and a transaction"
         // warning plus silent-wrong in-place output (the worst failure class for
         // an in-place update). Fail LOUD instead. ponytail: full POINT= modify
         // needs the REPLACE/REMOVE control statements too (unparsed today), so a
@@ -3625,28 +3660,21 @@ pub const Executor = struct {
                 // POINT= on a non-driver SET: opensas models ONE direct-access
                 // source, so a SECOND POINT= source stays loud.
                 var has_point = false;
-                for (expanded) |nm| has_point = has_point or std.mem.startsWith(u8, nm, "\x00point=");
-                if (has_point and self.set_point_var != null)
-                    // Two POINT= SET sources in one step is valid SAS — our
-                    // one-direct-access-source limit, so rc 2 (D-009).
-                    return failGap(self.diags, "POINT= is not supported on a second or nested SET source", .{});
-                // GAP-secondsetstmt — Statements ref p.341 Example 6, verbatim:
-                //   data south; set revenue; if region=4; set expense point=_n_; run;
-                // ONE sequential driver + a SECOND SET that is a direct-access
-                // POINT= lookup is the documented table-lookup idiom: the lookup
-                // does NOT drive — iteration, EOF and the implicit output all
-                // follow the SEQUENTIAL driver (the example has no STOP). Claim
-                // the node: buildDriver resolves its source and runStmt reads at
-                // THIS node. END= on the SAME statement stays illegal (END=
-                // entry: "END= cannot be used with POINT=.").
-                if (has_point and self.set_names != null) {
+                var has_key = false;
+                for (expanded) |nm| {
+                    has_point = has_point or std.ascii.startsWithIgnoreCase(nm, "\x00point=");
+                    has_key = has_key or std.mem.startsWith(u8, nm, "\x00key=");
+                }
+                if ((has_point or has_key) and self.directSet())
+                    return failGap(self.diags, "{s}= is not supported on a second or nested SET source", .{if (has_key) "KEY" else "POINT"});
+                if ((has_point or has_key) and self.set_names != null) {
                     for (expanded) |nm| if (std.mem.startsWith(u8, nm, "\x00end="))
-                        return self.diags.fail(error.ExecError, 0, "END= cannot be used with POINT=", .{});
+                        return self.diags.fail(error.ExecError, 0, "END= cannot be used with {s}=", .{if (has_key) "KEY" else "POINT"});
                     self.set_point_node = s;
                 }
                 var node_end: ?[]const u8 = null;
                 const clean = (try self.stripSourceOpts(expanded, true, &node_end)).?; // non-null in, non-null out
-                if (self.set_names == null and (in_dow or self.set_point_var != null)) {
+                if (self.set_names == null and (in_dow or self.directSet())) {
                     self.set_names = clean; // nested-only source that must drive
                     if (node_end) |ev| self.set_end_var = ev;
                     return;
@@ -3690,6 +3718,18 @@ pub const Executor = struct {
                 if (eqi(body[0..eq], "end")) {
                     end_out.* = body[eq + 1 ..];
                     try self.drops.append(self.arena, body[eq + 1 ..]); // end= var is temporary
+                    continue;
+                }
+                if (is_set and eqi(body[0..eq], "key")) {
+                    self.key_name = body[eq + 1 ..];
+                    continue;
+                }
+                if (is_set and eqi(body[0..eq], "keyreset")) {
+                    self.key_reset = body[eq + 1 ..];
+                    continue;
+                }
+                if (is_set and eqi(body[0..eq], "unique")) {
+                    self.key_unique = true;
                     continue;
                 }
                 if (is_set and eqi(body[0..eq], "point")) {
@@ -4045,7 +4085,7 @@ pub const Executor = struct {
                 const body = nm[1..];
                 const eq = std.mem.indexOfScalar(u8, body, '=') orelse continue;
                 const opt = body[0..eq];
-                if (eqi(opt, "end") or eqi(opt, "point") or eqi(opt, "nobs"))
+                if (eqi(opt, "end") or eqi(opt, "point") or eqi(opt, "keyreset") or eqi(opt, "nobs"))
                     _ = try self.pdv.define(body[eq + 1 ..], .num);
                 if (eqi(opt, "end")) try self.src_flag_vars.append(self.arena, body[eq + 1 ..]);
                 continue;
@@ -4259,7 +4299,7 @@ pub const Executor = struct {
         // leaves the SEQUENTIAL driver in place, so other extra SETs still
         // register below; the lookup's own node is skipped inside (it reads
         // via the direct-access path, not its own cursor).
-        if (self.set_point_var != null and self.set_point_node == null) return;
+        if (self.directSet() and self.set_point_node == null) return;
         var seen_driver = self.merge_names != null or self.update_names != null or self.modify_names != null;
         for (program) |*s| try self.collectExtraSetsStmt(s, &seen_driver, false);
     }
@@ -4445,7 +4485,10 @@ pub const Executor = struct {
         var n: usize = 0;
         for (names) |nm| {
             if (nm.len > 0 and nm[0] == 0) continue; // end=/point=/updatemode= sentinels
-            if (try self.resolveDataset(nm, false, null)) |ds| n += self.physNobs(ds);
+            if (self.access() != null) {
+                const ds = self.lib.find(splitSourceRef(nm).name) orelse return error.ExecError;
+                n += self.physNobs(ds);
+            } else if (try self.resolveDataset(nm, false, null)) |ds| n += self.physNobs(ds);
         }
         return n;
     }
@@ -4513,7 +4556,7 @@ pub const Executor = struct {
     }
 
     fn recordWindow(inf: ast.Infile) struct { skip: usize, take: usize } {
-        const first = if (inf.firstobs > 1) inf.firstobs else io.global_firstobs;
+        const first = inf.firstobs orelse io.global_firstobs;
         const skip = first -| 1;
         return .{ .skip = skip, .take = (inf.obs orelse io.global_obs) -| skip };
     }
@@ -4635,34 +4678,9 @@ pub const Executor = struct {
         // and only a downstream PROC re-sliced it away on ITS read, which is
         // what made the bug look from a PROC PRINT like it was working.
         //
-        // PRECEDENCE WHEN BOTH ARE SET IS DOC-SILENT, SO IT IS NOT DECIDED HERE.
-        // The INFILE dictionary entry's FIRSTOBS=/OBS= carry no Interaction or
-        // Restriction block naming the system options (Statements ref printed
-        // p.131 and p.135), Language Reference: Concepts has no precedence prose for the pair, and the
-        // SAS System Options: Reference — where the system option's own entry
-        // would live — is not among the volumes we hold. The nearest passage
-        // points the OTHER way and is why no override rule is claimed here: SQL
-        // procedure ref printed p.150 warns that for a VIEW, a system option's
-        // limit "is applied first to the underlying table, and then next to the
-        // view, effectively reducing the number of observations twice" — i.e.
-        // COMPOSITION, not override. That is (system vs data set) on views, not
-        // INFILE, so it does not transfer; it is recorded so nobody later
-        // "restores" an override rule believing the doc backed one.
-        //
-        // What this change therefore does is the half the doc DOES settle: the
-        // system option now reaches a raw read when the INFILE statement is
-        // SILENT on that field. When BOTH are given, the INFILE option wins —
-        // which is not a new invention but exactly TODAY'S behaviour preserved
-        // (the system value is ignored outright right now), so the undecided
-        // case moves not at all and stays available for an oracle.
-        //
-        // ponytail: `inf.firstobs` is a plain `usize` defaulting to 1, so an
-        // EXPLICIT `firstobs=1` is indistinguishable from "unspecified" and a
-        // global >1 still wins over it. Closing that needs `firstobs: ?usize` in
-        // ast.zig + parser.zig, which another agent holds; the residue is one
-        // rare shape (`options firstobs=5; infile f firstobs=1;`) and it is
-        // strictly less wrong than ignoring the option outright, which is what
-        // happens today. `obs` is already optional and has no such gap.
+        // SAS 9.4 M9 with FIRSTOBS=2 OBS=4 reads records 1..4 for
+        // INFILE FIRSTOBS=1 and 2..3 for INFILE OBS=3. Each explicit
+        // limit overrides only the corresponding system default.
         const window = recordWindow(inf);
         const skip = window.skip;
         if (trunc.len != lines.len) { // instream data: no LRECL cut
@@ -4746,6 +4764,20 @@ pub const Executor = struct {
         self.infile_end_var = sp.spec.end_var;
     }
 
+    fn directSet(self: *const Executor) bool {
+        return self.set_point_var != null or self.key_name != null;
+    }
+
+    fn access(self: *Executor) ?*direct_read.Access {
+        return if (self.stream) |stream| stream.direct else null;
+    }
+
+    fn directError(self: *Executor, err: anyerror) Error {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.QueryCanceled) return @import("engine/cancel.zig").report(self.diags);
+        return self.diags.fail(error.ExecError, 0, "Direct SET read failed ({t})", .{err});
+    }
+
     fn buildDriver(self: *Executor) Error!Driver {
         // BUG-pointmergelookup: the POINT= guards and the direct-read setup must
         // hold no matter which driver wins below — with a MERGE/UPDATE driver
@@ -4757,7 +4789,12 @@ pub const Executor = struct {
         // POINT= SET beside a driver is the documented idiom (SET Example 6:
         // `set revenue; … set expense point=_n_;`) — resolve its source so the
         // executable .set performs the read and the lookup columns land.
-        if (self.set_point_var != null) {
+        if (self.directSet()) {
+            _ = try self.pdv.define("_iorc_", .num);
+            try self.pdv.set("_iorc_", .{ .num = 0 });
+            try self.retained.append(self.arena, "_iorc_");
+            if (self.key_name != null and (self.by_vars != null or self.where_expr != null))
+                return failGap(self.diags, "Combining SET KEY= with BY or WHERE is not supported yet", .{});
             if (self.by_vars != null) return self.diags.fail(error.ExecError, 0, "POINT= cannot be used with BY", .{});
             if (self.where_expr != null) {
                 self.diags.report(.err, 0, "The WHERE statement cannot be used with the POINT= option", .{}) catch {};
@@ -4778,6 +4815,18 @@ pub const Executor = struct {
             // BUG-pointnobsbase pin, made before this repo had the Statements
             // volume) while its statement twin already errored — two legs of
             // one rule enforced, the third ignored.
+            if (self.key_name != null) {
+                if (point_names.len != 1) return failGap(self.diags, "SET KEY= requires one indexed member", .{});
+                const opts = splitSourceRef(point_names[0]).opts;
+                if (opts.len != 0) {
+                    const tokens = try self.lexOpts(opts);
+                    if (tokens.len != 4 or (try self.inVarOf(point_names[0])) == null)
+                        return failGap(self.diags, "Only IN= is supported on a SET KEY= input", .{});
+                }
+            }
+            const flags = try self.arena.alloc(?[]const u8, point_names.len);
+            for (point_names, flags) |name, *flag| flag.* = try self.inVarOf(name);
+            self.direct_in = flags;
             for (point_names) |name| if (try self.hasWhereOpt(name)) {
                 self.diags.report(.err, 0, "The WHERE= data set option cannot be used with the POINT= option", .{}) catch {};
                 return .{ .once = true }; // spent driver: no iterations, no output
@@ -4824,6 +4873,14 @@ pub const Executor = struct {
                 };
                 self.set_point_dss = pdss.items;
                 self.set_point_slots = pslots.items;
+                if (pdss.items.len != point_names.len)
+                    return self.diags.fail(error.ExecError, 0, "One or more direct SET inputs do not exist", .{});
+                if (self.key_name) |name| {
+                    const ds = pdss.items[0];
+                    const index = ds.findIndex(name) orelse return self.diags.fail(error.ExecError, 0, "Data set {s} does not contain the index specified by the KEY= option, {s}.", .{ ds.name, name });
+                    const arena = if (self.access()) |ctx| ctx.arena.allocator() else self.arena;
+                    self.key_cursor = direct_read.KeyCursor.init(arena, ds, index.columns, pslots.items[0]) catch |err| return self.directError(err);
+                }
                 // NOBS= is the total across the listed sources, exactly as the
                 // sequential multi-source path already computes it
                 // (GAP-nobsmultisrc) — one rule, both spellings, which is the
@@ -4844,7 +4901,7 @@ pub const Executor = struct {
                 return .{ .once = true }; // spent driver: no iterations, no output
             }
         }
-        if (self.update_names) |names| return self.buildUpdate(names);
+        if (self.update_names) |names| return self.buildMerge(names, true);
         if (self.modify_names) |names| {
             // `modify master trans; by k;` is TRANSACTION-driven (Language Reference: Concepts p.596:
             // 3 REPLACEs + 3 OUTPUTs = the 6 transaction rows; p.599 Table 23.4
@@ -4918,7 +4975,7 @@ pub const Executor = struct {
             }
             return .{ .sets = .{ .dss = dss.items, .slots = try self.slotsOf(dss.items) } };
         }
-        if (self.merge_names) |names| return self.buildMerge(names);
+        if (self.merge_names) |names| return self.buildMerge(names, false);
         if (self.set_names) |names| point: {
             // `set ds point=i;` — no sequential driver: the executable `.set`
             // reads obs `i` directly, and each successful read re-arms this
@@ -4931,7 +4988,7 @@ pub const Executor = struct {
             // one. GAP-secondsetstmt: set_point_node set means the lookup rides
             // a SECOND SET — the sequential driver below WON (Example 6 has no
             // STOP: EOF, iteration and the implicit output are the driver's).
-            if (self.set_point_var != null and self.set_point_node == null) {
+            if (self.directSet() and self.set_point_node == null) {
                 // BUG-pointsuppressesalloutput: an INPUT + line source reads
                 // records alongside (Language Reference: Concepts p.477 step 3 names INPUT a peer of
                 // the dataset readers) and its EOF ends the step (Table 20.4) —
@@ -4978,7 +5035,7 @@ pub const Executor = struct {
             // GAP-nobsmultisrc: `set a b … nobs=n;` — SAS sets nobs= to the SUM of
             // observations across ALL sources, known at compile time. stampObs reads
             // this; single-source stays per-source (null).
-            if (self.nobs_var != null and dss.items.len > 1) {
+            if (self.nobs_var != null and self.nobs_total == null and dss.items.len > 1) {
                 var total: usize = 0;
                 for (dss.items) |ds| total += self.physNobs(ds);
                 self.nobs_total = total;
@@ -5118,9 +5175,10 @@ pub const Executor = struct {
     fn setInFlags(self: *Executor, sd: *const SetState, contributor: usize) Error!void {
         // PERF-setinflagquad: no `in=` var anywhere → skip the O(#sources) scan.
         if (!sd.any_in) return;
-        for (sd.in_vars, 0..) |iv, d| {
-            if (iv) |v| try self.pdv.set(v, .{ .num = if (d == contributor) 1 else 0 });
-        }
+        // Several members may name the same flag. Clear the set first so
+        // an inactive later occurrence cannot erase the current contribution.
+        for (sd.in_vars) |iv| if (iv) |v| try self.pdv.set(v, .{ .num = 0 });
+        if (sd.in_vars[contributor]) |v| try self.pdv.set(v, .{ .num = 1 });
     }
 
     /// Load the next observation into the PDV; false when the source is spent.
@@ -5168,8 +5226,7 @@ pub const Executor = struct {
                 if (self.dow_set != null) return true;
                 return self.setsConsume(sd);
             },
-            .merge => |*md| return self.mergeNext(md),
-            .update => |*u| return self.updateNext(u),
+            inline .merge, .update => |*md, tag| return self.mergeNext(md, tag == .update),
             .modify => |*md| return self.modifyNext(md),
         }
     }
@@ -5181,14 +5238,17 @@ pub const Executor = struct {
         if (self.stream) |*stream| {
             if (stream.unsorted) return self.diags.fail(error.ExecError, 0, "BY variables are not properly sorted", .{});
             const peek = self.set_end_var != null or self.by_vars != null;
-            const cells = (if (stream.primed) stream.following else try stream.next(stream.context, self.where_expr)) orelse return false;
+            const row = (if (stream.primed) stream.following else try stream.next(stream.context, self.where_expr)) orelse return false;
+            if (sd.last_contrib != row.member) self.resetSetVars(sd);
+            sd.last_contrib = row.member;
             // Advancing the scan may recycle the whole batch, including
             // the current strings. Keep those in this iteration's scratch.
-            for (sd.slots[0], cells) |slot, cell| {
+            for (sd.slots[row.member], row.cells) |slot, cell| {
                 const v = if (peek and cell == .str) Value{ .str = try self.ev.arena.dupe(u8, cell.str) } else cell;
                 try self.pdv.setAt(slot, v);
             }
-            try self.stampObs(sd.dss[0]);
+            try self.stampObs(sd.dss[row.member]);
+            try self.setInFlags(sd, row.member);
             if (peek) {
                 stream.following = try stream.next(stream.context, self.where_expr);
                 stream.primed = true;
@@ -5372,7 +5432,11 @@ pub const Executor = struct {
     }
 
     // ── match-merge ──────────────────────────────────────────────────────
-    fn buildMerge(self: *Executor, names: []const []const u8) Error!Driver {
+    fn buildMerge(self: *Executor, names: []const []const u8, comptime update: bool) Error!Driver {
+        if (update and names.len != 2) {
+            try self.diags.report(.err, 0, "UPDATE needs a master and a transaction dataset", .{});
+            return .{ .once = true };
+        }
         var list: std.ArrayList(*Dataset) = .empty;
         var invars: std.ArrayList(?[]const u8) = .empty;
         for (names) |name| {
@@ -5385,6 +5449,10 @@ pub const Executor = struct {
                 try invars.append(self.arena, iv);
                 if (iv) |v| try self.drops.append(self.arena, v); // in= flags are temporary
             } else {
+                if (update) {
+                    try self.diags.warn(0, "UPDATE needs a master and a transaction dataset", .{});
+                    return .{ .once = false };
+                }
                 try self.diags.warn(0, "dataset {s} not found; MERGE skipped", .{name});
             }
         }
@@ -5405,11 +5473,13 @@ pub const Executor = struct {
         }
 
         const bys = self.by_vars orelse &.{}; // no BY → one group = positional 1:1 merge
-        // SAS restriction: NOTSORTED is not valid with MERGE — a match-merge
-        // needs sorted groups. Fail loud rather than silently mis-group.
+        if (update and bys.len == 0) {
+            try self.diags.report(.err, 0, "The BY statement is required for the UPDATE statement", .{});
+            return .{ .once = true };
+        }
         if (self.by_notsorted and bys.len > 0) {
-            self.diags.report(.err, 0, "BY NOTSORTED is not valid with the MERGE statement", .{}) catch {};
-            return .{ .once = true }; // spent driver: no iterations, no output
+            try self.diags.report(.err, 0, "BY NOTSORTED is not valid with the {s} statement", .{if (update) "UPDATE" else "MERGE"});
+            return .{ .once = true };
         }
         const by_cols = try self.arena.alloc([]const ?usize, dss.len);
         for (dss, 0..) |ds, d| {
@@ -5423,183 +5493,17 @@ pub const Executor = struct {
             (if (self.pdv.vars.items[i].type == .char) self.pdv.vars.items[i].len else 0)
         else
             0;
-        return .{ .merge = .{
+        const state = MergeState{
             .dss = dss,
             .by_cols = by_cols,
             .by_len = by_len,
             .by_ling = byVerifyLing(dss),
             .cur = try zeros(self.arena, dss.len),
-            .group_start = try zeros(self.arena, dss.len),
-            .group_count = try zeros(self.arena, dss.len),
+            .heads = try self.arena.alloc(?[]const Value, dss.len),
             .in_vars = invars.items,
             .slots = try self.slotsOf(dss),
-        } };
-    }
-
-    // ── UPDATE ────────────────────────────────────────────────────────────
-    /// `update master trans; by k;` — build the driver. Pre-declares every column
-    /// of both sources so the output carries the master's schema (plus any new
-    /// transaction columns), and precomputes the BY column indices per source.
-    fn buildUpdate(self: *Executor, names: []const []const u8) Error!Driver {
-        // a WHERE statement filters both UPDATE inputs, as MERGE/SET (BUG-wheremerge);
-        // resolveDataset(…, true) filters BEFORE firstobs=/obs= (BUG-wherestmtobsorder)
-        const master = if (names.len > 0) if (try self.resolveDataset(names[0], true, null)) |d| d else null else null;
-        const trans = if (names.len > 1) if (try self.resolveDataset(names[1], true, null)) |d| d else null else null;
-        if (master == null or trans == null) {
-            try self.diags.warn(0, "UPDATE needs a master and a transaction dataset", .{});
-            return .{ .once = false };
-        }
-        // PDV schema: master columns first, then any transaction-only columns.
-        for (master.?.columns.items) |c| _ = try self.pdv.define(c.name, c.type);
-        for (trans.?.columns.items) |c| _ = try self.pdv.define(c.name, c.type);
-        // BUG-prefixmergewipe: retain like SET's (Language Reference: Concepts p.495 step 5 names
-        // UPDATE explicitly); the per-read reset in updateNext does the wipe
-        // the top-of-iteration reset used to do.
-        for (master.?.columns.items) |c| try self.retained.append(self.arena, c.name);
-        for (trans.?.columns.items) |c| try self.retained.append(self.arena, c.name);
-
-        const bys = self.by_vars orelse &.{};
-        // SAS 9.4 requires BY on UPDATE (and on MODIFY with a transaction
-        // dataset, which shares this driver): without it every row collapsed
-        // into one artificial group and transactions applied positionally —
-        // silent-wrong output on a common user error (BUG-updatenoby).
-        if (bys.len == 0) {
-            self.diags.report(.err, 0, "The BY statement is required for the UPDATE statement", .{}) catch {};
-            return .{ .once = true }; // spent driver: no iterations, no output
-        }
-        // SAS restriction: NOTSORTED is not valid with UPDATE (same as MERGE).
-        if (self.by_notsorted and bys.len > 0) {
-            self.diags.report(.err, 0, "BY NOTSORTED is not valid with the UPDATE statement", .{}) catch {};
-            return .{ .once = true }; // spent driver: no iterations, no output
-        }
-        const m_by = (try self.byColsOf(master.?, bys)) orelse return .{ .once = true }; // spent driver: no iterations, no output
-        const t_by = (try self.byColsOf(trans.?, bys)) orelse return .{ .once = true }; // spent driver: no iterations, no output
-        // BUG-updateinflag: `in=` rides a data set option on either UPDATE
-        // source (Statements ref Example 2). Track the flag like MERGE's — and
-        // drop it from the output schema, as every read-control temporary is.
-        const in_m = if (names.len > 0) try self.inVarOf(names[0]) else null;
-        const in_t = if (names.len > 1) try self.inVarOf(names[1]) else null;
-        if (in_m) |v| try self.drops.append(self.arena, v);
-        if (in_t) |v| try self.drops.append(self.arena, v);
-        return .{ .update = .{
-            .master = master.?,
-            .trans = trans.?,
-            .m_by = m_by,
-            .t_by = t_by,
-            .by_ling = byVerifyLing(&.{ master.?, trans.? }),
-            .m_slots = try io.columnSlots(self.pdv, master.?),
-            .t_slots = try io.columnSlots(self.pdv, trans.?),
-            .in_m = in_m,
-            .in_t = in_t,
-        } };
-    }
-
-    /// Load one UPDATE output observation. Source columns were reset to missing
-    /// at the top of this call (BUG-prefixmergewipe — the top-of-iteration reset
-    /// no longer wipes retained UPDATE vars, Language Reference: Concepts p.495 step 5), so a master
-    /// obs is loaded whole, then matching transaction obs are applied
-    /// (non-missing overwrites); a transaction-only key becomes a new obs.
-    fn updateNext(self: *Executor, u: *UpdateState) Error!bool {
-        const m_left = u.mi < u.master.rowCount();
-        const t_left = u.ti < u.trans.rowCount();
-        if (!m_left and !t_left) return false;
-        // Per-read reset (moved here from the top-of-iteration loop, which the
-        // pre-read prefix made user-visible): a master-absent group's master
-        // cols and this group's unapplied transaction cols stay missing.
-        self.resetPdvSlots(u.m_slots);
-        self.resetPdvSlots(u.t_slots);
-
-        // The group to emit comes from whichever source is not past its key; when
-        // both remain, the smaller BY tuple wins (a tie is a master group + updates).
-        var use_master = m_left;
-        if (m_left and t_left) {
-            const mt = try self.byTupleOfSet(u.master, u.mi, u.m_by);
-            const tt = try self.byTupleOfSet(u.trans, u.ti, u.t_by);
-            use_master = self.cmpBy(mt, tt, false) != .gt; // master <= trans → master group (pick: byte, not a verify)
-        }
-
-        const gkey = if (use_master)
-            try self.byTupleOfSet(u.master, u.mi, u.m_by)
-        else
-            try self.byTupleOfSet(u.trans, u.ti, u.t_by);
-
-        // Sorted-input invariant, as in mergeNext/SET-BY: a backwards group key
-        // means an unsorted source — fail loud, don't silently mis-apply
-        // transactions (BUG-setbyunsorted). The verify folds under the sort's
-        // collation, like the SET arm (BUG-sortseq-byverify-datastep).
-        if (u.prev_g) |pg| if (self.cmpBy(gkey, pg, u.by_ling) == .lt) {
-            self.diags.report(.err, 0, "BY variables are not properly sorted", .{}) catch {};
-            return false;
         };
-        u.duplicate_master = use_master and u.prev_g != null and self.cmpBy(gkey, u.prev_g.?, u.by_ling) == .eq;
-        if (u.duplicate_master)
-            try self.diags.warn(0, "The MASTER data set contains more than one observation for a BY group.", .{});
-        // first.<by k> turns on from the level where this group's key first
-        // differs from the previous group's (BUG-updatefirstlast, as mergeNext).
-        const first_level = if (u.prev_g) |pg| changeLevel(gkey, pg) else 0;
-        u.prev_g = gkey;
-
-        if (use_master) {
-            try io.loadRow(self.pdv, u.master, u.mi, u.m_slots);
-            try self.stampObs(u.master);
-            u.mi += 1;
-        }
-        // (MODIFY no longer routes here — it is transaction-driven, see
-        // modifyNext; the no-match _DSENMR/_DSEMTR flagging lives there.)
-        // Apply every transaction obs sharing this key, in order (cumulative).
-        var t_applied = false;
-        while (u.ti < u.trans.rowCount() and
-            cmpTuple(try self.byTupleOfSet(u.trans, u.ti, u.t_by), gkey) == .eq)
-        {
-            try self.applyTrans(u.trans, u.ti);
-            u.ti += 1;
-            t_applied = true;
-        }
-        // BUG-updateinflag: the `in=` flags, set AFTER applyTrans (a like-named
-        // source column must not clobber them) — 1 when that source contributed
-        // to the obs being written: master 1 on every master group (0 on a
-        // new transaction-only key), transaction 1 once any trans obs applied.
-        if (u.in_m) |v| try self.pdv.set(v, .{ .num = if (use_master) 1 else 0 });
-        if (u.in_t) |v| try self.pdv.set(v, .{ .num = if (t_applied) 1 else 0 });
-
-        // first./last. BY flags (BUG-updatefirstlast): UPDATE emits ONE obs per
-        // BY group, so each obs is its group's first AND last — gated per level
-        // by where the key changes vs the neighbor groups (as mergeNext 91d30bd;
-        // duplicate master keys yield equal neighbors → both flags 0, like SAS).
-        const nby = u.m_by.len;
-        if (nby > 0 and self.first_names.len == nby) {
-            // next group's key: cursors are already past this group, so it is the
-            // smaller of the two sources' current tuples (none left → all-last).
-            var last_level: usize = 0;
-            const mt = if (u.mi < u.master.rowCount()) try self.byTupleOfSet(u.master, u.mi, u.m_by) else null;
-            const tt = if (u.ti < u.trans.rowCount()) try self.byTupleOfSet(u.trans, u.ti, u.t_by) else null;
-            const nxt = if (mt != null and tt != null)
-                (if (self.cmpBy(tt.?, mt.?, false) == .lt) tt.? else mt.?) // pick: byte, not a verify
-            else
-                mt orelse tt;
-            if (nxt) |nx| last_level = changeLevel(gkey, nx);
-            for (0..nby) |k| {
-                try self.pdv.set(self.first_names[k], .{ .num = if (k >= first_level) 1 else 0 });
-                try self.pdv.set(self.last_names[k], .{ .num = if (k >= last_level) 1 else 0 });
-            }
-        }
-        // UPDATE `end=e` (BUG-mergeupdateend): 1 when this group drained both
-        // sources — cursors sit past the last master AND last transaction row.
-        if (self.set_end_var != null)
-            try self.setEndFlag(u.mi >= u.master.rowCount() and u.ti >= u.trans.rowCount());
-        return true;
-    }
-
-    /// Overwrite the PDV with dataset `ds`'s row `row`, skipping missing values
-    /// (SAS UPDATE default: a missing transaction value keeps the master's).
-    fn applyTrans(self: *Executor, ds: *Dataset, row: usize) Error!void {
-        for (ds.columns.items, 0..) |c, ci| {
-            const v = ds.row(row)[ci];
-            // GAP-updatemode: NOMISSINGCHECK applies EVERY value — an ordinary
-            // missing overwrites the master too (special missings apply either
-            // way, per isUpdateMissing's doc). Default MISSINGCHECK unchanged.
-            if (self.update_nomissingcheck or !isUpdateMissing(v)) try self.pdv.set(c.name, v);
-        }
+        return if (update) .{ .update = state } else .{ .merge = state };
     }
 
     // ── MODIFY master trans; BY k (transaction-driven) ─────────────────────
@@ -5721,7 +5625,7 @@ pub const Executor = struct {
             self.modify_nomatch = if (same_key and !md.prev_match) .subsequent else .first;
         }
         // first./last. over the TRANSACTION stream (the iteration stream), same
-        // level-gating as updateNext.
+        // level-gating as mergeNext.
         const nby = md.t_by.len;
         if (nby > 0 and self.first_names.len == nby) {
             const first_level = if (md.prev_key) |pk| changeLevel(tt, pk) else 0;
@@ -5946,6 +5850,7 @@ pub const Executor = struct {
     /// Record a resolved source's PHYSICAL (pre-slice, pre-filter) row count
     /// for NOBS= (BUG-pointnobs) and pass the source through.
     fn stampPhys(self: *Executor, ds: *Dataset, phys: usize) Error!*Dataset {
+        if (self.access() != null and self.nobs_phys.contains(ds)) return ds;
         try self.nobs_phys.put(self.arena, ds, phys);
         return ds;
     }
@@ -5996,6 +5901,13 @@ pub const Executor = struct {
                         if (toks[i].tag == .rparen) depth -= 1;
                     }
                 } else i += 1; // obs=N / firstobs=N — a single value token
+                continue;
+            }
+            if (toks[i].tag == .eof) break;
+            if (toks[i].tag == .name and eqi(toks[i].text, "in") and i + 2 < toks.len and
+                toks[i + 1].tag == .eq and toks[i + 2].tag == .name and kept.items.len == 0)
+            {
+                i += 3;
                 continue;
             }
             try kept.append(self.arena, toks[i]);
@@ -6109,155 +6021,127 @@ pub const Executor = struct {
         return null;
     }
 
-    /// Emit one merged observation; false when every source is spent.
-    fn mergeNext(self: *Executor, md: *MergeState) Error!bool {
-        if (md.dss.len == 0) return false;
-        // Per-read reset (moved here from the top-of-iteration loop —
-        // BUG-prefixmergewipe, Language Reference: Concepts p.495 step 5 keeps MERGE vars retained
-        // across the iteration top): a source absent from this group loads
-        // nothing below, so its columns stay missing exactly as before.
-        for (md.slots) |ss| self.resetPdvSlots(ss);
-        const nby = md.by_cols[0].len;
+    fn advanceMerge(self: *Executor, md: *MergeState, d: usize) Error!void {
+        if (self.stream) |stream| {
+            md.heads[d] = try stream.next_member.?(stream.context, d, self.where_expr);
+        } else if (md.cur[d] < md.dss[d].rowCount()) {
+            md.heads[d] = md.dss[d].row(md.cur[d]);
+            md.cur[d] += 1;
+        } else md.heads[d] = null;
+    }
 
-        if (!md.active or md.iter >= md.iters) {
-            if (md.active) {
-                for (md.dss, 0..) |_, d| md.cur[d] = md.group_start[d] + md.group_count[d];
+    /// Pick the lowest pending tuple in BY order. No key means positional
+    /// MERGE, where every nonempty input contributes on each iteration.
+    fn mergeKey(self: *Executor, md: *const MergeState, key: []Value, tmp: []Value) bool {
+        var found = false;
+        for (md.heads, 0..) |head, d| {
+            const cells = head orelse continue;
+            mergeTuple(md, d, cells, tmp);
+            if (!found or self.cmpBy(tmp, key, false) == .lt) {
+                @memcpy(key, tmp);
+                found = true;
             }
-            var any = false;
-            for (md.dss, 0..) |ds, d| {
-                if (md.cur[d] < ds.rowCount()) any = true;
-            }
-            if (!any) return false;
-
-            // group key G = the smallest BY tuple among sources still holding rows
-            const g = try self.arena.alloc(Value, nby);
-            const tmp = try self.arena.alloc(Value, nby);
-            var have_g = false;
-            for (md.dss, 0..) |ds, d| {
-                if (md.cur[d] >= ds.rowCount()) continue;
-                byTupleInto(md, d, md.cur[d], tmp);
-                if (!have_g or self.cmpBy(tmp, g, false) == .lt) { // pick: byte, not a verify
-                    @memcpy(g, tmp);
-                    have_g = true;
-                }
-            }
-
-            // Sorted-input invariant: each group's BY key is >= the previous group's.
-            // If it went backwards, a source is out of order — SAS errors "BY variables
-            // are not properly sorted" rather than silently dropping the out-of-order
-            // rows (which `if a and b` then filters away). Fail loud, don't truncate
-            // (BUG-mergeunsorted / CLIN-failloud). The verify folds under the
-            // sort's collation, like the SET arm (BUG-sortseq-byverify-datastep).
-            if (md.prev_g) |pg| if (self.cmpBy(g, pg, md.by_ling) == .lt) {
-                self.diags.report(.err, 0, "BY variables are not properly sorted", .{}) catch {};
-                return false;
-            };
-            // first.<by k> turns on from the level where this group's key first
-            // differs from the previous group's (BUG-mergefirstlast).
-            md.first_level = if (md.prev_g) |pg| changeLevel(g, pg) else 0;
-            md.prev_g = g;
-
-            var iters: usize = 0;
-            for (md.dss, 0..) |ds, d| {
-                md.group_start[d] = md.cur[d];
-                var cnt: usize = 0;
-                var r = md.cur[d];
-                while (r < ds.rowCount()) : (r += 1) {
-                    byTupleInto(md, d, r, tmp);
-                    if (cmpTuple(tmp, g) != .eq) break;
-                    cnt += 1;
-                }
-                md.group_count[d] = cnt;
-                if (cnt > iters) iters = cnt;
-            }
-            md.iters = iters;
-            md.iter = 0;
-            md.active = true;
-
-            // last.<by k> turns on from the level where the NEXT group's key (the
-            // smallest tuple just past each source's current group) differs; no
-            // next group → every level (BUG-mergefirstlast).
-            const nxt = try self.arena.alloc(Value, nby);
-            var have_n = false;
-            for (md.dss, 0..) |ds, d| {
-                const r = md.group_start[d] + md.group_count[d];
-                if (r >= ds.rowCount()) continue;
-                byTupleInto(md, d, r, tmp);
-                if (!have_n or self.cmpBy(tmp, nxt, false) == .lt) { // pick: byte, not a verify
-                    @memcpy(nxt, tmp);
-                    have_n = true;
-                }
-            }
-            md.last_level = if (have_n) changeLevel(g, nxt) else 0;
         }
+        return found;
+    }
 
-        // ISS-mergereset: within a BY group the sources can have unequal row
-        // counts. A source exhausted this iteration (iter >= its count) stops
-        // contributing FRESH values, but SAS holds its last row's values for the
-        // rest of the group. The trap: a var COMMON to an exhausted and a live
-        // source must take the LIVE source's fresh value, not the exhausted one's
-        // held value. The old `@min(iter, count-1)` loaded the exhausted source's
-        // LAST row in merge order, so a common var kept the stale value (e.g.
-        // visitdy=22 held from the short source instead of `.` from the live one).
-        // Fix: load exhausted sources' last row FIRST, then live sources at `iter`
-        // — live values overwrite common columns; a column UNIQUE to an exhausted
-        // source survives (nothing live rewrites it). Sources absent from the group
-        // (count==0) load nothing and the per-read reset above leaves them missing.
-        //
-        // BUT only for a match-merge (nby>0). A one-to-one merge with NO BY
-        // collapses everything into one group, so an exhausted short source would
-        // hold its LAST row across the tail — wrong: Language Reference: Concepts p.110 says a no-BY merge
-        // source, once exhausted, has its vars go MISSING (BUG-mergenobymissing).
-        // The per-iter reset already left them missing, so just skip the hold.
-        if (nby > 0) for (md.dss, 0..) |_, d| {
-            if (md.group_count[d] > 0 and md.iter >= md.group_count[d]) {
-                try io.loadRow(self.pdv, md.dss[d], md.group_start[d] + md.group_count[d] - 1, md.slots[d]);
-                try self.stampObs(md.dss[d]);
-            }
+    /// One advancing row per matching source. The PDV itself carries held
+    /// values, including assignments the DATA program made after the read.
+    fn mergeNext(self: *Executor, md: *MergeState, comptime update: bool) Error!bool {
+        if (md.unsorted) {
+            try self.diags.report(.err, 0, "BY variables are not properly sorted", .{});
+            return false;
+        }
+        if (!md.primed) {
+            for (0..md.dss.len) |d| try self.advanceMerge(md, d);
+            md.primed = true;
+        }
+        const a = self.ev.arena;
+        const nby = md.by_len.len;
+        const key = try a.alloc(Value, nby);
+        const tmp = try a.alloc(Value, nby);
+        if (!self.mergeKey(md, key, tmp)) return false;
+        // A refill can recycle the winning row before the other sources
+        // have been compared. Keep this iteration's character bytes alive.
+        if (self.stream != null) for (key) |*v| {
+            if (v.* == .str) v.str = try a.dupe(u8, v.str);
         };
-        for (md.dss, 0..) |_, d| {
-            if (md.iter < md.group_count[d]) {
-                try io.loadRow(self.pdv, md.dss[d], md.group_start[d] + md.iter, md.slots[d]);
-                try self.stampObs(md.dss[d]);
+
+        // When the next transaction has the same key, do not read a
+        // second master yet. Assignments from the previous iteration
+        // (including IN= flags) survive until overwritten by another read.
+        const continuing = update and md.more_transactions;
+        if (update) {
+            md.duplicate_master = !continuing and md.first_level == nby;
+            if (md.duplicate_master)
+                try self.diags.warn(0, "The MASTER data set contains more than one observation for a BY group.", .{});
+        }
+        if (nby == 0 or md.first_level < nby or (update and !continuing)) {
+            for (md.slots) |slots| self.resetPdvSlots(slots);
+            for (md.in_vars) |iv| if (iv) |name| try self.pdv.set(name, .{ .num = 0 });
+        }
+        var contributors: usize = 0;
+        for (md.heads, 0..) |head, d| {
+            const cells = head orelse continue;
+            mergeTuple(md, d, cells, tmp);
+            if (cmpTuple(tmp, key) != .eq or (continuing and d == 0)) continue;
+            for (md.slots[d], cells) |slot, cell| {
+                var v = cell;
+                if (update and d == 1 and !self.update_nomissingcheck)
+                    v = updateValue(cell) orelse continue;
+                if (self.stream != null and v == .str) v.str = try a.dupe(u8, v.str);
+                try self.pdv.setAt(slot, v);
             }
-            // `in=` flag: for a BY-merge, 1 when this source contributed to the
-            // current BY group (holds past in-group exhaustion). A no-BY merge
-            // collapses everything into ONE group, so gate per-iteration instead:
-            // past the shorter source's exhaustion the flag drops to 0
-            // (BUG-mergenobyinflag).
-            const in_flag: f64 = if (if (nby > 0) md.group_count[d] > 0 else md.iter < md.group_count[d]) 1 else 0;
-            if (d < md.in_vars.len) if (md.in_vars[d]) |iv|
-                try self.pdv.set(iv, .{ .num = in_flag });
+            try self.stampObs(md.dss[d]);
+            if (md.in_vars[d]) |name| try self.pdv.set(name, .{ .num = 1 });
+            contributors += 1;
+            try self.advanceMerge(md, d);
         }
-        // first./last. BY flags — MERGE emits one obs per group iteration, so
-        // "first" is the group's first iteration and "last" its final one, gated
-        // per level by where the key changed vs the neighbor groups
-        // (BUG-mergefirstlast; SET has its own peek-based applyBy).
-        if (nby > 0 and self.first_names.len == nby) {
-            const is_first = md.iter == 0;
-            const is_last = md.iter + 1 == md.iters;
-            for (0..nby) |k| {
-                try self.pdv.set(self.first_names[k], .{ .num = if (is_first and k >= md.first_level) 1 else 0 });
-                try self.pdv.set(self.last_names[k], .{ .num = if (is_last and k >= md.last_level) 1 else 0 });
+        // Two contributors on a later row imply repeated keys on both sides.
+        if (!update and nby > 0 and md.first_level == nby and contributors > 1) md.repeated_keys = true;
+        const next = try a.alloc(Value, nby);
+        const more = self.mergeKey(md, next, tmp);
+        const last_level = if (more) changeLevel(key, next) else 0;
+        md.unsorted = more and self.cmpBy(next, key, md.by_ling) == .lt;
+        if (update) {
+            // SAS rejects the iteration whose lookahead exposes a backward key.
+            if (md.unsorted) {
+                try self.diags.report(.err, 0, "BY variables are not properly sorted", .{});
+                return false;
+            }
+            md.more_transactions = false;
+            if (md.heads[1]) |cells| {
+                mergeTuple(md, 1, cells, tmp);
+                md.more_transactions = cmpTuple(tmp, key) == .eq;
             }
         }
-        // MERGE `end=e` (BUG-mergeupdateend): 1 on the last obs the merge emits —
-        // the final iteration of the final BY group (no rows past any group end).
-        if (self.set_end_var != null) {
-            var more = md.iter + 1 < md.iters;
-            if (!more) for (md.dss, 0..) |ds, d| {
-                if (md.group_start[d] + md.group_count[d] < ds.rowCount()) {
-                    more = true;
-                    break;
-                }
-            };
-            try self.setEndFlag(!more);
-        }
-        md.iter += 1;
+        if (self.first_names.len == nby) for (0..nby) |k| {
+            try self.pdv.set(self.first_names[k], .{ .num = if (k >= md.first_level) 1 else 0 });
+            try self.pdv.set(self.last_names[k], .{ .num = if (k >= last_level) 1 else 0 });
+        };
+        md.first_level = last_level;
+        if (self.set_end_var != null) try self.setEndFlag(!more);
         return true;
     }
 
     // ── statements ───────────────────────────────────────────────────────
+
+    fn loopEdge(self: *Executor) Error!void {
+        // A loop can write many rows in one DATA iteration.
+        // Preserve all live strings, including non-retained variables.
+        if (self.loop_scratch) |loop| {
+            try @import("engine/cancel.zig").checkpoint(.data, self.diags);
+            const next = 1 - loop.cur.*;
+            const a = loop.arenas[next].allocator();
+            for (self.pdv.vars.items) |*v| if (v.value == .str) {
+                v.value.str = try a.dupe(u8, v.value.str);
+            };
+            _ = loop.arenas[loop.cur.*].reset(.retain_capacity);
+            loop.cur.* = next;
+            self.ev.arena = a;
+            self.pdv.value_arena = a;
+        }
+    }
 
     /// Run the flattened step body (compileProgram) with a program counter.
     /// GOTO/LINK are absolute jumps; LINK pushes the return PC and a later RETURN
@@ -6327,12 +6211,19 @@ pub const Executor = struct {
                         else => |f| return f, // .deleted / .stop / stray .continue_/.leave
                     }
                 },
-                .jmp => |to| pc = to,
+                .jmp => |to| {
+                    if (to <= pc) try self.loopEdge();
+                    pc = to;
+                },
                 .link => |to| {
                     try self.link_stack.append(self.arena, pc + 1);
                     pc = to;
                 },
-                .jfalse => |j| pc = if ((try self.ev.eval(j.cond)).truthy()) pc + 1 else j.target,
+                .jfalse => |j| {
+                    const next = if ((try self.ev.eval(j.cond)).truthy()) pc + 1 else j.target;
+                    if (next <= pc) try self.loopEdge();
+                    pc = next;
+                },
                 .do_enter => |e| {
                     const start = toF64(try self.ev.eval(e.start));
                     const stop = toF64(try self.ev.eval(e.stop));
@@ -6358,6 +6249,7 @@ pub const Executor = struct {
                     pc += 1;
                 },
                 .do_incr => |d| {
+                    try self.loopEdge();
                     // BUG-doindexreassign: an iterative DO lets the body reassign the
                     // index; SAS steps from that altered value and tests the `to` bound
                     // against it. Re-read it from the PDV before adding the step (was:
@@ -6528,6 +6420,88 @@ pub const Executor = struct {
         }
     }
 
+    /// Guard implicit passes that would otherwise keep reading the same
+    /// position forever. Explicit loops may visit a row more than once.
+    fn advanceDirect(self: *Executor, total: usize, obs: usize) Error!bool {
+        if (!self.point_driven) return true;
+        if (self.access()) |ctx| {
+            if (ctx.single_pass) return true;
+            if (ctx.repeated(total, obs - 1) catch |e| return self.directError(e)) return false;
+        } else if (self.point_reads.get(obs)) |first_iter| {
+            if (first_iter < self.n_iter) return false;
+        } else try self.point_reads.put(self.arena, obs, self.n_iter);
+        if (self.driver_ptr) |dp| switch (dp.*) {
+            .once => |*spent| spent.* = false,
+            else => {},
+        };
+        return true;
+    }
+
+    fn readDirect(self: *Executor) Error!Flow {
+        const ctx = self.access();
+        if (ctx) |c| c.probes += 1;
+        var member: usize = 0;
+        if (self.key_cursor) |*key| {
+            const reset = self.key_unique or (if (self.key_reset) |name| (self.pdv.get(name) orelse Value.missing).truthy() else false);
+            const found = key.lookup(self.arena, ctx, self.pdv, reset) catch |e| return self.directError(e);
+            if (self.key_reset) |name| try self.pdv.set(name, .{ .num = 0 });
+            if (self.direct_in[0]) |iv| try self.pdv.set(iv, .{ .num = @floatFromInt(@intFromBool(found)) });
+            try self.pdv.set("_iorc_", .{ .num = if (found) 0 else 1230015 });
+            if (!found) {
+                try self.ev.setError();
+                return .normal;
+            }
+            const pos = if (key.ordered) |idx| idx.cursor else key.cursor;
+            if (!try self.advanceDirect(self.physNobs(key.ds), pos)) return .stop;
+            try self.directCells(key.slots, key.cells);
+        } else {
+            const pv = self.set_point_var.?;
+            var total: usize = 0;
+            for (self.set_point_dss) |ds| total = std.math.add(usize, total, self.physNobs(ds)) catch return self.directError(error.Overflow);
+            const i = toF64(self.pdv.get(pv) orelse Value.missing);
+            if (!std.math.isFinite(i) or i < 1 or @trunc(i) > @as(f64, @floatFromInt(total)) or i >= @as(f64, @floatFromInt(std.math.maxInt(usize))) + 1) {
+                try self.ev.setError();
+                if (!self.diags.suppress_notes) {
+                    const msg = if (self.set_point_dss.len == 1)
+                        try std.fmt.allocPrint(self.ev.arena, "SET POINT= invalid observation number {d}: {s} has {d} observations", .{ i, self.set_point_dss[0].name, total })
+                    else
+                        try std.fmt.allocPrint(self.ev.arena, "SET POINT= invalid observation number {d}: the {d} data sets have {d} observations", .{ i, self.set_point_dss.len, total });
+                    if (ctx != null and self.diags.delivery != null) {
+                        try self.diags.rowLog(try std.fmt.allocPrint(self.ev.arena, "NOTE: {s}", .{msg}));
+                    } else try self.diags.note(0, "{s}", .{msg});
+                }
+                return .normal;
+            }
+            const obs: usize = @intFromFloat(i);
+            if (!try self.advanceDirect(total, obs)) return .stop;
+            var row = obs - 1;
+            while (member < self.set_point_dss.len) : (member += 1) {
+                const n = self.physNobs(self.set_point_dss[member]);
+                if (row < n) break;
+                row -= n;
+            }
+            if (member >= self.set_point_dss.len) return self.directError(error.IncompleteRead);
+            // A failed POINT= leaves the previous contributor unchanged.
+            for (self.direct_in) |flag| if (flag) |iv| try self.pdv.set(iv, .{ .num = 0 });
+            if (self.direct_in[member]) |iv| try self.pdv.set(iv, .{ .num = 1 });
+            const slots = self.set_point_slots[member];
+            if (ctx) |c| {
+                const cells = c.read(member, row, slots.len) catch |e| return self.directError(e);
+                try self.directCells(slots, cells);
+            } else try io.loadRow(self.pdv, self.set_point_dss[member], row, slots);
+        }
+        try self.stampObs(self.set_point_dss[member]);
+        self.read_ran = true;
+        return .normal;
+    }
+
+    fn directCells(self: *Executor, slots: []const usize, cells: []const Value) Error!void {
+        for (slots, cells) |slot, cell| {
+            const v = if (self.stream != null and cell == .str) Value{ .str = try self.ev.arena.dupe(u8, cell.str) } else cell;
+            try self.pdv.setAt(slot, v);
+        }
+    }
+
     fn runStmt(self: *Executor, s: *const ast.Stmt) Error!Flow {
         switch (s.*) {
             .assign => |a| {
@@ -6616,86 +6590,8 @@ pub const Executor = struct {
                 // sequential driver SET beside it stays inert here (loadNext
                 // reads it).
                 const point_here = self.set_point_node == null or self.set_point_node.? == s;
-                if (if (point_here) self.set_point_var else null) |pv| {
-                    if (self.set_point_dss.len > 0) {
-                        // BUG-pointredefinesnobs: the addressable range is the
-                        // CONCATENATION of every listed source, so the bound is
-                        // their total — obs a.n+1 is b's first, not out of range.
-                        var total: usize = 0;
-                        for (self.set_point_dss) |d| total += d.rowCount();
-                        const i = toF64(self.pdv.get(pv) orelse Value.missing); // 1-based obs number
-                        // NOTE-pointoorhard: a missing/out-of-range POINT= must NOT halt
-                        // the step. Statements Ref SET POINT=: "If SAS reads an invalid
-                        // value of the POINT= variable, it sets the automatic variable
-                        // _ERROR_ to 1" — and its CONTINUOUS-LOOP caution only makes
-                        // sense if the step CONTINUES past the invalid value; Language Reference: Concepts
-                        // p.488's documented idiom (`if _error_ then stop;`) is the user
-                        // side of exactly that contract. So: _ERROR_=1, a loud NOTE, and
-                        // the iteration runs on to the user's guard. (The old ERRHALT —
-                        // e1d73fbf BUG-pointnobs, "halt like the array-OOR paths" — made
-                        // the idiom unrunnable: rc 1 and the ERROR errhalt-poisoned every
-                        // later step, suppressing the following PROC PRINT.)
-                        // ponytail: three residuals are oracle-blocked; picked defensibly:
-                        //   class = NOTE (not ERROR) — the doc says only "sets _ERROR_ to
-                        //     1"; an ERROR would fail the exit code and errhalt-poison
-                        //     later steps, which is the very halt behaviour being removed.
-                        //   rc/SYSERR = 0 — a NOTE sets neither; the step ends via the
-                        //     user's own STOP/loop, not via the invalid read.
-                        //   stale PDV = re-output as coded — SET vars are retained and no
-                        //     read happened, so an explicit OUTPUT writes the retained
-                        //     values with _ERROR_=1 set (loud); suppressing it would
-                        //     diverge from generic OUTPUT semantics.
-                        if (std.math.isNan(i) or i < 1 or i > @as(f64, @floatFromInt(total))) {
-                            self.ev.setError() catch {}; // _ERROR_=1; losing it to OOM doesn't soften the NOTE
-                            // Single source keeps the message verbatim (it is pinned);
-                            // a concatenation names the range it really addresses.
-                            if (self.set_point_dss.len == 1) {
-                                self.diags.report(.note, 0, "SET POINT= invalid observation number {d}: {s} has {d} observations", .{ i, self.set_point_dss[0].name, total }) catch {};
-                            } else {
-                                self.diags.report(.note, 0, "SET POINT= invalid observation number {d}: the {d} data sets have {d} observations", .{ i, self.set_point_dss.len, total }) catch {};
-                            }
-                        } else {
-                            const obs: usize = @intFromFloat(i);
-                            // BUG-pointnoiterate: a repeat of an obs read in an EARLIER
-                            // iteration ends the step like STOP (current obs not
-                            // output); a re-read WITHIN one iteration (a DO loop
-                            // reading one obs twice) is fine. Both this and the
-                            // re-arm apply only when POINT= DRIVES — alongside a
-                            // MERGE/UPDATE/INPUT driver a re-read is an ordinary
-                            // repeated lookup and the driver, not the read, ends the
-                            // step (BUG-pointmergelookup).
-                            if (self.point_driven) {
-                                if (self.point_reads.get(obs)) |first_iter| {
-                                    if (first_iter < self.n_iter) return .stop;
-                                } else try self.point_reads.put(self.arena, obs, self.n_iter);
-                                // …and the read re-arms the single-pass driver for one
-                                // more implicit iteration (the runExtraSet trick). A
-                                // FAILED read (the NOTE arm above) does NOT re-arm: a
-                                // bare `set d point=_n_;` with no STOP then terminates
-                                // at the first invalid read instead of spinning NOTEs
-                                // forever — the deliberate bound DEC-pointrepeatstop
-                                // already applies to no-progress re-reads, extended to
-                                // no-progress invalid reads (SAS's own answer is the
-                                // documented continuous-loop CAUTION: use STOP).
-                                if (self.driver_ptr) |dp| switch (dp.*) {
-                                    .once => |*spent| spent.* = false,
-                                    else => {},
-                                };
-                            }
-                            // Map the GLOBAL 1-based obs onto (source, local offset).
-                            // `point_reads`' repeat-detection above deliberately keyed
-                            // off the GLOBAL number, so it still sees one flat address
-                            // space across the concatenation.
-                            var si: usize = 0;
-                            var local: usize = obs;
-                            while (si + 1 < self.set_point_dss.len and local > self.set_point_dss[si].rowCount()) : (si += 1)
-                                local -= self.set_point_dss[si].rowCount();
-                            const ds = self.set_point_dss[si];
-                            try io.loadRow(self.pdv, ds, local - 1, self.set_point_slots[si]);
-                            try self.stampObs(ds);
-                            self.read_ran = true;
-                        }
-                    }
+                if (point_here and self.directSet()) {
+                    return self.readDirect();
                 } else if (self.dow_set == s) {
                     return try self.dowRead(); // DOWLOOP-impl: read at the node, EOF → .stop
                 } else if (self.extraSetFor(s)) |es| {
@@ -7896,24 +7792,8 @@ pub const Executor = struct {
     /// and halts the step (BUG-arrwriteoor) — identical to the READ path
     /// (BUG-arrayoorerror, eval.zig subscriptOor); SAS 9.4 stops on both.
     fn runArrayAssign(self: *Executor, aa: ast.ArrayAssign) Error!void {
-        // A special-list array (`array v{*} _numeric_;`) resolves its members from
-        // the live PDV so writes bind to the real variables, not phantoms (GH#48).
-        const elements = if (aa.array.special) |k| try eval.specialArrayMembers(self.arena, self.pdv, aa.array.name, k) else aa.array.elements;
-        const x = toF64(try self.ev.eval(aa.array.index));
-        const xf = @floor(x);
-        // The parser folds `{lo:hi}` subscripts to 1-based offsets at parse time
-        // (ARRAY-lobound), so the span is always 1..N — an in-span write via a
-        // negative lower bound (b[-1] in b[-1:1]) never reaches this check.
-        // A MISSING (NaN) subscript is out of range too (BUG-arraysubmissing): NaN
-        // fails every `<`/`>` compare, so it slips past the span check unless caught
-        // explicitly — a silent no-op write was the bug. Fail loud like the read path.
-        if (std.math.isNan(x) or xf < 1 or xf > @as(f64, @floatFromInt(elements.len))) {
-            self.ev.setError() catch {}; // _ERROR_=1; losing it to OOM doesn't soften the abort
-            // aa.array.line = source line of the reference (NOTE-arrayoorlineno; 0 = unknown; tokens carry no column).
-            return self.diags.fail(error.ExecError, aa.array.line, "Array subscript {d} out of range for {s} at line {d} column 0.", .{ xf, aa.array.name, aa.array.line });
-        }
-        const i: usize = @intFromFloat(xf);
-        try self.pdv.set(elements[i - 1], try self.ev.eval(aa.value));
+        const name = try self.ev.arrayElemName(aa.array);
+        try self.pdv.set(name, try self.ev.eval(aa.value));
     }
 
     /// `substr(v, pos <, len>) = value;` — splice `value` into `v`'s char value at
@@ -9108,10 +8988,17 @@ pub const Executor = struct {
                     var first: usize = 0;
                     var end: usize = elements.len;
                     if (ae.index) |ix| {
-                        const xf = @floor(toF64(try self.ev.eval(ix)));
-                        // out of range → SAS notes + missing; emit nothing
-                        if (!(xf >= 1 and xf <= @as(f64, @floatFromInt(elements.len)))) continue;
-                        first = @as(usize, @intFromFloat(xf)) - 1;
+                        first = self.ev.arrayIndex(ae.name, ae.line, ix, elements.len) catch |err| {
+                            // SAS finishes the pending log line with the failing
+                            // observation. Never send that dump to a user's file.
+                            if (err == error.ExecError and self.ev.subscript_error) {
+                                if (self.putBuf() == &self.log) {
+                                    try self.putAllVars(.all, &need_space, &owe_blank);
+                                    try self.putNewline();
+                                } else try self.dumpErrorObs();
+                            }
+                            return err;
+                        };
                         end = first + 1;
                     }
                     for (elements[first..end], first + 1..) |nm, pos| {
@@ -9315,7 +9202,7 @@ pub const Executor = struct {
         // (CHARNUM-errorvar). Storage order is _N_ first, so emit the autos from
         // a fixed ordered list rather than storage order.
         for (self.pdv.vars.items) |v| {
-            if (isByFlag(v.name)) continue;
+            if (v.array_temp or isByFlag(v.name)) continue;
             // `_INFILE_` skipped too — an input-buffer echo, not a data var.
             // `_SETOBS_` as well: internal nobs= machinery (PERF-loadrowdual —
             // it's now defined only when nobs= is used; every other special
@@ -9360,7 +9247,7 @@ pub const Executor = struct {
         try self.putAllVars(.all, &need_space, &owe_blank);
         // Plain log text, as SAS 9.4 writes it: no `NOTE: ` prefix, so the
         // LINESIZE wrap (putWrapWidth) spans the whole line.
-        try self.diags.plainLine(buf.items);
+        if (self.access() != null) try self.diags.rowLog(buf.items) else try self.diags.plainLine(buf.items);
     }
 
     /// The label SAS prints for a `put name=;` item: the variable's DEFINED case
@@ -9820,7 +9707,7 @@ pub const Executor = struct {
     /// name — lazily registering it instead filled a PHANTOM dataset, left the
     /// declared one empty, and diagnosed nothing, so a typo (`output rst;` for
     /// `output rest;`) was silent data loss (BUG-outputundeclared). Loud ERROR +
-    /// halt at runtime — close enough to SAS's compile-time, never silent.
+    /// halt at compile time, including inside untaken branches.
     fn outputTarget(self: *Executor, name: []const u8) Error!*Dataset {
         if (self.outputNamed(name)) |ds| return ds;
         self.diags.report(.err, 0, "The data set name {s} is not in the list of output data sets for the DATA statement", .{name}) catch {};
@@ -10394,9 +10281,9 @@ pub const Executor = struct {
         var last_level: usize = 0;
         if (self.stream) |*stream| {
             first_level = stream.first_level;
-            if (stream.following) |cells| {
+            if (stream.following) |row| {
                 const nxt = try a.alloc(Value, bys.len);
-                for (bys, 0..) |bv, k| nxt[k] = cells[d.sets.dss[0].indexOf(bv).?];
+                for (bys, 0..) |bv, k| nxt[k] = row.cells[d.sets.dss[row.member].indexOf(bv).?];
                 self.truncBySet(nxt);
                 last_level = changeLevel(cur, nxt);
                 stream.unsorted = !self.by_notsorted and self.cmpBy(nxt, cur, d.sets.by_ling) == .lt;
@@ -10734,20 +10621,26 @@ fn valueEq(a: Value, b: Value) bool {
     return cmpValueOrd(a, b) == .eq;
 }
 
-/// UPDATE "no-change" test: only a PLAIN numeric missing (`.`) or an all-blank
-/// character value in the transaction is skipped (keeps the master). A SPECIAL
-/// missing (.A–.Z / ._) is a real value that MUST overwrite — it is the
-/// doc-sanctioned way to blank a master value (Language Reference: Concepts p.586; BUG-updatespecialmiss).
-/// Special missings ride in the NaN payload, so gate on missingRank==1 (plain)
-/// rather than any-NaN, which swallowed .A/.Z/._ as no-change.
-fn isUpdateMissing(v: Value) bool {
-    return switch (v) {
-        .num => |x| std.math.isNan(x) and Value.missingRank(x) == 1,
-        .str => |s| {
-            for (s) |ch| if (ch != ' ') return false;
-            return true;
+/// MISSINGCHECK leaves blanks and plain missing values unchanged.
+/// SAS 9.4 M9 uses ._ to clear a numeric value to ordinary missing,
+/// while .A through .Z overwrite it with that specific missing code.
+/// A single underscore followed only by spaces clears a character field.
+fn updateValue(v: Value) ?Value {
+    switch (v) {
+        .num => |x| if (std.math.isNan(x)) {
+            switch (Value.missingRank(x)) {
+                0 => return Value.missing,
+                1 => return null,
+                else => {},
+            }
         },
-    };
+        .str => |s| {
+            const text = std.mem.trimEnd(u8, s, " ");
+            if (text.len == 0) return null;
+            if (std.mem.eql(u8, text, "_")) return .{ .str = "" };
+        },
+    }
+    return v;
 }
 
 /// SAS grouping/ordering compare: char blank-padded ASCII, numeric with missing
@@ -10834,11 +10727,10 @@ fn cmpTuple(a: []const Value, b: []const Value) std.math.Order {
     return .eq;
 }
 
-/// Fill `out` with dataset `d`'s BY-values at `row` (missing where a source
-/// lacks the BY column).
-fn byTupleInto(md: *const MergeState, d: usize, row: usize, out: []Value) void {
+/// Extract this input's BY values at the merged PDV widths.
+fn mergeTuple(md: *const MergeState, d: usize, cells: []const Value, out: []Value) void {
     for (md.by_cols[d], 0..) |c, j| {
-        const v = if (c) |ci| md.dss[d].row(row)[ci] else Value.missing;
+        const v = if (c) |ci| cells[ci] else Value.missing;
         // BUG-mergebyvarlen: truncate a char BY value to the merged (first-source)
         // width before comparing, so a longer value collides with the shorter
         // prefix's group instead of splitting off spurious unmatched rows.
@@ -11855,18 +11747,18 @@ test "a declined stream cannot consume its one-shot input or overwrite a member"
         reads: usize = 0,
         writes: usize = 0,
 
-        fn admit(ctx: *anyopaque, ds: *const Dataset, _: *const Pdv) Error!bool {
+        fn admit(ctx: *anyopaque, ds: *const Dataset, _: *const Pdv, _: []const []const u8) Error!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.offered += 1;
             if (ds.indexOf("x") == null) return error.ExecError;
             return false;
         }
 
-        fn next(ctx: *anyopaque, _: ?*const ast.Expr) Error!?[]const Value {
+        fn next(ctx: *anyopaque, _: ?*const ast.Expr) Error!?RowStream.Row {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.reads += 1;
             if (self.reads > 1) return error.ExecError;
-            return &.{.{ .num = 42 }};
+            return .{ .member = 0, .cells = &.{.{ .num = 42 }} };
         }
 
         fn append(ctx: *anyopaque, _: *const Dataset, _: *const Pdv, _: []const []const u8) Error!void {
@@ -13809,6 +13701,40 @@ test "plain SET a b; (no BY) concatenates the sources end-to-end" {
         try t.expectEqual(want, out.row(i)[xi].num);
 }
 
+test "MERGE advances matching inputs once and holds program changes within a BY group" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    var x = f.exec();
+    const left = f.newDs("left");
+    _ = try left.addColumn("id", .num);
+    _ = try left.addColumn("x", .num);
+    for ([_]f64{ 11, 12 }) |v| try left.appendRow(&.{ .{ .num = 1 }, .{ .num = v } });
+    try left.appendRow(&.{ .{ .num = 3 }, .{ .num = 33 } });
+    try f.lib.putInput("left", left);
+    const right = f.newDs("right");
+    _ = try right.addColumn("id", .num);
+    for ([_]f64{ 1, 1, 1, 2 }) |v| try right.appendRow(&.{.{ .num = v }});
+    try f.lib.putInput("right", right);
+
+    var out = Dataset.init(f.a(), "combined");
+    try x.run(&.{
+        .{ .merge = &.{ "left(in=a)", "right(in=b)" } },
+        .{ .by = &.{"id"} },
+        .{ .assign = .{ .target = "held", .value = f.vbl("x") } },
+        .{ .assign = .{ .target = "flag", .value = f.vbl("a") } },
+        .{ .assign = .{ .target = "x", .value = f.num(99) } },
+        .{ .assign = .{ .target = "a", .value = f.num(0) } },
+    }, &out);
+    try t.expectEqual(5, out.rowCount());
+    const held = out.indexOf("held").?;
+    const flag = out.indexOf("flag").?;
+    for ([_]f64{ 11, 12, 99 }, 0..) |v, i| try t.expectEqual(v, out.row(i)[held].num);
+    try t.expect(out.row(3)[held].isMissing());
+    try t.expectEqual(33, out.row(4)[held].num);
+    for ([_]f64{ 1, 1, 0, 0, 1 }, 0..) |v, i| try t.expectEqual(v, out.row(i)[flag].num);
+}
+
 test "MERGE match-merge: combine columns on the BY key" {
     var f = fixture();
     defer f.deinit();
@@ -14126,6 +14052,41 @@ test "SET-BY verify honors SORTSEQ=LINGUISTIC (BUG-sortseq-byverify-datastep)" {
         try x.run(&prog, &out);
         try t.expect(f.diags.hasErrors()); // captured diagnostic (D-003)
     }
+}
+
+test "PUT before UPDATE requires an earlier declaration for a character column" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    var x = f.exec();
+    const master = f.newDs("m");
+    _ = try master.addColumn("id", .num);
+    _ = try master.addColumn("tag", .char);
+    try master.appendRow(&.{ .{ .num = 1 }, .{ .str = "old" } });
+    try f.lib.put("m", master);
+    const changes = f.newDs("d");
+    _ = try changes.addColumn("id", .num);
+    try f.lib.put("d", changes);
+    const prog = [_]ast.Stmt{
+        .{ .put = &.{.{ .variable = .{ .name = "tag" } }} },
+        .{ .update = &.{ "m", "d" } },
+        .{ .by = &.{"id"} },
+    };
+    var out = Dataset.init(f.a(), "out");
+    try x.run(&prog, &out);
+    try t.expect(f.diags.hasErrors());
+    try t.expectEqual(0, out.rowCount());
+    try t.expectEqualStrings("Variable tag has been defined as both character and numeric.", f.diags.list.items[0].message);
+}
+
+test "UPDATE MISSINGCHECK distinguishes clear instructions from unchanged values" {
+    try t.expect(updateValue(Value.missing) == null);
+    try t.expect(updateValue(.{ .str = "   " }) == null);
+    try t.expectEqual(@as(u8, 1), Value.missingRank(updateValue(Value.specialMissing('_')).?.num));
+    try t.expectEqual(@as(u8, 2), Value.missingRank(updateValue(Value.specialMissing('A')).?.num));
+    try t.expectEqualStrings("", updateValue(.{ .str = "_   " }).?.str);
+    for ([_][]const u8{ " _", "__", "_abc" }) |s|
+        try t.expectEqualStrings(s, updateValue(.{ .str = s }).?.str);
 }
 
 test "UPDATE BY populates first./last. (BUG-updatefirstlast)" {
@@ -18607,6 +18568,29 @@ test "D-009 §5c: an unwritten CALL routine exits 2; a misspelled one still exit
         try t.expectEqual(@as(u8, 1), rcOf(&f));
     }
     diag.resetGap(); // leave the process-global clean for whatever test runs next
+}
+
+test "SET members sharing an IN= variable all contribute to it" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    for ([_][]const u8{ "a", "b", "c" }) |name| {
+        const input = f.newDs(name);
+        _ = try input.addColumn("id", .num);
+        try input.appendRow(&.{.{ .num = 1 }});
+        try f.lib.putInput(name, input);
+    }
+    var x = f.exec();
+    const names = [_][]const u8{ "a(in=flag)", "b", "c(in=flag)" };
+    var out = Dataset.init(f.a(), "out");
+    try x.run(&.{
+        .{ .set = &names },
+        .{ .assign = .{ .target = "seen", .value = f.vbl("flag") } },
+    }, &out);
+    try t.expectEqual(3, out.rowCount());
+    try t.expect(out.indexOf("flag") == null);
+    const seen = out.indexOf("seen").?;
+    for ([_]f64{ 1, 0, 1 }, 0..) |value, i| try t.expectEqual(value, out.row(i)[seen].num);
 }
 
 test "STAT-SETEND-001: each SET statement keeps its own END=, NOBS= and IN= values" {

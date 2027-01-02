@@ -26,7 +26,13 @@ pub const Column = struct { name: []const u8, type: VarType, format: ?[]const u8
 
 pub const SortedKey = struct { name: []const u8, desc: bool };
 
+/// Names in descriptor order. The lookup map is built against a particular
+/// input snapshot, so a replacement never inherits stale row positions.
+pub const Index = struct { name: []const u8, columns: []const []const u8 };
+
 pub const Dataset = struct {
+    indexes: std.ArrayList(Index) = .empty,
+
     arena: std.mem.Allocator,
     name: []const u8,
     columns: std.ArrayList(Column),
@@ -94,6 +100,7 @@ pub const Dataset = struct {
         const a = ds.arena;
         ds.label = if (src.label) |l| try a.dupe(u8, l) else null;
         ds.ds_type = if (src.ds_type) |t| try a.dupe(u8, t) else null;
+        for (src.indexes.items) |idx| try ds.addIndex(idx.name, idx.columns);
         ds.encoding = src.encoding;
         ds.write_blocked = src.write_blocked;
         ds.sortseq_linguistic = src.sortseq_linguistic;
@@ -163,6 +170,17 @@ pub const Dataset = struct {
     fn nowDatetime() f64 {
         const f = @import("functions.zig");
         return @floatFromInt(f.currentSasDate() * 86400 + f.currentSecondOfDay());
+    }
+
+    pub fn addIndex(self: *Dataset, name: []const u8, columns: []const []const u8) !void {
+        const names = try self.arena.alloc([]const u8, columns.len);
+        for (names, columns) |*dest, src| dest.* = try self.arena.dupe(u8, src);
+        try self.indexes.append(self.arena, .{ .name = try self.arena.dupe(u8, name), .columns = names });
+    }
+
+    pub fn findIndex(self: *const Dataset, name: []const u8) ?Index {
+        for (self.indexes.items) |idx| if (std.ascii.eqlIgnoreCase(idx.name, name)) return idx;
+        return null;
     }
 
     pub fn init(arena: std.mem.Allocator, name: []const u8) Dataset {

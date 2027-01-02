@@ -10,6 +10,7 @@ pub const Point = enum {
     data,
     scan,
     sort_run,
+    sort_worker,
     merge,
     work_flush,
     index_build,

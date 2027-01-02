@@ -71,7 +71,7 @@ data o.dst; set stage; run;
         # Resident WORK goes through the ordinary dispatcher before the
         # budgeted in-memory sort. Only that specific handoff is allowed.
         if not disk:
-            if plans[1:2] != [dict(fallback="ordinary", reason="ineligible_sort")]:
+            if plans[1:2] != [dict(fallback="ordinary", op="sort", reason="resident_sort")]:
                 raise ValueError(f"unexpected resident SORT dispatch: {plans}")
             del plans[1]
             if n > 1 and (plans[1].get("op"), plans[1].get("scan")) != ("sort", "memory"):

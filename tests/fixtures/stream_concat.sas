@@ -1,0 +1,56 @@
+%put D01 VERSION &sysvlong4;
+data work.d01a;
+length tag $3;
+input id tag $ x;
+datalines;
+1 aaa 11
+2 . .
+;
+run;
+data work.d01b;
+length tag $6;
+input id tag $ y;
+datalines;
+3 BCDEFG 33
+4 beta .
+;
+run;
+data work.d01e;
+length tag $2;
+z=91;
+stop;
+run;
+data work.d01out;
+pre=n;
+set work.d01a(in=a) work.d01e(in=e) work.d01b(in=b) work.d01a(in=c) work.d01e(in=t) end=last nobs=n;
+put 'D01 A ' _n_ pre n id tag x y z a e b c t last;
+run;
+data _null_;
+set work.d01e(in=e) work.d01b(in=b) work.d01a(in=a) end=last nobs=n;
+put 'D01 B ' _n_ n id tag x y z e b a last;
+run;
+data _null_;
+length tag $7;
+set work.d01b(in=b) work.d01a(in=a) end=last nobs=n;
+put 'D01 C ' _n_ n id tag x y b a last;
+run;
+data _null_;
+put 'D01 P ' n;
+set work.d01e work.d01e nobs=n end=last;
+put 'D01 BAD';
+run;
+data _null_;
+put 'D01 Q ' _n_ n x y last a b;
+set work.d01a(in=a) work.d01b(in=b) work.d01a(in=c) end=last nobs=n;
+put 'D01 R ' _n_ n id x y a b c last;
+x=99;
+y=88;
+run;
+data _null_;
+set work.d01a(in=a obs=1) work.d01b(in=b firstobs=2) work.d01e end=last nobs=n;
+put 'D01 S ' _n_ n id x y a b last;
+run;
+data _null_;
+set work.d01a(in=j) work.d01b(in=j) nobs=n end=last;
+put 'D01 T ' _n_ n id j last;
+run;

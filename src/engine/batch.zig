@@ -66,21 +66,39 @@ pub const Projection = struct {
 pub const Filter = union(enum) {
     all,
     present: usize,
+    /// Keep only observations where every leading group key is present.
+    present_prefix: usize,
+
+    fn hasValue(b: *Batch, col: usize, row: usize) bool {
+        const v = b.data.cellBytes(col, row);
+        return switch (b.projection.schema[col].kind) {
+            .char => ct.trimTrailingSpaces(v).len != 0,
+            .num => !std.math.isNan(ct.readF64(v)),
+        };
+    }
 
     /// Build an ordered selection vector. Numeric missings are NaNs with
     /// distinct payloads. Testing four lanes at once preserves all of them.
-    fn select(self: Filter, b: *Batch) usize {
-        const n = b.data.count;
+    fn select(self: Filter, b: *Batch, start: usize, n: usize) usize {
         const col = switch (self) {
             .all => {
-                for (0..n) |i| b.indices[i] = i;
-                return n;
+                for (start..n, 0..) |i, j| b.indices[j] = i;
+                return n - start;
+            },
+            .present_prefix => |width| {
+                var kept: usize = 0;
+                rows: for (start..n) |row| {
+                    for (0..width) |k| if (!hasValue(b, k, row)) continue :rows;
+                    b.indices[kept] = row;
+                    kept += 1;
+                }
+                return kept;
             },
             .present => |c| c,
         };
         const kind = b.projection.schema[col].kind;
         var used: usize = 0;
-        var i: usize = 0;
+        var i: usize = start;
         if (kind == .num and @import("builtin").cpu.arch.endian() == .little) {
             while (i + 4 <= n) : (i += 4) {
                 const vec: @Vector(4, f64) = @bitCast(b.data.col_data[col][i * 8 ..][0..32].*);
@@ -94,12 +112,7 @@ pub const Filter = union(enum) {
             }
         }
         while (i < n) : (i += 1) {
-            const v = b.data.cellBytes(col, i);
-            const present = switch (kind) {
-                .char => ct.trimTrailingSpaces(v).len != 0,
-                .num => !std.math.isNan(ct.readF64(v)),
-            };
-            if (present) {
+            if (hasValue(b, col, i)) {
                 b.indices[used] = i;
                 used += 1;
             }
@@ -132,6 +145,9 @@ pub const Scan = struct {
     source: Source,
     batch: Batch,
     filter: Filter,
+    // Only for inputs without a WHERE predicate. CLASS rejection happens
+    // after this range, so even a missing key occupies a position.
+    range: @import("../io.zig").ObservationRange = .{},
     rows: usize = 0,
     batches: usize = 0,
     selected: usize = 0,
@@ -190,6 +206,7 @@ pub const Scan = struct {
             .native, .xpt => {},
         }
         if (filter == .present and filter.present >= p.columns.len) return error.SchemaMismatch;
+        if (filter == .present_prefix and (filter.present_prefix == 0 or filter.present_prefix > p.columns.len)) return error.SchemaMismatch;
         if (p.columns.len == 0 or p.columns.len != p.schema.len) return error.SchemaMismatch;
         for (p.columns, p.schema) |idx, c| {
             width = std.math.add(usize, width, c.width) catch return error.SchemaMismatch;
@@ -246,7 +263,8 @@ pub const Scan = struct {
         const count = self.source.count();
         while (true) {
             try @import("cancel.zig").check(.scan);
-            var n = @min(b.data.capacity, (count orelse std.math.maxInt(usize)) - self.rows);
+            const stop = @min(count orelse std.math.maxInt(usize), self.range.last);
+            var n = @min(b.data.capacity, stop - self.rows);
             if (n == 0) return null;
             switch (self.source) {
                 inline .native, .xpt => |reader| {
@@ -312,8 +330,10 @@ pub const Scan = struct {
             }
             b.data.count = n;
             self.batches += 1;
+            const base = self.rows;
             self.rows += n;
-            const used = self.filter.select(b);
+            const span = self.range.bounds(self.rows);
+            const used = self.filter.select(b, span.lo -| base, span.hi -| base);
             self.selected += used;
             if (used > 0) return b.indices[0..used];
         }
@@ -390,6 +410,7 @@ test "engine resource admission rejects malformed memory, WORK and staged projec
     for ([_]Source{ .{ .memory = &ds }, staged }) |source| {
         try t.expectError(error.SchemaMismatch, Scan.open(&budget, source, bad, .all, 8));
         try t.expectError(error.SchemaMismatch, Scan.open(&budget, source, p, .{ .present = 1 }, 8));
+        try t.expectError(error.SchemaMismatch, Scan.open(&budget, source, p, .{ .present_prefix = 2 }, 8));
         try t.expectError(error.SchemaMismatch, Scan.init(t.allocator, source, p, .all, std.math.maxInt(usize)));
     }
     try t.expectError(error.SchemaMismatch, Scan.open(&budget, .{ .work = &ds }, p, .all, 8));
@@ -510,4 +531,30 @@ test "wide scan counts every descriptor and rejects column 257 before allocating
     defer retry.batch.deinit();
     try t.expectEqual(budget.limit, budget.used);
     try t.expectEqual(1, (try retry.next()).?.len);
+}
+
+test "input limits precede missing CLASS exclusion and survive a replay" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ds = Dataset.init(arena.allocator(), "groups");
+    _ = try ds.addColumn("g", .num);
+    for ([_]f64{ 1, 2, 3, std.math.nan(f64), 5, 6, 7, 8, 9 }) |g|
+        try ds.appendRow(&.{.{ .num = g }});
+    const p = Projection{ .columns = &.{0}, .schema = &.{ct.ColSpec.num("g")} };
+    var scan = try Scan.init(t.allocator, .{ .memory = &ds }, p, .{ .present = 0 }, 2);
+    defer scan.batch.deinit();
+    scan.range = .{ .first = 4, .last = 7 };
+    for (0..2) |_| {
+        var rows = Rows{ .scan = &scan };
+        var cells: [1]Value = undefined;
+        for (5..8) |n| try t.expectEqual(n, (try rows.nextNumbered(&cells)).?);
+        try t.expectEqual(null, try rows.nextNumbered(&cells));
+        try t.expectEqual(7, scan.rows);
+        scan.rewind();
+    }
+    scan.range = .{ .last = 0 };
+    try t.expectEqual(null, try scan.next());
+    try t.expectEqual(0, scan.batches);
+    try t.expectEqual(0, scan.selected);
 }

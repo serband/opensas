@@ -3,3 +3,4 @@ id=1  x=11  y=101
 id=1  x=11  y=102
 id=2  x=5  y=50
 id=2  x=5  y=51
+NOTE: MERGE statement has more than one data set with repeats of BY values.

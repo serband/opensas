@@ -97,18 +97,43 @@ fn install(arena: std.mem.Allocator, io: Io, file: *Io.File.Atomic, replace: boo
 /// temporary files and deinit them on both success and failure.
 pub fn publish(arena: std.mem.Allocator, io: Io, file: *Io.File.Atomic, replace: bool, companions: []Companion) !void {
     install(arena, io, file, replace, companions) catch |err| {
-        var failed = false;
-        var i = companions.len;
-        while (i != 0) {
-            i -= 1;
-            companions[i].rollback(io) catch {
-                // Retain a backup if the filesystem also refused restoration.
-                failed = true;
-            };
-        }
-        if (failed) return error.CompanionRollbackFailed;
+        try restore(io, companions);
         return err;
     };
+    try cleanup(io, companions);
+}
+
+/// For a multi-output step the native files also need undo records.
+/// Each member contributes CSV, labels, then native. Keep all old inodes
+/// available until the final installation succeeds, even across libraries.
+pub fn publishGroup(arena: std.mem.Allocator, io: Io, changes: []Companion) !void {
+    for (changes, 0..) |*change, i| {
+        if (i % 3 == 0) @import("cancel.zig").check(.publish) catch |err| {
+            try restore(io, changes[0..i]);
+            return err;
+        };
+        change.install(arena, io) catch |err| {
+            try restore(io, changes[0 .. i + 1]);
+            return err;
+        };
+    }
+    try cleanup(io, changes);
+}
+
+fn restore(io: Io, companions: []Companion) !void {
+    var failed = false;
+    var i = companions.len;
+    while (i != 0) {
+        i -= 1;
+        companions[i].rollback(io) catch {
+            // Retain a backup if the filesystem also refused restoration.
+            failed = true;
+        };
+    }
+    if (failed) return error.CompanionRollbackFailed;
+}
+
+fn cleanup(io: Io, companions: []Companion) !void {
     var cleanup_failed = false;
     for (companions) |c| {
         if (c.saved) |old| cwd().deleteFile(io, old) catch {

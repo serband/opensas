@@ -27,6 +27,7 @@ pub const batch = @import("batch.zig");
 pub const order = @import("order.zig");
 pub const work = @import("work.zig");
 pub const output = @import("output.zig");
+pub const direct = @import("direct.zig");
 pub const join = @import("join.zig");
 pub const aggregate = @import("aggregate.zig");
 pub const stream_sort = @import("stream_sort.zig");

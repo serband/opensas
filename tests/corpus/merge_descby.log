@@ -7,6 +7,7 @@ multi g=2  k=1  x=21  y=201
 m2m k=1  x=10  y=100
 m2m k=1  x=11  y=200
 m2m k=1  x=11  y=300
+NOTE: MERGE statement has more than one data set with repeats of BY values.
 o2m k=1  x=10  y=100
 o2m k=1  x=10  y=200
 o2m k=1  x=10  y=300

@@ -13,6 +13,7 @@ import subprocess
 from statistics import median, stdev, variance
 import sys
 import tempfile
+from time import perf_counter
 
 import check_cancel
 import check_delivery
@@ -20,7 +21,17 @@ import check_group_query
 import check_infile
 import check_replacement
 import check_resources
+import check_merge
+import check_update
+import check_direct
+import check_arrays
+import check_outputs
 import check_metadata
+import check_ods
+import check_ods_report
+import check_concat
+import check_parallel_sort
+import check_settings
 import check_reuse
 import check_wide
 from engine_queries import (Case, Remerge, COMPLEX, COMPLEX_PERF, ENGINE_ONLY, FIXED, NESTED,
@@ -464,6 +475,34 @@ def performance(args, suite=FIXED, prefix=""):
         print(f"No confirmed regressions across {len(suite)} workloads. Report {target}")
 
 
+def compare_data_timing(exe, reference_exe, runs, scan, setup, job, expected):
+    """Require a correct result on each run and bounded execution on the candidate."""
+    fraction, floor = LIMITS["ms"]
+    required = {"multiple": "sink=multiple ", "arrays": "scan=native "}.get(scan, f"scan={scan} ")
+    with tempfile.TemporaryDirectory(dir=".zig-cache") as temp:
+        root = Path(temp)
+        check_settings.run(root, exe, setup)
+        for attempt in range(2):
+            samples = [[], []]
+            for i in range(runs + 1):
+                for j in ((0, 1) if i % 2 == 0 else (1, 0)):
+                    start = perf_counter()
+                    _, _, log = check_settings.run(root, (reference_exe, exe)[j], job,
+                                                   strict=bool(j), kib=128)
+                    ms = (perf_counter() - start) * 1000
+                    if ([s for s in log.splitlines() if s.startswith("SUM ")] != [expected]
+                            or (j and required not in log)):
+                        raise ValueError(log)
+                    if i:
+                        samples[j].append(ms)
+            old, new = map(median, samples)
+            print(f"{scan.upper()} {new:.2f} vs {old:.2f} ms over {runs} pairs after warmup, {expected}")
+            if new - old <= max(floor, old * fraction):
+                return
+            if attempt:
+                raise ValueError(f"Confirmed {scan.upper()} timing regression")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=Path("zig-out/bin/opensas"))
@@ -522,6 +561,16 @@ def main():
         check_wide.check(args.exe)
         check_reuse.check(args.exe)
         check_metadata.check(args.exe, args.seed)
+        check_settings.check(args.exe, args.seed)
+        check_ods.check(args.exe, args.seed)
+        check_ods_report.check(args.exe, args.seed)
+        check_parallel_sort.check(args.exe, args.seed)
+        check_concat.check(args.exe, args.seed)
+        check_merge.check(args.exe, args.seed)
+        check_update.check(args.exe, args.seed)
+        check_direct.check(args.exe, args.seed)
+        check_outputs.check(args.exe, args.seed)
+        check_arrays.check(args.exe, args.seed)
         check_delivery.check(args.exe)
         check_failed_replacement(args.exe)
         check_listing(args.exe)
@@ -535,6 +584,10 @@ def main():
             performance(args, NESTED_PERF, "nested-")
             performance(args, COMPLEX_PERF, "complex-")
             performance(args, RANGE_PERF, "range-")
+            if args.reference and not (args.reference_core_only or args.reference_nested_only or args.reference_complex_only):
+                for case in (check_update.timing_case(), check_direct.timing_case(),
+                             check_outputs.timing_case(), check_arrays.timing_case()):
+                    compare_data_timing(args.exe, args.reference, args.runs, *case)
 
 
 if __name__ == "__main__":

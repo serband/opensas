@@ -29,6 +29,29 @@ in-place sorting, `BY` / `DESCENDING`, `WHERE=` and input dataset options,
 `SORTSEQ=ASCII|LINGUISTIC`, labels/formats, sort metadata, and write-back.
 Tie order remains stable.
 
+## Opting into parallel sorting
+
+```sas
+options memsize=2m;
+proc sort data=lib.events out=work.first equals threads nodupkey;
+  by group descending score;
+run;
+```
+
+On the native streaming path, `THREADS` requests one helper alongside
+the calling thread. `NOTHREADS` and the default run serially. Eligibility
+requires packed runs, at least 1,024 rows in the run and room under
+MEMSIZE for the helper and a spill page. The [shared ordering
+operator](shared-execution.md#parallel-run-sorting) checks the budget
+before starting the helper. Short runs, columnar spills, resident
+inputs and WebAssembly remain serial. `OPENSAS_PLAN=1` reports the
+actual worker count, parallel runs and reserved worker bytes.
+
+Each thread sorts a consecutive part of the same index array. When two
+keys tie, the earlier part supplies the next row. The disk merger uses
+the same rule across runs. With NODUPKEY, the first input observation
+for each key survives. See the [small checks](engine-testing.md#parallel-sort-checks).
+
 ## Spill files and privacy
 
 Spill files can contain unencrypted row data. The engine therefore:
@@ -83,7 +106,7 @@ It can sort in place or write to a directory or WORK with these options.
 
 - `BY`, `DESCENDING`, `_ALL_`, `_NUMERIC_`, `_CHARACTER_`;
 - `SORTSEQ=ASCII|LINGUISTIC`;
-- `NODUPKEY`, `NODUPREC`;
+- `NODUPKEY`, `NODUPREC`, `EQUALS`, `THREADS`, `NOTHREADS`;
 - input/output dataset `KEEP=`, `DROP=`, and `RENAME=`.
 
 `WHERE=`, `OUT=_NULL_`, `DUPOUT=`, an input held in memory, a
@@ -179,34 +202,44 @@ proc sort data=o.stage out=o.dst;
 run;
 ```
 
-The fast path requires one sequential SET on an unloaded native directory
-member or a WORK table. The target can be WORK, a fresh native directory
-member or `DATA _NULL_`. It checks the tokens and
-the parsed statements before execution. The executor sees the source
-descriptor without an observation list. It compiles the PDV as usual,
-takes each SET observation from an ordered column batch and packs the output at each OUTPUT.
+The fast path accepts one sequential SET, MERGE or UPDATE listing named WORK
+tables or unloaded native directory members. See [concatenated SET](shared-execution.md#concatenated-set)
+for source order, repeated inputs and character lengths. The target can
+be WORK, an eligible native directory member or `DATA _NULL_`. The planner
+checks the tokens and parsed statements before execution. The executor
+sees each source descriptor without an observation list. It compiles the PDV as usual,
+takes observations from column batches and packs the output at each OUTPUT.
 The WHERE statement uses its own source variables. Rejected rows do not
 advance the DATA step iteration counter. Retained character data survives
 the next read even when its source buffer is reused.
 
-- Supported statements include LENGTH, RETAIN, WHERE, assignments after
-  SET, subsetting IF, IF/THEN/ELSE, DELETE, unnamed OUTPUT, KEEP, DROP,
+- Supported statements include LENGTH, RETAIN, WHERE, assignments before
+  or after SET, subsetting IF, IF/THEN/ELSE, DELETE, unnamed OUTPUT, KEEP, DROP,
   RENAME, LABEL, FORMAT, INFORMAT, simple DO groups, sum statements,
   PUT and PUTLOG. The function list is in `src/engine/stream_step.zig`.
-- SET accepts END= and NOBS=. WHERE filters before BY and END=.
-  NOBS= still reports the physical count. With BY or END= the executor
+- SET accepts per-member IN=, OBS= and FIRSTOBS= plus END= and NOBS=.
+  WHERE filters before the limits, BY and END=. NOBS= reports the
+  combined physical count. With BY or END= the executor
   looks one qualifying observation ahead. FIRST. and LAST. propagate from
   the first changing key through the remaining keys. NOTSORTED allows
   separate runs of the same value. DESCENDING reverses the order check.
 - LAGn and DIFn advance each call site's queue only when the call executes.
   Character queues own their bytes and release each entry on removal.
   The filter and RETAIN initializers cannot use these queues on this path.
-- Multiple inputs, POINT=, iterative loops, dataset options, global OBS= or
-  FIRSTOBS= restrictions, previously loaded permanent inputs, existing native destinations
-  and unsupported file types use the ordinary interpreter. This can load
-  the entire file. A rerun with the same stage name therefore takes a
-  different path. A descriptor with unknown character widths also returns
-  to the ordinary writer before any temporary output opens.
+- [Ordered match-merge](shared-execution.md#ordered-match-merge) and
+  [positional MERGE](shared-execution.md#positional-merge) use one cursor
+  per input, including repeated names and mixed WORK and native tables.
+  Without BY, input order is preserved and the longest input determines
+  the number of iterations.
+- [Ordered UPDATE](shared-execution.md#ordered-update) shares those
+  cursors. Multiple changes to one master run the program once per
+  transaction. The automatic write follows the last change. Input
+  members accept IN= and separate FIRSTOBS= and OBS= limits.
+- Multiple SET statements, multiple SET inputs with BY, POINT=, iterative
+  loops, other dataset options, FIRSTOBS=MAX, previously loaded permanent
+  inputs and unsupported file types use the ordinary interpreter. This
+  can load the entire file. A descriptor with unknown character widths
+  also returns to the ordinary writer before any temporary output opens.
 - A streaming DATA step checks its input/output pages, writer prefix,
   batches, row buffers, queue payloads, WHERE scratch and evaluator scratch
   against MEMSIZE. Interpreter state, the diagnostic log and session

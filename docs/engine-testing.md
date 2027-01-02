@@ -18,6 +18,525 @@ python3 -B scripts/test_engine_check.py
 
 A local run prints a fresh seed. CI uses its run number for a reproducible changing seed. An index has its own random stream, so replaying a late failure does not require running its predecessors. A failure prints the SQL, seed and case. Use `--only` with the same seed and generator revision. The script creates input tables once per phase in a temporary directory under `.zig-cache`. It checks for 128 MiB free and deletes temporary input and output after use. Increasing `--cases` increases work, not the size of an individual dataset.
 
+## Session settings
+
+Run `python3 -B scripts/check_settings.py` after installation. The
+[check](../scripts/check_settings.py) also runs in the engine suite.
+The [portable example](../tests/fixtures/stream_settings.sas) numbers
+nine rows and assigns odd IDs to group 1. SAS OnDemand
+`9.04.01M9P06052025` supplied these results with FIRSTOBS=2 OBS=4.
+
+| Operation | Observed result |
+| --- | --- |
+| SET or SQL with WHERE g=1 | IDs 3, 5, 7 |
+| SET with IF g=1 | ID 3 |
+| Local FIRSTOBS=1 OBS=3 and WHERE g=1 | IDs 1, 3, 5 |
+| SQL WHERE g=1 with only OBS=3 or only FIRSTOBS=3 | IDs 3, 5 or 5, 7 respectively |
+| Descending SORT, then a separate SORT with WHERE g=1 | IDs 4, 3, 2 and 7, 5, 3 respectively |
+| SUMMARY and SQL GROUP BY g | Group 0 sums to 6 and group 1 to 3 |
+| INFILE with only FIRSTOBS=1 or only OBS=3 | Records 1 through 4 or 2 through 3 respectively |
+
+The SET read with WHERE returned NOBS=9 throughout. END= was true only
+on ID 7. After resetting FIRSTOBS, OBS=0 created empty DATA, SORT and
+SQL tables. A self-join on ID with an outer odd-group filter returned
+just ID 3. That join and the SORT with WHERE use ordinary execution.
+The [execution rules](shared-execution.md#observation-limits-and-ods)
+list the strict boundaries.
+
+ODS EXCLUDE ALL suppressed the listing while OneWayFreqs captured
+frequencies 4 and 5. SAS also captured id_Sum=45 from MEANS. The
+[Summary checks](#summary-capture) exercise that capture mechanism.
+The settings tests use the FREQ object and separately compare one-use
+and persistent selection across SORT, SUMMARY, SQL CREATE and SELECT.
+
+The generated checks compare SET and ordered SQL against 24 independent
+Python slices per seed. A 1,100-row input crosses batch boundaries at
+128 and 512 KiB. Its 17,600 bytes of WORK rows spill at the lower budget.
+The DATA step stops at ID 1,029 after the 515th odd match. OBS=0 reads
+zero batches. When the SQL grouping hash table fills, a sorted replay
+retains all 484 groups and the sum of 249,744. Twelve strict refusals require a named reason, status 1,
+unchanged permanent files and no temporary traffic. An additional pipe
+check preserves the sentinel bytes and the original WORK target. Every
+session must finish with zero live WORK bytes.
+
+## DATA array checks
+
+Run `python3 -B scripts/check_arrays.py` after installing the CLI.
+The [engine suite](../scripts/check_engine.py) runs these checks and
+times a three-column running sum. The D05 build declined the first
+array step under strict execution.
+
+SAS OnDemand `9.04.01M9P06052025` supplied 48 marked lines and three
+partial initialization warnings for the
+[fixture](../tests/fixtures/stream_arrays.sas). All matched ordinary
+execution, strict WORK and strict permanent tables. Each bounded run
+used 14 ordered DATA plans at 256 KiB, including a scan of inline
+records. The two output tables had 4 rows by 11 columns and 8 rows
+by 3 columns.
+
+| Case | SAS and OpenSAS result |
+| --- | --- |
+| Partially initialized numeric array | After writing 8 and 9 into the remaining slots, all four observations reported 7, 8 and 9. |
+| Character and numeric special lists | Each list counted two variables. Temporary slots were invisible. The second character value was `yy` with declared length 4. |
+| Zero-based and multidimensional indices | The two-by-two grid ended with 6, 12, 4 and 8. Each axis was checked independently. |
+| Subscripted INPUT | Reading a position and value on the same record left the two cells at 9 and 7. |
+| Bad write and bad PUT | Separate negative probes stopped at index 3 after two successful iterations. The unfinished PUT ended with `vx=10 vy=20 i=3 _ERROR_=1 _N_=1`. |
+
+OpenSAS reports the bad index and local line number with column 0.
+SAS Studio reports the line and column in the submitted code.
+The error checks compare the stopping point, values, flags and status
+without requiring identical diagnostic wording or source coordinates.
+
+The [generator](../scripts/check_arrays.py) varies signed lower bounds,
+width, missing values and input values, then walks each array backwards.
+Python predicted 1,988 rows per execution path for seeds 3321 through
+3352. The fixed cases also cover DO OVER, lists, WHILE, UNTIL, LEAVE,
+CONTINUE, generated rows, direct POINT= reads, external INPUT and
+2,049 character updates in one iteration. Ordered tests check resets
+at FIRST.id during MERGE, assignment during UPDATE and a single LAG
+queue shared by two array elements at the same call site.
+
+| MEMSIZE | Rows | Peak tracked operator bytes | Temporary bytes written and read back |
+| --- | ---: | ---: | ---: |
+| 128 KiB | 65 | 113,214 | 0 |
+| 128 KiB | 513 | 113,214 | 18,468 |
+| 128 KiB | 2,049 | 113,234 | 73,764 |
+| 1 MiB | 2,049 | 264,790 | 0 |
+
+Every output row matched, including the previous character value for
+each of three rotating cells. WORK held zero live bytes at exit. A
+second pass read the input from disk WORK and reproduced the total
+4,200,450. The measurements cover allocations tracked by the operator.
+They exclude the CLI, source text and session metadata.
+
+An invalid second subscript on row 1,001 stopped a mixed permanent and
+WORK write after spilling. The old data, labels and CSV stayed
+byte-identical. The [pipe checks](../scripts/check_resources.py)
+leave the source unread and the original destination intact when an
+array exceeds MEMSIZE or a subscript uses an unsupported function.
+The [cancellation test](../src/storage_fault_test.zig) interrupts a
+loop after staging rows and checks the prior table. The one-byte
+MEMSIZE test distinguishes failure at buffer reservation for a
+generated loop from failure at the first WORK write for a loop
+using CALL MISSING on the ordinary path.
+
+The timing case reads 2,049 observations from a permanent table. D05
+fell back to ordinary execution. D06 used eight batches, peaked at
+77,494 tracked bytes and wrote no temporary data. Both returned the
+same sum, 4,200,450. In 15 alternating Debug pairs after warmup,
+the medians including process startup were 46.54 ms for D06 and
+47.96 ms for D05. The check guards against regressions. This small
+sample does not establish a general speedup.
+
+## Multiple DATA output checks
+
+Run `python3 -B scripts/check_outputs.py` after installing the CLI.
+The [engine suite](../scripts/check_engine.py) includes the same
+correctness tests and a separate paired timing check. The D04 build
+declined the first multi-output step in strict mode.
+
+SAS OnDemand `9.04.01M9P06052025` supplied 69 marked lines for the
+[example program](../tests/fixtures/stream_outputs.sas). They matched
+ordinary execution, strict WORK and strict permanent tables after
+normalizing the libref in SYSLAST. Each strict run at 256 KiB required
+11 multi-output plans and 25 destination records.
+
+| SAS case | Observed result |
+| --- | --- |
+| A, B, C, E | A retained both 10 and 11 after DELETE. B retained 10. C received the changed tag. E had zero rows and set SYSLAST and SYSNOBS. |
+| F through K | Bare OUTPUT wrote both tables. Implicit output respected the subsetting IF. Repeating K wrote two copies. |
+| M, N, P, Q, X, Y | The output filter used the renamed cost. Two KEEP= lists using the old ID after RENAME each produced a warning. The new name selected the expected fields. |
+| U, V, CARDS, S1, S2, L1, L2 | STOP retained prior writes. Inline records, SELECT with RETURN and a generated loop routed observations in order. |
+| Undeclared destination | SAS reported error 455-185 even inside IF 0. Both OpenSAS paths rejected the step before the first PUT. |
+
+The [Python checks](../scripts/check_outputs.py) independently compute
+the expected sequence for each destination. Seeds 3320 through 3351
+matched 5,357 generated rows per execution path. Additional local checks
+cover external INPUT, reverse POINT=, two transactions on one MERGE
+key and automatic output to both tables after UPDATE.
+
+A 2,049-row input feeds mixed WORK and native destinations, followed
+by a split that replaces one input. Both budgets returned the same
+5,123 rows. At 128 KiB the larger WORK tables spilled and a one-row
+table stayed resident. At 1 MiB all the WORK tables stayed resident.
+
+| MEMSIZE | Peak tracked operator bytes | Temporary bytes written | Temporary bytes read |
+| --- | ---: | ---: | ---: |
+| 128 KiB | 86,140 | 57,372 | 57,372 |
+| 1 MiB | 398,260 | 0 | 0 |
+
+Three destinations held steady at 61,622 tracked bytes for 65, 513
+and 2,049 input rows. Four tables of 1,024 one-byte rows each fit in
+packed buffers. Their expanded cells exceeded the combined allowance
+at 128 KiB, so all four went to disk. The 1 MiB run kept all four in
+memory. These measurements cover operator allocations. Session state
+and the source program have separate lifetimes.
+
+[Resource checks](../scripts/check_resources.py) leave a one-shot pipe
+unread on a locked secondary output, a bad predicate, duplicate target
+or unknown OUTPUT name. The recovery check damages the last native
+page and requires evidence that 1,000 rows were staged before failure.
+Both prior members and their label and CSV files must remain byte-identical.
+[Fault tests](../src/storage_fault_test.zig) interrupt the second writer,
+cancel between publications and fail installation of the second label
+or native file. See the [limits on recovery](shared-execution.md#multiple-data-outputs).
+
+The paired Debug check splits 2,049 observations between two WORK tables,
+then reads them back and checks the count and ID sum of 2,100,225.
+Fifteen alternating pairs after warmup took a median 29.11 ms on D05
+and 29.10 ms on D04, including process startup. D04 used its ordinary
+fallback. D05 required a bounded multiple-output plan at 128 KiB.
+
+## Direct SET checks
+
+Run `python3 -B scripts/check_direct.py` from the project root after
+installing the CLI. The [engine suite](../scripts/check_engine.py) runs
+the same checks with its own seed. The [fixture](../tests/fixtures/stream_direct.sas)
+combines tiny SAS OnDemand programs with four lookup rows and eight
+driver rows. SAS `9.04.01M9P06052025` produced 111 marked log lines.
+All matched in ordinary execution, strict WORK and strict native runs.
+Each strict run at 256 KiB required nine keyed and six positional plans.
+A separate request for an undeclared index failed in SAS and both
+OpenSAS modes.
+
+| Case | Observed SAS behavior |
+| --- | --- |
+| K0–K3, L | Key 2 returned 20 and 21 in input order, then 1230015 in `_IORC_`. The payload stayed at 21. Changing keys, / UNIQUE and KEYRESET= restarted the search. |
+| P, T, B | Zero, a missing position and a position past EOF set `_ERROR_`. IN= kept the last contributing member. |
+| R, W, F | Reverse reads crossed a member boundary. FIRSTOBS=2 and OBS=2 left all four physical rows addressable. Position 4.9 read row 4. |
+| E, I, C | A successful read preserved a previous error. A failed key cleared IN=. KEYRESET= returned to zero on hits and misses. Driver and lookup reported eight and four rows respectively. |
+| SAVED, Z, A | Temporary control variables stayed out of the output. KEY= with an explicit stop on exhaustion wrote the two matching rows automatically. |
+
+The [Python check](../scripts/check_direct.py) also verifies first-read
+misses on empty and nonempty tables, conditional reads, durable index
+definitions and removal of a stale definition on replacement. Eight
+generated cases beginning at seed 3319 matched 1,974 rows per execution
+path. Another 24 cases at seeds 3327 through 3350 matched 5,760 more
+rows per path. Expected keys and positions come from Python lists.
+
+A 2,049-row native table forces multiple pages. One key has 1,025
+matches followed by two misses. The 128 KiB run spilled the WORK input,
+the result and 43,029 bytes of ordered index records. It peaked at
+82,069 tracked operator bytes. At 1 MiB the same rows stayed in memory
+with a peak of 327,372 bytes and no temporary I/O. In both runs a
+sequential cursor and a reverse cursor read the same member independently.
+At 65, 513 and 2,049 reverse probes, the discard step stayed at 448
+tracked bytes on disk WORK and 53,504 on native input. These are operator
+measurements on small files. Process memory and the OS page cache are
+separate.
+
+A damaged last page caused an error after 1,000 rows had reached staging.
+The original table, CSV and index metadata survived. The storage fault
+tests also interrupt positional and keyed probes. The paired timing check
+compares 2,049 reverse reads with the previous executable, requires a
+bounded candidate plan and checks the position-weighted sum 2,869,607,425
+on every run. The Debug medians over 15 pairs including process startup
+were 22.28 ms with bounded reads and 22.82 ms on D03 with ordinary
+execution. D03 lacks KEY=, so the timing check only compares POINT=.
+See [direct SET access](shared-execution.md#direct-set-access)
+for the supported syntax and limits.
+
+## Ordered UPDATE checks
+
+Run `python3 -B scripts/check_update.py` with an installed CLI. The
+[engine suite](../scripts/check_engine.py) also runs the [UPDATE
+checks](../scripts/check_update.py) with its own seed. The [SAS
+fixture](../tests/fixtures/stream_update.sas) collects the successful
+OnDemand probes into one program. Its ten tiny input members contain
+46 invented observations in total.
+
+SAS OnDemand `9.04.01M9P06052025` supplied 117 marked PUT lines plus
+four duplicate-master warnings. Each of the ordinary, strict WORK and
+strict native runs matched all lines after spacing normalization. The
+strict runs at 256 KiB each reported 13 UPDATE plans. The D02 interpreter
+printed only 100 marked lines and got several values wrong.
+
+| Case | SAS result |
+| --- | --- |
+| M, R | Six masters and nine transactions yield eleven DATA step iterations and nine stored rows. The second change on key (1, B) keeps X=91 and changes Y from 5 to 6. |
+| N, W, S | NOMISSINGCHECK overwrites ordinary missing values. Filtering precedes each member's observation window. One shared IN= flag is set by either input. |
+| E, A | Two empty inputs run the pre-read prefix once. A zero-observation transaction input leaves each master intact. |
+| D, O, F | Only the first duplicate master gets both changes. A program assignment makes 7 become 107 and then 207. Later masters set _ERROR_=1 and each gets a warning. |
+| X | Explicit OUTPUT writes nine intermediate observations from an empty master and nine transactions. |
+| T, P, K, Z | Default UPDATE turns numeric ._ into plain missing. A final DELETE drops that observation, including its earlier intermediate changes. The prefix runs again on the final read attempt. |
+| C, U | A lone underscore clears a character value by default. Double underscores, an underscore followed by letters and a leading space are distinct. NOMISSINGCHECK preserves the underscore. |
+
+An independent Python model groups the changes by key, applies them in
+input order to the first master and inserts new keys. Seeds 1–30, 94
+and 3318 matched 1,908 output rows per execution path across the two
+missing-value modes. Every comparison includes the source mask and the
+iteration that wrote the row.
+
+The boundary case uses the same 1,026 native master rows and 2,051
+transactions at both limits. One key takes 2,049 changes. X becomes 91
+on the first change, then the program increments it once per iteration
+to 2,140. A new character value on transaction 1,025 survives later
+refills. All 1,027 output rows match after reading WORK back.
+
+| MEMSIZE | Transaction and output storage | Input batches | Tracked peak bytes | Temporary bytes each way |
+| --- | --- | ---: | ---: | ---: |
+| 128 KiB | Disk | 18 | 53,504 | 147,768 |
+| 1 MiB | Memory | 5 | 222,294 | 0 |
+
+With a single master and discarded output, 65, 513, 1,025 and 2,049
+transactions each used 65,234 tracked bytes with zero temporary reads
+or writes. The tracker covers the engine operator, excluding whole
+process memory and diagnostic output.
+
+SAS also rejected the P case without the preceding `length v $8;`.
+A bare, unformatted `put v;` before the read gives an otherwise
+undeclared V the numeric type. Both incoming character definitions
+then conflict. The old interpreter ran the step. The ordinary and
+strict runs now report the two type errors before printing any rows.
+A regression test also checks that an existing target survives.
+
+A separate SAS failure probe used master keys 1, 3 and transaction
+keys 1, 4, 2. SAS printed keys 1 and 3 before the ordering error. The
+strict run checked that prefix and preserved an existing destination.
+The checks also cover a late backward key on either input, a missing BY
+statement or key, NOTSORTED, an extra input, a 48 KiB budget failure
+and a damaged last page after explicit OUTPUT. A successful same-file
+replacement reads two windows from one file and checks the published
+result in a new process. The [cancellation test](../src/storage_fault_test.zig)
+interrupts a single transaction group after 1,100 iterations of explicit
+output. It verifies that the old dataset, CSV, labels and an open reader
+are intact and that no staging files remain.
+
+The full paired performance check with `--reference` also times an
+UPDATE at 128 KiB. Each master has a single change so the old and new
+builds execute equal numbers of iterations. One additional key is
+inserted. Both builds must return 1,027 iterations and a total of
+528,905. The check verifies the bounded plan, alternates run order
+after warmup and repeats a suspected regression on fresh samples.
+The paired run took a median 23.70 ms with bounded UPDATE and 25.57 ms
+with the previous ordinary fallback. A separate 15-pair run after the
+suite took 23.01 and 24.05 ms respectively. These Debug measurements
+include CLI startup and cover only the small fixed example.
+
+## Ordered match-merge checks
+
+Run `python3 -B scripts/check_merge.py` after installation. The
+[engine suite](../scripts/check_engine.py) also runs the [check](../scripts/check_merge.py).
+The [WORK fixture](../tests/fixtures/stream_merge.sas) uses eight rows
+on each side and an empty third member. SAS OnDemand
+`9.04.01M9P06052025` supplied 58 marked PUT lines in two submissions.
+After normalizing spacing, the ordinary interpreter and strict WORK
+and native runs at 256 KiB matched all 58. The earlier interpreter
+differed on nine rows involving held assignments and IN= flags.
+
+| SAS case | Expected behavior |
+| --- | --- |
+| M | For key (1, B), the pairs are (11, 101), (12, 102), (12, 103). Ordinary and special missing keys stay distinct. The descending second key changes within group 1. |
+| H | When a source stops advancing, its column keeps the assigned 99 or 88 until the group changes. A later source can overwrite a shared character column with a blank. |
+| W | Independent limits after WHERE produce six rows. |
+| S, F | Both inputs may use the same IN= variable. An explicitly cleared flag stays zero until the source advances again. |
+| E, R | Two empty inputs run the prefix once. Repeated references with independent ranges produce eight rows. |
+
+SAS issued the repeated-key note at step end in M, H, S and F.
+Three existing log fixtures now include this note. A separate Python
+model aligns three ordered sources, filters rows and checks every value,
+shared-column overwrite, source mask, group flag and final row. Seeds
+1–30, 94, 3316 and 3317 matched 2,132 generated output rows in both modes.
+
+The boundary check merges 1,026 left rows with 2,051 right rows.
+At 128 KiB the left member spills to disk WORK. A group of 2,049 rows
+holds a character value for 1,024 iterations after the last left match.
+All 2,052 output rows match again at 512 KiB.
+
+| MEMSIZE | Input batches | Tracked peak bytes | Temporary bytes each way |
+| --- | ---: | ---: | ---: |
+| 128 KiB | 10 | 53,504 | 196,992 |
+| 512 KiB | 5 | 131,240 | 164,160 |
+
+Using the same native files with a two-row left group, the right group
+grows from 65 to 513, 1,025 and 2,049 rows. At 128 KiB the discard sink
+uses 65,106 tracked bytes at every size with zero temporary reads or writes.
+This isolates group length from output size.
+
+For the local timing check, merge both complete native files at 128 KiB.
+Accumulate X + Y in a retained sum for key B and print the sum and _N_
+only at END=. Both builds produced 2,052 iterations and 3,675,650.
+During compilation, seven alternating Debug runs after warmup took a
+median 46.20 ms with ordinary fallback and 49.19 ms with bounded MERGE.
+Once the build and regression suite had finished, 15 alternating pairs
+took 31.17 ms and 30.84 ms respectively, including startup. The small
+slowdown did not repeat. These measurements cover one short job.
+
+A repeated native input can also be the destination. A separate process
+checks the replacement. A backward key after 1,100 observations, a missing
+BY column, NOTSORTED and a 48 KiB budget failure all preserve the previous
+native file. Strict mode declines a mixed MERGE and SET step before reading rows.
+
+## Positional MERGE checks
+
+The [same check](../scripts/check_merge.py) runs a
+[six-row example](../tests/fixtures/stream_merge_position.sas) without BY.
+SAS OnDemand `9.04.01M9P06052025` produced 14 marked lines. The ordinary
+interpreter, strict WORK and strict native runs matched every line after
+spacing normalization. Each strict run required five MERGE plans. The
+previous build declined even a plain two-input positional MERGE.
+
+| SAS case | Expected behavior |
+| --- | --- |
+| M, R | Four rows paired with two produce four iterations in input order. A later blank overwrites a shared tag. After the second row the short member's Y is missing even after assignment, its IN= flag is zero and the long member supplies the tag. Reversing input order changes which tag wins. |
+| W | Filtering each input before FIRSTOBS= pairs X=21 with Y=8. The last row has X=41 and missing Y. |
+| S | Two windows on the same source with one shared IN= flag yield 11, 21 and 41. |
+| P | Two empty inputs execute the prefix once and never reach the statement after MERGE. |
+
+Across the same 33 seeds, an independent Python model paired filtered
+observations from three inputs by position. All 1,390 result rows matched
+in both modes, including shared columns, source flags and END=.
+
+At 128 KiB the 1,026-row disk WORK member and 2,051-row native member
+produced 2,051 observations across 10 input batches. Reading the result
+back from disk WORK confirmed every row. Peak operator memory was 53,504
+bytes with 164,096 temporary bytes each way. At 512 KiB the left input
+stayed in memory, and five batches produced the same result at 130,654
+tracked bytes with 131,264 temporary bytes each way.
+
+With a two-row left input and discarded output, growing the right side
+from 66 through 514 and 1,026 to 2,050 rows held the tracked peak at
+65,106 bytes with zero temporary I/O. These figures exclude process and diagnostic memory.
+
+A 48 KiB budget failure preserved the previous native file. Hiding the
+last page's observations in the right member allowed 1,100 iterations
+to run before the reader reported damage. That failure also preserved
+the previous destination.
+
+For the timing check, read both native members at 128 KiB and retain
+the sum of X and Y for the first 1,026 rows. Print only at END=. Both
+builds produced 2,051 iterations and a sum of 1,052,676. After warmup,
+15 alternating Debug runs per build took a median 28.88 ms with ordinary
+fallback and 27.47 ms with strict positional MERGE, including startup.
+These timings cover one small job.
+
+## Concatenated SET checks
+
+Run `python3 -B scripts/check_concat.py` after installation. The
+[engine suite](../scripts/check_engine.py) also runs these checks with its
+own seed. [The SAS fixture](../tests/fixtures/stream_concat.sas) uses only
+WORK. SAS OnDemand `9.04.01M9P06052025` supplied 34 log lines, normalized
+for spacing, for the [comparison](../scripts/check_concat.py). The
+ordinary interpreter and strict WORK and native runs at 256 KiB matched.
+
+| Case | Result observed in SAS |
+| --- | --- |
+| A, B, C | The first descriptor sets the width. BCDEFG becomes BCD with width 3 and BC when an empty width-2 table comes first. An earlier LENGTH of 7 keeps BCDEFG. |
+| P | With two empty tables, the prefix prints NOBS=0 once. Nothing follows SET. |
+| Q, R | The prefix sees the previous row, including one final iteration. Assigned values of columns absent from a member persist within it and clear at the next member. |
+| S | Member limits select IDs 1 and 4. NOBS=4 and only ID 4 has END=1. |
+| T | A shared IN= variable is 1 on all four rows. The old interpreter cleared it for the first two. |
+
+The local boundary check reads 1,025 rows of disk WORK, 1,023 native
+rows and the first 1,024 rows of that WORK table again. It checks all
+3,072 rows, including LAG, RETAIN and NOBS=3,073. At 192 KiB the observed
+operator peak was 55,330 bytes across the job. WORK wrote 214,039 bytes
+and released all storage. A 96 KiB check reads nine distinct native files
+and repeats the destination as an input before replacing it. A fresh
+process reads the ten rows back. Generated cases vary source order,
+repetitions and independent observation windows after WHERE. Seeds
+1–20, 94 and 3315 passed 176 such cases.
+
+For a small timing comparison, use the two native inputs from
+`boundary` and read `o.one o.two o.one` at 192 KiB. Add ID to a retained
+sum and print it only at END=. Both builds read 3,073 rows and returned
+1,575,426. Seven alternating Debug runs after warmup, including startup,
+took median 38.07 ms with ordinary fallback and 35.67 ms with strict
+concatenation. The strict operator peaked at 56,858 tracked bytes and
+wrote no temporary data. These timings describe one local example.
+
+A type conflict, a missing WHERE column and damage discovered after two
+rows each leave the existing native output byte-for-byte intact. Strict
+mode declines multi-input SET with BY before reading rows.
+
+## Parallel SORT checks
+
+After installation, run `python3 -B scripts/check_parallel_sort.py` or the
+full engine suite. The [SAS program](../tests/fixtures/stream_parallel_sort.sas)
+uses only WORK. Its 17 rows exercise ._, ordinary and special missing values,
+a descending character key and ties. EQUALS keeps input order. NODUPKEY
+keeps IDs 4, 16, 2, 6, 13, 1, 3 and 9. The second case uses 2,049 rows
+and checks all 14 survivors. The strict CLI run must actually start a
+helper for the second case. SAS OnDemand `9.04.01M9P06052025` matched all
+56 IDs in order across both 17-row sorts and both sets of survivors.
+SAS reported 9 and 2,035 rows removed respectively. The thread count
+and resource checks come from the local CLI.
+
+The [generated test](../scripts/check_parallel_sort.py) compares all 16,387
+ordinals and 22 survivors with Python's stable sort. It uses an 18-byte
+row, about 288 KiB of packed data. Repeated runs vary the budget, the
+THREADS option and deduplication. At 896 KiB the test requires both initial
+runs to use a helper, and the spill byte count to match serial execution.
+
+| MEMSIZE | Active sorting threads | Merge passes | Bytes written to sort runs |
+| --- | ---: | ---: | ---: |
+| 128 KiB | 1 | 2 | 589,932 |
+| 896 KiB | 2 | 1 | 294,966 |
+| 2 MiB | 2 | 0 | 0 |
+
+The [Zig regression](../src/engine/external_sort.zig) forces eight uneven
+runs through three two-way merge passes. It checks every ordinal, repeats
+with deduplication, and cancels after spill during worker dispatch and
+during a merge. The [replacement test](../src/storage_fault_test.zig)
+cancels with a slice borrowed by a helper. It checks the old table,
+sidecars, a held reader, live WORK space and subsequent recovery.
+The [budget test](../src/engine/budget.zig) checks that an optional
+reservation respects the parent limit and leaves space for the writer.
+
+## Summary capture
+
+Run `python3 -B scripts/check_ods.py` after installation. The
+[engine suite](../scripts/check_engine.py) also runs these checks with its
+own seed. The [five-row program](../tests/fixtures/stream_ods.sas)
+replays the key SAS OnDemand `9.04.01M9P06052025` cases in temporary WORK.
+
+| Request under ODS EXCLUDE ALL | SAS result |
+| --- | --- |
+| MEANS, VAR Amt | Amt_N=3, Amt_Mean=3, Amt_StdDev=2, Amt_Min=1, Amt_Max=5 |
+| MEANS, CLASS grp, VAR Amt y | A, B and C with NObs 2, 2 and 1. A has sums 4 and 10. C has two missing sums, two zero counts and one missing observation per variable. |
+| SUMMARY PRINT, BY b | The two rows have Amt_N of 2 and 1 and Amt_Sum of 4 and 5. |
+| MEANS NOPRINT, silent SUMMARY or WHERE 1=0 | No table. The log warned that the requested object was absent. |
+
+TRACE showed `Means.Summary`, `Summary.ByGroup1.Summary` and
+`Summary.ByGroup2.Summary` using template `base.summary`. The
+[checks](../scripts/check_ods.py) also cover named selection, NONOBS,
+numeric precision under MAXDEC, missing CLASS keys and the ten rows
+from WAYS 0 1 2. Zig tests check the M9 column attributes and the 30-byte
+generated statistic names observed for a 32-byte variable. A fresh process
+reopens a native result and checks 13 names, formats, labels and lengths.
+The nine-row C11 case now saves id_Sum=45 and the next procedure
+leaves that output alone.
+
+Each seed compares 18 generated requests across 18 statistics with
+ordinary execution. A 2,200-row input forces sorted replay at 128 KiB.
+The following DATA step reads all 1,100 rows of the 24-column WORK
+result and checks the group order, totals and dispersion. Empty and
+silent requests and five strict refusals must preserve earlier native
+files byte for byte. See [the execution limits](shared-execution.md#saving-a-summary-table).
+
+### Visible Summary reports and weighted percentiles
+
+Run `python3 -B scripts/check_ods_report.py` or the engine suite.
+The [15-row program](../tests/fixtures/stream_ods_report.sas) ran on SAS
+OnDemand `9.04.01M9P06052025`. The [test](../scripts/check_ods_report.py)
+compares all 15 saved rows across WEIGHT, EXCLNPWGT and FREQ with WEIGHT
+at 128 and 256 KiB. Listing text is compared separately with ordinary
+OpenSAS execution. The SAS log supplied the numeric references.
+
+- A missing weight removes the measurement from both N and NMISS.
+  By default nonpositive weights count toward N and extrema. EXCLNPWGT
+  retains the CLASS level and NObs even when no eligible values remain.
+- Values 2, 5 and 9 with weights 0.1, 0.2 and 0.3 give median 7.
+  The zero-weight group has SUM=0 and missing percentiles.
+- At 128 KiB, 2,200 generated observations force disk replay for 1,100
+  visible groups with two analysis variables. Checks compare every line
+  across narrow panels, reopen the native table and exercise all 15 fixed
+  percentiles on a single group. A selected BY page still saves all groups.
+  An out-of-order input must leave the prior file intact and print no rows.
+- Each seed compares 24 generated reports with ordinary execution. Two
+  observations with FREQ=1,000,000 each yield N=2,000,000 and median 3
+  without expanding the input or writing any temporary data.
+
 ## DATA step checks
 
 The engine check also runs a WHERE filter, LAG, a conditional LAG2 and

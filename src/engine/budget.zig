@@ -28,6 +28,28 @@ pub const Budget = struct {
         if (@import("resources.zig").active) |c| c.operator_peak = @max(c.operator_peak, self.peak);
     }
 
+    fn parentBudget(self: *Budget) ?*Budget {
+        if (self.parent.vtable != self.allocator().vtable) return null;
+        return @ptrCast(@alignCast(self.parent.ptr));
+    }
+
+    /// Charge memory supplied outside the allocator, e.g. a native thread
+    /// stack. Only the coordinator touches budgets. A declined optional
+    /// reservation leaves all ancestors usable, including the spill margin.
+    pub fn reserveExternal(self: *Budget, bytes: usize, margin: usize) bool {
+        const available = self.limit - self.used;
+        if (bytes > available or margin > available - bytes) return false;
+        if (self.parentBudget()) |p| if (!p.reserveExternal(bytes, margin)) return false;
+        self.used += bytes;
+        self.updatePeak();
+        return true;
+    }
+
+    pub fn releaseExternal(self: *Budget, bytes: usize) void {
+        self.used -= bytes;
+        if (self.parentBudget()) |p| p.releaseExternal(bytes);
+    }
+
     fn fits(self: *Budget, extra: usize) bool {
         if (extra > self.limit -| self.used) {
             self.exceeded = true;
@@ -94,4 +116,23 @@ test "operator budgets charge their parent and release all bytes" {
     try t.expectEqual(1024, root.peak);
     a.free(b);
     try t.expectEqual(0, root.used);
+}
+
+test "external reservations leave spill space and charge every enclosing budget" {
+    const t = std.testing;
+    var root = Budget{ .parent = t.allocator, .limit = 1024 };
+    var child = Budget{ .parent = root.allocator(), .limit = 2048 };
+    const buf = try root.allocator().alloc(u8, 128);
+    defer root.allocator().free(buf);
+    try t.expect(child.reserveExternal(512, 384));
+    try t.expect(!child.reserveExternal(1, 384));
+    try t.expect(!child.reserveExternal(std.math.maxInt(usize), 1));
+    try t.expect(!root.exceeded and !child.exceeded);
+    const page = try child.allocator().alloc(u8, 384);
+    try t.expectEqual(1024, root.used);
+    try t.expectEqual(896, child.peak);
+    child.allocator().free(page);
+    child.releaseExternal(512);
+    try t.expectEqual(0, child.used);
+    try t.expectEqual(128, root.used);
 }

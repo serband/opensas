@@ -1714,6 +1714,10 @@ pub const Parser = struct {
                     return self.p.diags.fail(error.ParseError, t.line, "input: only an integer #n line pointer is supported", .{});
                 }
                 const n = self.p.advance().text;
+                const line_no = std.fmt.parseInt(usize, n, 10) catch
+                    return self.p.diags.fail(error.ParseError, t.line, "input: #{s} line pointer is out of range", .{n});
+                if (line_no == 0)
+                    return self.p.diags.fail(error.ParseError, t.line, "input: #0 line pointer is invalid", .{});
                 try items.append(self.p.arena, .{ .name = "", .type = .num, .informat = try std.fmt.allocPrint(self.p.arena, "#{s}", .{n}) });
                 continue;
             }

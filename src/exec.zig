@@ -1002,7 +1002,11 @@ const LineInputState = struct {
     // toOwnedSlice / readInfileLines) — never static memory.
     lines: [][]const u8 = &.{},
     cur: usize = 0,
+    // A backward # pointer may leave the current line below the furthest
+    // line already read. Resume where it stopped, release past both.
+    high: usize = 0,
     pos: usize = 0,
+    stalled: bool = false,
     hold_iter: bool = false,
     hold_across: bool = false,
     eof: bool = false,
@@ -1290,6 +1294,7 @@ pub const Executor = struct {
     decl_walk: []bool = &.{}, // STAT-PDVORDER-001: declared[k] is seeded by the declare walk
     decl_done: []bool = &.{}, // STAT-PDVORDER-001: declared[k] already seeded by the walk
     n_iter: usize = 0, // `_N_` automatic iteration counter
+    input_stop_pending: bool = false, // reached a future _N_ stop on this iteration
     // `_INFILE_` was referenced this step (BUG-infilebufvar): maybeNoteUninit
     // defines it as a char automatic; execInput then publishes each record.
     refs_infile: bool = false,
@@ -1791,7 +1796,8 @@ pub const Executor = struct {
             }
             const width = try self.externalWidth(inf);
             const window = recordWindow(inf);
-            try text.open(self.io.?, stream.scratch, self.diags, inf.path, @min(width, inf.linesize orelse width), window.skip, window.take, inf.overflow == .flowover);
+            const depth = try io.checkedRecordDepth(self.in_items orelse &.{}, self.diags);
+            try text.open(self.io.?, stream.scratch, self.diags, inf.path, @min(width, inf.linesize orelse width), window.skip, window.take, inf.overflow == .flowover, depth);
             self.text_cursor = &text.cursor;
         };
         defer if (self.text_cursor) |c| {
@@ -1847,6 +1853,7 @@ pub const Executor = struct {
                 if (!self.isRetained(v.name)) v.value = missingOf(v.type);
             }
             self.read_ran = false;
+            self.input_stop_pending = false;
             // The node-read path gates nothing here: every iteration starts and
             // the driver's own statement stops the step at end of file.
             if (!self.read_at_node and !try self.loadNext(&driver)) break;
@@ -1937,6 +1944,12 @@ pub const Executor = struct {
                 self.diags.report(.note, 0, "DATA STEP stopped due to looping.", .{}) catch {};
                 break;
             }
+
+            // TRUNCOVER + @@ can read missing values from the same exhausted
+            // record forever. A later INPUT may have released it, or the
+            // program may explicitly stop after a fixed number of iterations.
+            if (self.li.stalled and self.li.hold_across and !self.input_stop_pending)
+                return self.diags.fail(error.ExecError, 0, "INPUT @@ did not advance the held record. Release it with INPUT or set a stopping condition.", .{});
 
             // Row boundary: the survivors of the top-of-loop reset are exactly
             // the retained vars — their char cells may point into the current
@@ -3821,17 +3834,26 @@ pub const Executor = struct {
     /// record. A trailing `@`/`@@` on THIS statement re-holds the line; otherwise
     /// the cursor steps to the next record. Reading past EOF stops the step without
     /// writing the partial obs (SAS semantics). Returns .normal or .stop (PG-atptr).
-    /// ponytail: hold continuation tracks the whitespace-token cursor; `@col`/`+n`
-    /// column reads don't advance it, so mixing a column read with a trailing-@ hold
-    /// across statements can misalign — list/formatted input composes cleanly.
     fn execInput(self: *Executor, items: []const ast.InputItem) Error!Flow {
+        const first_read = !self.read_ran;
         self.read_ran = true;
         if (self.text_cursor) |c| {
-            if (!try c.next()) {
-                self.li.eof = true;
-                return .stop;
+            // A released record must advance the transport only once. An
+            // exhausted @@ can skip further blank lines under FLOWOVER.
+            const exhausted = self.li.cur >= self.li.lines.len;
+            const skip_empty = self.li.hold_across and exhausted;
+            if (exhausted or !(self.li.hold_iter or self.li.hold_across)) {
+                while (true) {
+                    if (!try c.next(self.pdv)) {
+                        self.li.eof = true;
+                        return .stop;
+                    }
+                    if (!skip_empty or !onlyWsFrom(c.lines[0], 0)) break;
+                    c.consumed();
+                }
+                self.li = .{ .lines = &c.lines };
             }
-            self.li = .{ .lines = &c.lines };
+            c.origin = c.current;
         }
         const full = self.li.lines;
         if (full.len == 0) {
@@ -3894,18 +3916,9 @@ pub const Executor = struct {
         // short record a hard error. (The formatted MISSOVER-vs-TRUNCOVER partial-
         // field distinction IS modelled: BUG-missovertruncover-partial threads
         // `mode == .missover` into readList.)
-        // BUG-inputmultirecmode: the short-record modes govern SHORT-record handling
-        // ONLY — an EXPLICIT record advance (`/`, `#n`) must still move to the
-        // requested record (Language Reference: Concepts p.497 combines MISSOVER with 27 `/` advances).
-        // Clipping the window to the current record blocked the advance, so every
-        // obs re-read the SAME record (`b` duplicated `a`) and the obs count
-        // doubled. Split the items at each advance and read each segment against
-        // its own one-record window: the advance works and the no-spill short-record
-        // rule still applies per record. ponytail: PAD under these modes is still
-        // not modelled — add if the corpus hits it. An advance past EOF reads an
-        // empty record (all missing); the SAS EOF-stop-on-advance is F6's.
         var last: usize = undefined;
-        if (mode == .flowover or dlm != null or !hasRecordAdvance(patched)) {
+        var at: usize = undefined;
+        if (mode == .flowover or !hasRecordAdvance(patched)) {
             const lines = if (mode == .flowover) full else full[0 .. self.li.cur + 1];
             if (mode == .stopover and recordShort(full[self.li.cur], pos, patched, dlm)) {
                 self.diags.report(.err, 0, "INPUT statement reached past the end of a record (STOPOVER)", .{}) catch {};
@@ -3948,94 +3961,64 @@ pub const Executor = struct {
                 return .stop;
             }
             last = r.hi;
+            at = r.at;
         } else {
-            const base = self.li.cur; // record this INPUT started on (`#n` is relative to it)
-            var rec = base;
-            // High-water record index — the SAME value readList returns as `hi`
-            // (BUG-inputlinehighwater). A BACKWARD `#n` leaves rec < hi; releasing
-            // rec + 1 collapsed the group to one record (sliding window + fabricated
-            // EOF row, BUG-backwardhashnrec). A segment can't read past rec (its
-            // window is clipped), so tracking the advance targets suffices.
-            var hi = base;
-            var seg: std.ArrayList(ast.InputItem) = .empty;
-            var fresh = false; // an advance control resets the cursor (readList retokenizes)
+            // Short-record modes suppress implicit spills, never explicit /
+            // or #n. Share the record mover with FLOWOVER, and limit each
+            // contiguous segment to its selected record without copying it.
+            const base = self.li.cur;
+            at = base;
+            last = base;
+            var begin: usize = 0;
             var i: usize = 0;
             while (i <= patched.len) : (i += 1) {
-                var adv: ?usize = null;
-                if (i < patched.len) {
+                const target = if (i == patched.len) null else blk: {
                     const it = patched[i];
-                    const inf = if (it.name.len == 0) (it.informat orelse "") else "";
-                    if (inf.len >= 1 and inf[0] == '/') {
-                        adv = rec + 1;
-                    } else if (inf.len >= 1 and inf[0] == '#') {
-                        const n = std.fmt.parseInt(usize, inf[1..], 10) catch 1; // mirror readList
-                        adv = base + (if (n > 0) n - 1 else 0);
-                    } else {
-                        try seg.append(self.arena, it);
-                    }
+                    if (it.name.len != 0) continue;
+                    break :blk try io.recordTarget(self.pdv, it.informat orelse "", base, at, self.text_cursor) orelse continue;
+                };
+                const segment = patched[begin..i];
+                if (segment.len != 0) {
+                    if (mode == .stopover and recordShort(full[at], pos, segment, dlm))
+                        return self.diags.fail(error.ExecError, 0, "INPUT statement reached past the end of a record (STOPOVER)", .{});
+                    _ = try io.readWindow(self.pdv, segment, full[0 .. at + 1], at, dlm, dsd, mode == .missover, &pos, self.text_cursor);
                 }
-                if (i == patched.len or adv != null) {
-                    if (seg.items.len > 0) {
-                        var spos: usize = if (fresh) 0 else pos; // first segment resumes a held cursor
-                        if (mode == .stopover and rec < full.len and recordShort(full[rec], spos, seg.items, dlm)) {
-                            self.diags.report(.err, 0, "INPUT statement reached past the end of a record (STOPOVER)", .{}) catch {};
-                            return error.ExecError;
-                        }
-                        _ = try io.readList(self.pdv, seg.items, full[0..@min(rec + 1, full.len)], rec, dlm, dsd, mode == .missover, &spos);
-                        pos = spos;
-                        seg.clearRetainingCapacity();
+                if (target) |rec| {
+                    if (!try io.moveRecord(self.pdv, full, patched, &at, &last, self.text_cursor, rec)) {
+                        self.li.eof = true;
+                        return .stop;
                     }
-                    fresh = true;
-                    if (adv) |r| {
-                        // GAP-inputeofdegrade, the FOURTH site and the one this
-                        // file's own comment already flagged as "the SAS
-                        // EOF-stop-on-advance is F6's": an advance target past
-                        // the last record used to read an EMPTY record, so every
-                        // remaining variable came back missing and the partial
-                        // observation was written. Same p.178 rule — asking for a
-                        // record after end-of-file stops execution. Reached only
-                        // by MISSOVER/TRUNCOVER/STOPOVER with a record advance;
-                        // the advance itself is not the short-record condition
-                        // those options govern, so it stops here too.
-                        if (r >= full.len) {
-                            self.li.eof = true;
-                            return .stop;
-                        }
-                        try io.checkOldLine(self.pdv, patched, rec, r); // STAT-INPUT-001
-                        rec = r;
-                        hi = @max(hi, rec);
-                    }
+                    begin = i + 1;
+                    pos = 0;
                 }
             }
-            last = hi; // release past the HIGHEST record read (an advance past EOF counts)
         }
-        // `_INFILE_` (BUG-infilebufvar): publish the raw record this INPUT just
-        // consumed (`last` is the record index readList finished on). The slice
-        // borrows the datalines/infile arena text — stable for the whole step.
-        if (self.refs_infile and last < full.len) try self.pdv.set("_infile_", .{ .str = try self.infileRecord(last, full[last]) });
-        // INFILE LENGTH= : the length of that record — an instream card's
-        // width (80), a PAD record's LRECL, else the record as read (after
-        // LRECL truncation, trailing blanks included).
-        if (self.infile) |inf| if (inf.length_var) |lv| if (last < full.len)
-            try self.pdv.set(lv, .{ .num = @floatFromInt(io.effLen(last, full[last])) });
-        // END= from the post-advance position (`last` is the shared high-water
-        // value) — not the iteration-top guess, which went stale the moment
-        // this INPUT consumed more than one record (BUG-infileendmultirec).
+        // M9 uses the selected record for _INFILE_ and LENGTH=, but
+        // the high-water mark for END= and release after a backward #.
+        if (self.refs_infile) try self.pdv.set("_infile_", .{ .str = try self.infileRecord(at, full[at]) });
+        if (self.infile) |inf| if (inf.length_var) |lv|
+            try self.pdv.set(lv, .{ .num = @floatFromInt(io.effLen(at, full[at])) });
+        if (continuing) last = @max(last, self.li.high);
         try self.setInfileEnd(last);
         if (self.text_cursor) |c| {
             c.consumed();
-            self.stream.?.inputs += 1;
+            if (first_read) self.stream.?.inputs += 1;
         }
+        if (mode == .missover and hold.across) {
+            try self.pdv.set("_error_", .{ .num = 1 });
+            return self.diags.fail(error.ExecError, 0, "The INFILE statement MISSOVER option and the INPUT statement double trailing @ option are inconsistent.", .{});
+        }
+        const unchanged = if (self.text_cursor) |c| c.current == c.origin else at == self.li.cur;
+        self.li.stalled = continuing and hold.across and unchanged and pos <= self.li.pos;
+        self.li.high = last;
+        self.li.hold_iter = hold.single;
+        self.li.hold_across = hold.across;
         if (hold.single or hold.across) {
-            self.li.cur = last; // keep the record for the next INPUT
+            self.li.cur = at;
             self.li.pos = pos;
-            self.li.hold_iter = hold.single;
-            self.li.hold_across = hold.across;
         } else {
-            self.li.cur = last + 1; // release: the next INPUT reads a new record
+            self.li.cur = last + 1;
             self.li.pos = 0;
-            self.li.hold_iter = false;
-            self.li.hold_across = false;
         }
         return .normal;
     }
@@ -5103,71 +5086,17 @@ pub const Executor = struct {
     /// actually consumed, so `/`, `#n` and multi-INPUT iterations — every
     /// record-advance path — agree through this one predicate. Between
     /// INPUTs the flag keeps its value (retained, 0 before the first read).
-    /// REVERT-infileendmultirec: …EXCEPT where the reference forbids the flag
-    /// entirely, in which case it stays 0 forever (infileEndRestricted).
+    /// The instream exception stays at zero (infileEndRestricted).
     fn setInfileEnd(self: *Executor, last_rec: usize) Error!void {
         const ev = self.infile_end_var orelse return;
         const is_last = if (self.text_cursor) |c| try c.last() else last_rec + 1 >= self.li.lines.len and !self.infileEndRestricted();
         try self.pdv.set(ev, .{ .num = if (is_last) 1 else 0 });
     }
 
-    /// The INFILE END= cases SAS 9.4 forbids — the flag is never set to 1, and
-    /// stays at its documented 0 (p.130: "Until SAS processes the last data
-    /// record, the END= variable is set to 0"). NOT an error: the volume
-    /// glosses its own "Restriction" wording as a flag that stays 0.
-    ///
-    /// DATA Step Statements ref printed p.130 (pdf 141; that page's own footer
-    /// reads "130 Chapter 2 / Dictionary of SAS DATA Step Statements"), END=:
-    ///
-    ///   Restriction  You cannot use the END= option with the UNBUFFERED
-    ///                option, the DATALINES statement, the DATALINES4
-    ///                statement, or an INPUT statement that reads multiple
-    ///                input data records.
-    ///   Tip          Use the option EOF= on page 130 when END= is invalid.
-    ///
-    /// The DATALINES half is settled TWICE, because printed p.138 (pdf 149,
-    /// footer "138 Chapter 2 / …") states the BEHAVIOUR rather than merely
-    /// restricting it, and chains to instream data explicitly:
-    ///
-    ///   Interaction  When you use UNBUFFERED, SAS never sets the END=
-    ///                variable to 1.
-    ///   Tip          When you read instream data with a DATALINES statement,
-    ///                UNBUFFERED is in effect.
-    ///
-    /// So DATALINES => UNBUFFERED in effect => END= never 1, for ANY input
-    /// shape — which is why the instream test below is unconditional and does
-    /// not care about the INPUT at all.
-    ///
-    /// "Restriction … cannot be used with" means a 0 flag and not a diagnostic:
-    /// the SET statement uses the IDENTICAL construction for the IDENTICAL
-    /// option at printed p.332 (footer "332 Chapter 2 / …") and then spells the
-    /// consequence out — "Restriction END= cannot be used with POINT=. When
-    /// random access is used, the END= variable is never set to 1." opensas
-    /// already implements THAT half the never-set way, so the tree had voted
-    /// one way on SET and the other on INFILE (D-009).
-    ///
-    /// This REVERSES part of a green, gated landing (e7ac8ee7,
-    /// BUG-infileendmultirec) whose premise came from a QA expectation of
-    /// `TOTAL groups=2`, not from the volume. Its ENGINEERING is kept intact —
-    /// the one-helper/one-predicate shape is exactly what makes this rule a
-    /// single guard instead of four — and only the premise is corrected.
-    ///
-    /// D-015 checked (maintenance-release markers), since this rests on an undated Restriction: the whole
-    /// INFILE chapter contains NO dated feature sentence ("maintenance
-    /// release" / "Beginning with SAS 9.4" / "9.4M"), though the volume does
-    /// use that notation elsewhere. So p.130 is not superseded prose.
-    ///
-    /// ponytail: "multiple input data records" is read as a RECORD-ADVANCE
-    /// (`/`, `#n`) anywhere in the step's INPUT items. Two SEPARATE
-    /// single-record INPUT statements in one iteration are deliberately NOT
-    /// restricted — p.130 says "an INPUT statement that reads multiple ...
-    /// records", singular, and each such statement reads one. That is the one
-    /// sub-case the wording leaves open; upgrade here if an oracle says
-    /// otherwise.
+    /// Despite the language reference restriction, M9 sets END= on
+    /// the last complete external / or # group. Instream cards differ.
     fn infileEndRestricted(self: *Executor) bool {
-        if (self.infile) |inf| if (inf.inline_data) return true;
-        if (self.in_items) |items| if (hasRecordAdvance(items)) return true;
-        return false;
+        return if (self.infile) |inf| inf.inline_data else false;
     }
 
     /// The SET `in=` flags: 1 on the source whose row was just read, 0 on the
@@ -5192,12 +5121,12 @@ pub const Executor = struct {
         // the boundary, skipping records it exhausted.
         if (self.li.hold_iter) {
             self.li.hold_iter = false;
-            self.li.cur += 1;
+            self.li.cur = self.li.high + 1;
             self.li.pos = 0;
         }
-        if (self.li.hold_across) {
+        if (self.li.hold_across and (self.infile == null or self.infile.?.overflow == .flowover)) {
             while (self.li.cur < self.li.lines.len and onlyWsFrom(self.li.lines[self.li.cur], self.li.pos)) {
-                self.li.cur += 1;
+                self.li.cur = @max(self.li.cur, self.li.high) + 1;
                 self.li.pos = 0;
             }
         }
@@ -6220,7 +6149,11 @@ pub const Executor = struct {
                     pc = to;
                 },
                 .jfalse => |j| {
-                    const next = if ((try self.ev.eval(j.cond)).truthy()) pc + 1 else j.target;
+                    const taken = (try self.ev.eval(j.cond)).truthy();
+                    // DELETE, RETURN or a jump may bypass this test. A missed
+                    // equality cannot protect a later stalled @@ iteration.
+                    if (!taken and j.stop_at > self.n_iter) self.input_stop_pending = true;
+                    const next = if (taken) pc + 1 else j.target;
                     if (next <= pc) try self.loopEdge();
                     pc = next;
                 },
@@ -10424,7 +10357,8 @@ const Op = union(enum) {
     stmt: *const ast.Stmt, // a non-control statement, run via runStmt
     jmp: usize, // GOTO (compiled) — absolute PC
     link: usize, // LINK (compiled) — push pc+1, jump
-    jfalse: struct { cond: *const ast.Expr, target: usize }, // eval cond; falsy → target (IF / DO WHILE-UNTIL)
+    // A zero stop_at is an ordinary branch or loop condition.
+    jfalse: struct { cond: *const ast.Expr, target: usize, stop_at: usize = 0 },
     // `do i = start to stop by step;` — enter evaluates+validates the bounds
     // (bad → optional note + skip_pc, matching runDo's early return), else arms st.
     do_enter: struct { name: []const u8, start: *const ast.Expr, stop: *const ast.Expr, by: ?*const ast.Expr, st: *DoState, skip_pc: usize, note_bad: bool },
@@ -10504,7 +10438,7 @@ const OpCompiler = struct {
                     _ = try c.emit(.{ .stmt = s });
                     return;
                 }
-                const jf = try c.emit(.{ .jfalse = .{ .cond = iff.cond, .target = 0 } });
+                const jf = try c.emit(.{ .jfalse = .{ .cond = iff.cond, .target = 0, .stop_at = inputStopIteration(iff) } });
                 if (iff.then_branch) |tb| try c.compileStmt(tb);
                 const jend = try c.emit(.{ .jmp = 0 });
                 c.patch(jf, c.ops.items.len);
@@ -10758,6 +10692,37 @@ fn hasRecordAdvance(items: []const ast.InputItem) bool {
         if (inf.len >= 1 and (inf[0] == '/' or inf[0] == '#')) return true;
     }
     return false;
+}
+
+/// First iteration that can stop a repeated held read. Zero means the
+/// condition gives no usable bound. Never convert a fractional equality,
+/// non-finite value or out-of-range counter to an iteration number.
+fn inputStopIteration(iff: ast.If) usize {
+    const yes = iff.then_branch orelse return 0;
+    if (yes.* != .stop or iff.cond.* != .binary) return 0;
+    const b = iff.cond.binary;
+    const reversed = b.lhs.* == .num;
+    const counter = if (reversed) b.rhs else b.lhs;
+    const limit = if (reversed) b.lhs else b.rhs;
+    if (counter.* != .variable or !eqi(counter.variable, "_n_") or limit.* != .num) return 0;
+
+    const op: ast.BinOp = if (!reversed) b.op else switch (b.op) {
+        .lt => .gt,
+        .le => .ge,
+        .eq => .eq,
+        else => return 0,
+    };
+    // _N_ is stored as an f64, while the execution counter is a usize.
+    const max_iter: f64 = @min(std.math.maxInt(usize), 1 << 53);
+    const n = limit.num;
+    if (!(n >= 0 and n <= max_iter)) return 0;
+    const at = switch (op) {
+        .eq => if (n == @floor(n)) n else return 0,
+        .gt => if (n < max_iter) @floor(n) + 1 else return 0,
+        .ge => @ceil(n),
+        else => return 0,
+    };
+    return @intFromFloat(at);
 }
 
 /// Which trailing line-hold an INPUT list carries: `single` for a lone trailing
@@ -16493,6 +16458,32 @@ test "PDV vars exist at COMPILE time: dead-branch assign + bare FORMAT reach the
     // the dead-branch cells are missing-of-type
     try t.expect(out.row(0)[out.indexOf("ev2").?].isMissing());
     try t.expectEqualStrings("2023-05-01", out.row(0)[out.indexOf("x").?].str);
+}
+
+test "held INPUT accepts only reachable integer stop iterations in either operand order" {
+    var f = fixture();
+    defer f.deinit();
+    f.prime();
+    const stop: ast.Stmt = .stop;
+    const n = f.vbl("_N_");
+    const five = f.num(5);
+    const cases = [_]struct { cond: *const ast.Expr, at: usize }{
+        .{ .cond = f.bin(.eq, n, five), .at = 5 },
+        .{ .cond = f.bin(.eq, five, n), .at = 5 },
+        .{ .cond = f.bin(.gt, n, f.num(4)), .at = 5 },
+        .{ .cond = f.bin(.lt, f.num(4), n), .at = 5 },
+        .{ .cond = f.bin(.ge, n, f.num(4.5)), .at = 5 },
+        .{ .cond = f.bin(.le, five, n), .at = 5 },
+        .{ .cond = f.bin(.eq, n, f.num(4.5)), .at = 0 },
+        .{ .cond = f.bin(.lt, n, five), .at = 0 },
+        .{ .cond = f.bin(.gt, five, n), .at = 0 },
+        .{ .cond = f.bin(.gt, n, f.num(1e99)), .at = 0 },
+        .{ .cond = f.bin(.gt, n, f.num(std.math.inf(f64))), .at = 0 },
+        .{ .cond = f.bin(.eq, f.vbl("row"), five), .at = 0 },
+    };
+    for (cases) |c| {
+        try t.expectEqual(c.at, inputStopIteration(.{ .cond = c.cond, .then_branch = &stop, .else_branch = null }));
+    }
 }
 
 test "DELETE drops the current obs; STOP ends the DATA step (CTLSTMT)" {

@@ -393,7 +393,9 @@ input_item     = var [ "$" ] [ informat_ref ]      (* list input *)   (* opensas
                                                   iterations (multiple obs per line);
                                                   a single trailing @ holds it for the
                                                   next INPUT in the same iteration
-                                                  (released at the top of the step) *)
+                                                  (released at the top of the step);
+                                                  #0 and an overflowing #n fail loud
+                                                  instead of collapsing to #1) *)
 column_range   = number [ "-" number ] ;                            (* opensas *)
                (* the documented trailing DECIMALS parameter `input x 1-5 .2;`
                  (Statements: column input, d = implied decimal places) is

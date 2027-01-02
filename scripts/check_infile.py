@@ -135,7 +135,7 @@ run;
 
 def failures(exe, folder):
     for statement, budget, message in [
-        ("infile 'absent.csv'; input id @@;", "256k", "Bounded execution required"),
+        ("infile 'absent.csv'; input id @@;", "256k", "Physical file does not exist"),
         ("infile 'absent.csv'; input id; input z;", "256k", "Bounded execution required"),
         ("infile 'absent.csv' pad; input x $2.;", "256k", "Physical file does not exist"),
         ("infile 'in.csv' pad lrecl=500000; input x $2.;", "32k", "MEMSIZE=32768 is too small"),

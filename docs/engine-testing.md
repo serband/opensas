@@ -128,6 +128,52 @@ the medians including process startup were 46.54 ms for D06 and
 47.96 ms for D05. The check guards against regressions. This small
 sample does not establish a general speedup.
 
+## Held INPUT and record pointer checks
+
+Run `python3 -B scripts/check_records.py` after installing the CLI.
+The [engine suite](../scripts/check_engine.py) runs these checks and
+times a held `@@` scan. The D06 build declined `@`, `@@`, `/` and `#n`.
+
+SAS OnDemand `9.04.01M9P06052025` supplied 76 marked lines for the
+[fixture](../tests/fixtures/stream_records.sas). All matched ordinary
+execution and a strict 256 KiB run. Keep the explicit iteration caps.
+TRUNCOVER with `@@` can stay on an exhausted record in SAS. OpenSAS
+raises an error if an exhausted record stays held without a reachable
+iteration limit. MISSOVER with `@@` raises the SAS inconsistency
+error. Never rerun an uncapped held-record job in SAS.
+
+| Case | SAS and OpenSAS result |
+| --- | --- |
+| Trailing `@` then a second INPUT | The second read resumes at the held column. |
+| Default FLOWOVER with `@@` | Values continue across lines. END= is 1 on the last complete groups. |
+| `/` and `#n` | The next group starts after the furthest record read. Going back does not slide that origin. |
+| External `#2` then `#1`, and `/` | M9 set END=1 on the last complete group. LENGTH= and `_INFILE_` still described the earlier selected line. |
+| DSD quoted comma | The comma stayed inside the field across `@@`, `/` and a second INPUT after `@`. |
+
+A live M9 rerun confirmed the 76 lines and all three expected errors.
+On a separate two-line input (`1 2` and `3 4`), SAS returned the first
+pair followed by three missing pairs for each of `_N_=5`, `4<_N_`,
+`_N_>4` and `_N_>=5` with STOP before the read. The checker also
+tests STOP after INPUT and both operand orders. Local safety tests
+use an independent tripwire for DELETE, RETURN, a subsetting IF,
+a missed equality and a noninteger equality. Skipping a STOP must
+not keep an exhausted record alive.
+
+The generated oracle uses default `@@` pairs and complete `/` groups.
+The same rows run in ordinary mode and strict 256 KiB and 1 MiB modes.
+Seed 94 matched 185 rows per configuration (555 total). Seed 3322
+matched 162 per configuration (486 total). Offsets
+16,383, 16,384 and 16,385 split whitespace, commas, quotes, LF and
+CRLF. A depth-3 `#` history with default LRECL succeeded at 128 KiB.
+`#0` and an overflowing `#n` fail before reading. A 32 KiB budget
+rejects a depth-3 history with LRECL=500000 and leaves a FIFO unread.
+A late STOPOVER error preserves the previous permanent table. SIGINT
+during a three-record advance reports one cancellation error and
+leaves the original destination intact.
+
+Independent INPUT statements still decline in strict mode. Variable
+`#` pointers and `INFILE N=` remain unsupported.
+
 ## Multiple DATA output checks
 
 Run `python3 -B scripts/check_outputs.py` after installing the CLI.

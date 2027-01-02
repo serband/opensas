@@ -88,6 +88,7 @@ pub fn sourceOf(a: std.mem.Allocator, body: []const Token, standalone: bool) err
     var source: ?Source = null;
     var arrays: std.ArrayList([]const u8) = .empty;
     var loop = false;
+    var cards = false;
     scan: for (body, 0..) |t, i| {
         if (i > 0 and body[i - 1].tag != .semicolon) {
             if (t.tag != .name or !eqi(t.text, "set") or body[i - 1].tag != .name or
@@ -104,7 +105,7 @@ pub fn sourceOf(a: std.mem.Allocator, body: []const Token, standalone: bool) err
         if (i + 1 < body.len and (body[i + 1].tag == .lbrace or body[i + 1].tag == .lparen)) {
             for (arrays.items) |name| if (eqi(name, t.text)) continue :scan;
         }
-        if (standalone and (eqi(t.text, "cards") or eqi(t.text, "datalines") or eqi(t.text, "lines") or
+        if ((standalone or cards) and (eqi(t.text, "cards") or eqi(t.text, "datalines") or eqi(t.text, "lines") or
             eqi(t.text, "datalines4") or eqi(t.text, "cards4")))
         {
             if (source != null) return null;
@@ -118,7 +119,10 @@ pub fn sourceOf(a: std.mem.Allocator, body: []const Token, standalone: bool) err
         }
         if (eqi(t.text, "input")) {
             // Inline cards follow their INPUT. The AST pass requires both.
-            if (source == null and standalone) continue;
+            if (source == null) {
+                cards = true;
+                continue;
+            }
             if (source == null or source.? != .infile) return null;
             continue;
         }
@@ -185,6 +189,7 @@ pub fn sourceOf(a: std.mem.Allocator, body: []const Token, standalone: bool) err
             if (eqi(t.text, keyword)) break;
         } else return null;
     }
+    if (cards and source == null) return null;
     return source orelse if (standalone or loop) .generated else null;
 }
 
@@ -314,6 +319,7 @@ pub fn supported(program: sas.ast.Program, source: Source) bool {
     }
     var file = source == .cards;
     var seen = false;
+    var held = false;
     var by = false;
     const members = source.members();
     for (program) |s| switch (s) {
@@ -340,14 +346,23 @@ pub fn supported(program: sas.ast.Program, source: Source) bool {
         },
         .datalines => if (source != .cards) return false,
         .input => |items| {
-            // INPUT resolves each subscript after the preceding fields.
-            // Its evaluator has no stateful queues or held record support.
-            if (!file or seen) return false;
-            for (items) |it| {
-                if (it.col_expr != null) return false;
-                if (it.arr_index) |ix| {
+            // Consecutive top-level reads can resume a held record.
+            // Independent or conditional drivers need a separate plan.
+            if (!file or (seen and !held)) return false;
+            held = false;
+            for (items, 0..) |it, i| {
+                if (it.col_expr) |expr| {
+                    if (!local(expr, .data_where)) return false;
+                } else if (it.arr_index) |ix| {
                     if (it.arr_elements.len == 0 or !local(ix, .data_where)) return false;
-                } else if (it.name.len == 0) return false;
+                } else if (it.name.len == 0) {
+                    const inf = it.informat orelse return false;
+                    if (inf.len == 0) return false;
+                    if (eqi(inf, "@") or eqi(inf, "@@")) {
+                        if (i + 1 != items.len) return false;
+                        held = true;
+                    } else if (inf[0] != '/' and inf[0] != '#' and inf[0] != '@' and inf[0] != '+') return false;
+                }
             }
             seen = true;
         },
@@ -364,6 +379,18 @@ pub fn supported(program: sas.ast.Program, source: Source) bool {
         .length_pos, .drop, .keep, .rename, .format, .informat, .null_stmt => {},
         // A prefix can inspect NOBS= or the preceding iteration. It may
         // not bypass the read or produce rows before the driver advances.
+        .if_ => |f| {
+            // A STOP guard may precede INPUT. A bare INPUT after a hold
+            // releases that line without requesting another field.
+            const yes = f.then_branch;
+            if (held and yes != null and yes.?.* == .input and yes.?.input.len == 0 and f.else_branch == null) {
+                if (!local(f.cond, .data_row)) return false;
+                held = false;
+            } else {
+                if (!seen and (source != .infile or yes == null or yes.?.* != .stop or f.else_branch != null)) return false;
+                if (!allowed(s)) return false;
+            }
+        },
         .array => if (!allowed(s)) return false,
         .assign, .array_assign, .put => if ((!seen and source == .infile) or !allowed(s)) return false,
         else => if (!seen or !allowed(s)) return false,

@@ -37,11 +37,19 @@ pub const File = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
 
-    pub fn open(self: *File, io: std.Io, a: std.mem.Allocator, d: *diag.Diagnostics, path: []const u8, width: usize, skip: usize, take: usize, flowover: bool) diag.Error!void {
+    pub fn open(self: *File, io: std.Io, a: std.mem.Allocator, d: *diag.Diagnostics, path: []const u8, width: usize, skip: usize, take: usize, flowover: bool, depth: usize) diag.Error!void {
         const buf = try a.alloc(u8, 16 * 1024);
         errdefer a.free(buf);
-        const dest = try a.alloc(u8, width);
+        // Reserve the entire history before opening even a one-shot source.
+        // The common one-record path needs no side allocation.
+        const bytes = std.math.mul(usize, width, depth) catch
+            return d.fail(error.ExecError, 0, "INPUT record window is too large", .{});
+        const dest = try a.alloc(u8, bytes);
         errdefer a.free(dest);
+        if (depth > 1) _ = std.math.mul(usize, depth, @sizeOf(usize)) catch
+            return d.fail(error.ExecError, 0, "INPUT record window is too large", .{});
+        const lengths: []usize = if (depth > 1) try a.alloc(usize, depth) else &.{};
+        errdefer if (lengths.len > 0) a.free(lengths);
         const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch
             return d.fail(error.ExecError, 0, "Physical file does not exist, {s}", .{path});
         self.io = io;
@@ -50,6 +58,8 @@ pub const File = struct {
         self.cursor = .{
             .reader = &self.reader.interface,
             .dest = dest,
+            .width = width,
+            .lengths = lengths,
             .path = path,
             .diags = d,
             .skip = skip,
@@ -59,6 +69,7 @@ pub const File = struct {
     }
 
     pub fn close(self: *File) void {
+        if (self.cursor.lengths.len > 0) self.allocator.free(self.cursor.lengths);
         self.allocator.free(self.cursor.dest);
         self.allocator.free(self.reader.interface.buffer);
         self.reader.file.close(self.io);
@@ -68,6 +79,12 @@ pub const File = struct {
 pub const Cursor = struct {
     reader: *std.Io.Reader,
     dest: []u8,
+    width: usize,
+    lengths: []usize,
+    // One-based physical ordinals. rows is the furthest read, current is
+    // the displayed slot, and origin anchors #n within this INPUT.
+    current: usize = 0,
+    origin: usize = 0,
     path: []const u8,
     diags: *diag.Diagnostics,
     skip: usize,
@@ -96,7 +113,27 @@ pub const Cursor = struct {
         return false;
     }
 
-    pub fn next(self: *Cursor) diag.Error!bool {
+    pub fn capacity(self: *const Cursor) usize {
+        return @max(1, self.lengths.len);
+    }
+
+    fn slot(self: *Cursor, ordinal: usize) []u8 {
+        const i = (ordinal - 1) % self.capacity();
+        return self.dest[i * self.width ..][0..self.width];
+    }
+
+    pub fn select(self: *Cursor, ordinal: usize) void {
+        std.debug.assert(ordinal > 0 and ordinal <= self.rows and self.rows - ordinal < self.capacity());
+        if (self.current == ordinal) return;
+        const i = (ordinal - 1) % self.capacity();
+        const len = if (self.lengths.len == 0) self.lines[0].len else self.lengths[i];
+        self.lines[0] = self.slot(ordinal)[0..len];
+        self.current = ordinal;
+    }
+
+    /// Before replacing a slot, save only character fields still borrowing
+    /// that slot. The caller can revisit other slots without copying them.
+    pub fn next(self: *Cursor, pdv: *@import("../pdv.zig").Pdv) diag.Error!bool {
         if (self.done) return false;
         while (self.skip != 0) : (self.skip -= 1) {
             if (try self.read(&.{}) == null) {
@@ -104,20 +141,32 @@ pub const Cursor = struct {
                 return false;
             }
         }
-        const len = try self.read(if (self.rows == self.take) &.{} else self.dest) orelse {
+        const target = self.slot(self.rows + 1);
+        if (self.rows >= self.capacity() and self.rows != self.take) {
+            const start = @intFromPtr(target.ptr);
+            for (pdv.vars.items) |*v| {
+                if (v.value != .str or v.value.str.len == 0) continue;
+                const ptr = @intFromPtr(v.value.str.ptr);
+                if (ptr >= start and ptr - start < target.len)
+                    v.value.str = try (pdv.value_arena orelse pdv.arena).dupe(u8, v.value.str);
+            }
+        }
+        const len = try self.read(if (self.rows == self.take) &.{} else target) orelse {
             self.done = true;
             return false;
         };
         if (self.rows == self.take) {
             // SAS counts the first record past OBS= for the truncation
             // note only when INPUT actually reaches the limit.
-            self.truncated = self.truncated or len > self.dest.len;
+            self.truncated = self.truncated or len > self.width;
             self.done = true;
             return false;
         }
-        self.pending_cut = self.pending_cut or len > self.dest.len;
-        self.lines[0] = self.dest[0..@min(len, self.dest.len)];
+        self.pending_cut = self.pending_cut or len > self.width;
+        self.lines[0] = target[0..@min(len, self.width)];
+        if (self.lengths.len > 0) self.lengths[self.rows % self.lengths.len] = self.lines[0].len;
         self.rows += 1;
+        self.current = self.rows;
         return true;
     }
 

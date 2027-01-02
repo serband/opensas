@@ -25,6 +25,7 @@ import check_merge
 import check_update
 import check_direct
 import check_arrays
+import check_records
 import check_outputs
 import check_metadata
 import check_ods
@@ -571,6 +572,7 @@ def main():
         check_direct.check(args.exe, args.seed)
         check_outputs.check(args.exe, args.seed)
         check_arrays.check(args.exe, args.seed)
+        check_records.check(args.exe, args.seed)
         check_delivery.check(args.exe)
         check_failed_replacement(args.exe)
         check_listing(args.exe)
@@ -586,7 +588,8 @@ def main():
             performance(args, RANGE_PERF, "range-")
             if args.reference and not (args.reference_core_only or args.reference_nested_only or args.reference_complex_only):
                 for case in (check_update.timing_case(), check_direct.timing_case(),
-                             check_outputs.timing_case(), check_arrays.timing_case()):
+                             check_outputs.timing_case(), check_arrays.timing_case(),
+                             check_records.timing_case()):
                     compare_data_timing(args.exe, args.reference, args.runs, *case)
 
 

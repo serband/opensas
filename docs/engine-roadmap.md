@@ -147,7 +147,10 @@ The [statistical checks](engine-testing.md#type-iv-effect-tests) describe the fi
 - The D05 gate passed 3,706 tests, 12 programs, 3,837 main and 1,126 supplemental cases. WebAssembly matched the CLI. Seeds 94 and 3320 each matched 30 statistical references. Seed 94 passed 130 SQL queries and 36 INFILE cases. Paired Debug checks against D04 found no confirmed regression across 29 SQL workloads, UPDATE, POINT= or conditional OUTPUT.
 - D06 adds [arrays, subscripts and loops](shared-execution.md#data-arrays-and-loops) to the ordered DATA executor. All 48 [SAS 9.4 M9 lines](engine-testing.md#data-array-checks) and three warnings matched in three modes. The tracked peak went from 113,214 bytes for 65 rows to 113,234 bytes for 2,049 rows at 128 KiB. Tables can spill while live array elements must fit the step budget.
 - The D06 gate passed 3,708 tests, 12 programs, 3,837 main cases and 1,126 supplemental cases. WebAssembly matched the CLI. Seeds 94 and 3321 each matched 30 statistical references. Seed 94 passed 130 SQL queries and 36 generated INFILE cases. Paired Debug checks against D05 found no confirmed regression in 29 SQL workloads or four DATA cases.
-- Next, D07 covers held input records and record pointers across buffer refills.
+- D07 streams [held INPUT records and record pointers](shared-execution.md#external-text-files). All 76 [SAS 9.4 M9 markers](engine-testing.md#held-input-and-record-pointer-checks) matched in ordinary and strict 256 KiB runs. `@`, `@@`, `/` and `#n` survive 16 KiB refills. Independent INPUT statements remain D08.
+- When a held INPUT stops advancing, both execution modes check whether a STOP condition ran and still has a future stopping point. All four direct STOP comparisons from SAS 9.4 M9 returned four rows. Skipped checks after DELETE, RETURN or a subsetting IF now fail promptly on a stalled read. Seed 94 checked 185 generated rows per configuration (555 across three configurations).
+- The D07 gate passed 3,710 tests, 12 programs, 3,837 main cases and 1,126 supplemental cases. WebAssembly matched the CLI. Seeds 94 and 3322 each matched 30 statistical references. Seed 94 passed 130 SQL queries, 36 generated INFILE cases and the record-pointer checks. Paired Debug checks against the pre-fix D07 build found no confirmed regression in 29 SQL workloads or five DATA cases.
+- Next, D08 covers independent and conditional INPUT statements, interleaved SET with BY and mixed SET, MERGE or INFILE reads.
 
 ## 3. Make resource and failure behavior predictable
 
@@ -172,7 +175,7 @@ The [statistical checks](engine-testing.md#type-iv-effect-tests) describe the fi
 - [x] D04 Stream SET POINT= and KEY=. Check duplicate keys, reverse and repeated reads, misses, EOF and error status.
 - [x] D05 Support multiple named OUTPUT targets and conditional writes. Preserve independent descriptors and stage each result.
 - [x] D06 Support arrays, subscripts and loops in the bounded DATA plan. Checked temporary and retained values across batches. Live arrays must fit the step budget.
-- [ ] D07 Implement held input records and explicit record pointers. Compare @, @@, / and # across refills.
+- [x] D07 Implement held input records and explicit record pointers. Compare @, @@, / and # across refills.
 - [ ] D08 Handle multiple INPUT statements, conditional reads, interleaved SET with BY and mixed SET, MERGE or INFILE reads. Check input lifetimes, source options and EOF without a partial output row.
 - [ ] D09 Complete text encoding and byte order mark handling. Split a multibyte character across a transport refill.
 - [ ] D10 Check PAD with DSD, delimiters and LINESIZE. Check delimiter strings, quoting, embedded record breaks and truncation against SAS before broadening DSD parsing.

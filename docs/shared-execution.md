@@ -94,24 +94,41 @@ run;
 ```
 
 The [reader](../src/engine/text_input.zig) uses a 16 KiB transport buffer
-and one reusable record, capped by LRECL and any smaller LINESIZE.
+and a history window sized to the largest numeric `#n`, with a minimum
+of one record. Each slot is capped by LRECL and any smaller LINESIZE.
 It counts bytes across refills and discards excess bytes as it reads.
 The executor still interprets the INPUT list, column ranges, informats,
 delimiters and quotes. FLOWOVER saves any character fields that borrow
-the current record before replacing it. END= looks ahead by one byte.
+the current record before replacing it. A retained character value is
+copied before its slot is reused. END= looks ahead by one byte.
 FIRSTOBS= skips records and OBS= names the absolute last record.
 A failure after reading starts discards staged WORK rows without replay.
 
-The plan needs one external INFILE and one unconditional top-level INPUT.
-It supports FLOWOVER, MISSOVER, TRUNCOVER and STOPOVER. PAD uses
+The plan needs one external INFILE. It admits one top-level INPUT, a
+consecutive INPUT that resumes a held `@` or `@@` record, a STOP guard
+before the first read, and a conditional bare `INPUT` that releases an
+exhausted held line. `@`, `@@`, `/` and `#n` stay on this path. `#0` and
+an overflowing `#n` fail before reading. Independent INPUT statements,
+other conditional reads, mixed SET and INPUT steps, variable `#` pointers
+and `INFILE N=` stay on the ordinary route. D08 tracks those remaining
+drivers. It supports FLOWOVER, MISSOVER, TRUNCOVER and STOPOVER. PAD uses
 LRECL as the logical length. Fixed fields can read virtual blanks.
 A reference to `_INFILE_` materializes a padded image in per-row scratch.
 PAD combined with DSD, an explicit delimiter or LINESIZE stays on
-the ordinary route. Held records, record pointers, multiple INPUT
-statements and mixed SET and INPUT steps stay on the ordinary route.
-The strict switch below can reject those steps before opening the input. A record buffer too large
+the ordinary route.
+The strict switch below can reject unsupported steps before opening the input. A record buffer too large
 for MEMSIZE raises an error. Session metadata, listings and diagnostic
 logs can use additional memory.
+
+An unguarded TRUNCOVER `@@` read that cannot leave an exhausted record
+raises an OpenSAS error. SAS 9.4 M9 can stay on that record. Keep an
+explicit `if _n_>N then stop` guard in held-record experiments.
+For an exhausted record, the executor accepts a direct `IF ... THEN STOP`
+only when execution reached the test on this iteration and the stop
+iteration is still ahead. It recognizes `_N_` equal to an integer or
+above a fixed numeric threshold (`>` or `>=`), with either operand order.
+A skipped test or a missed equality gives no protection. A bare INPUT
+can instead release the record.
 
 With `OPENSAS_PLAN=1` the log shows `scan=infile`. The `rows` counter
 counts physical records within the selected window. `selected` counts
@@ -484,7 +501,7 @@ one-shot input. Array elements themselves do not spill.
 
 The same expression and input restrictions apply as for other ordered
 steps. INPUT can target an element using a preceding field as its index.
-It still requires one unconditional top-level INPUT. For multidimensional
+Independent INPUT statements still require ordinary execution. For multidimensional
 arrays or explicit non-unit lower bounds, use a constant dimension number
 in DIM, LBOUND and HBOUND. DO OVER requires a one-dimensional declaration
 with explicit nonnegative bounds. See the [array checks](engine-testing.md#data-array-checks).

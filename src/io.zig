@@ -617,14 +617,39 @@ fn cardPad(a: std.mem.Allocator, seg: []const u8, lim: usize, s: usize, w: usize
 /// real SAS 9.4: `input x / y #1 z;` → "ERROR: Old line 39 wanted but SAS is
 /// at line 40.", 0 observations; `input x / y #2 z;` and `#1 x #2 y / z` read
 /// normally. It used to re-read the old record silently.
-pub fn checkOldLine(pdv: *Pdv, items: []const ast.InputItem, cur: usize, target: usize) diag.Error!void {
-    if (target >= cur) return;
+/// Parse a `#n` pointer. Overflow, empty digits and `#0` are invalid:
+/// they must not collapse to `#1` or wrap the history window.
+pub fn hashIndex(inf: []const u8) ?usize {
+    if (inf.len < 2 or inf[0] != '#') return null;
+    const n = std.fmt.parseInt(usize, inf[1..], 10) catch return null;
+    if (n == 0) return null;
+    return n;
+}
+
+pub fn recordDepth(items: []const ast.InputItem) usize {
     var nbuf: usize = 1;
     for (items) |it| {
         const inf = if (it.name.len == 0) (it.informat orelse "") else "";
-        if (inf.len >= 2 and inf[0] == '#') nbuf = @max(nbuf, std.fmt.parseInt(usize, inf[1..], 10) catch 1);
+        if (hashIndex(inf)) |n| nbuf = @max(nbuf, n);
     }
-    if (cur - target < nbuf) return;
+    return nbuf;
+}
+
+pub fn checkedRecordDepth(items: []const ast.InputItem, d: *diag.Diagnostics) diag.Error!usize {
+    var nbuf: usize = 1;
+    for (items) |it| {
+        const inf = if (it.name.len == 0) (it.informat orelse "") else "";
+        if (inf.len >= 1 and inf[0] == '#') {
+            const n = hashIndex(inf) orelse
+                return d.fail(error.ExecError, 0, "INPUT #n line pointer is out of range", .{});
+            nbuf = @max(nbuf, n);
+        }
+    }
+    return nbuf;
+}
+
+pub fn checkOldLine(pdv: *Pdv, items: []const ast.InputItem, cur: usize, target: usize) diag.Error!void {
+    if (target >= cur or cur - target < recordDepth(items)) return;
     if (pdv.diags) |dg| dg.report(.err, 0, "Old line wanted but SAS is at a later line: #n asks for data record {d}, the INPUT statement is at data record {d} (the buffer holds the largest #n records).", .{ target + 1, cur + 1 }) catch {};
     return error.ExecError;
 }
@@ -686,45 +711,54 @@ fn flowNote(pdv: *Pdv, lines: []const []const u8, li: usize) void {
         d.report(.note, 0, "Further 'SAS went to a new line' notes are suppressed for this input.", .{}) catch {};
 }
 
-/// FLOWOVER's record advance — the ONE place that decides what "go to the next
-/// input data record" means, shared by the whitespace reader (readList) and the
-/// delimited reader (readDelim). Steps `li` on when a record is available, keeping
-/// the high-water index and the flow-over NOTE in step; returns false at
-/// end-of-file, which the caller turns into `ListRead.eof`.
-///
-/// GAP-inputdlmnoflow: readDelim had NO spill at all, so the two readers did not
-/// merely disagree about the EOF edge — one implemented FLOWOVER and the other
-/// silently did not. Sharing the decision here (rather than writing a second copy
-/// beside the first) is what keeps them from drifting again; each caller only
-/// re-seats its OWN cursor, which is the part that genuinely differs — a
-/// tokenizer for whitespace, a byte offset for delimited.
-///
-/// Materialized INPUT advances a slice index. Streamed INPUT replaces
-/// slot zero after copying fields that still borrow its bytes. Short
-/// record modes have only one record available in either case.
-fn flowToNextRecord(pdv: *Pdv, lines: []const []const u8, li: *usize, hi: *usize, cursor: ?*Cursor) diag.Error!bool {
+/// Position one logical record. In memory, indices select the original
+/// lines. A stream exposes one active slice into a bounded history ring.
+pub fn moveRecord(pdv: *Pdv, lines: []const []const u8, items: []const ast.InputItem, li: *usize, hi: *usize, cursor: ?*Cursor, target: usize) diag.Error!bool {
     if (cursor) |c| {
-        if (!c.flowover) return false;
-        const start = @intFromPtr(c.dest.ptr);
-        for (pdv.vars.items) |*v| {
-            if (v.value != .str or v.value.str.len == 0) continue;
-            const ptr = @intFromPtr(v.value.str.ptr);
-            if (ptr >= start and ptr - start < c.dest.len)
-                v.value.str = try pdv.value_arena.?.dupe(u8, v.value.str);
+        if (target <= c.rows and c.rows - target >= c.capacity()) {
+            try checkOldLine(pdv, items, c.rows - 1, target - 1);
+            return error.ExecError;
         }
-        if (!try c.next()) return false;
-        flowNote(pdv, lines, c.rows - 1);
+        while (target > c.rows) if (!try c.next(pdv)) return false;
+        c.select(target);
     } else {
-        if (li.* + 1 >= lines.len) return false;
-        li.* += 1;
-        hi.* = @max(hi.*, li.*);
-        flowNote(pdv, lines, li.*);
+        if (target >= lines.len) return false;
+        try checkOldLine(pdv, items, hi.*, target);
+        li.* = target;
+        hi.* = @max(hi.*, target);
     }
     return true;
 }
 
+/// / is relative to the last position. #n is relative to the first
+/// record of this INPUT, including when resuming a held record.
+pub fn recordTarget(pdv: *Pdv, inf: []const u8, start: usize, li: usize, cursor: ?*Cursor) diag.Error!?usize {
+    if (inf.len == 0) return null;
+    if (inf[0] == '/') return (if (cursor) |c| c.current else li) + 1;
+    if (inf[0] != '#') return null;
+    const n = hashIndex(inf) orelse {
+        if (pdv.diags) |d|
+            return d.fail(error.ExecError, 0, "INPUT #n line pointer is out of range", .{});
+        return error.ExecError;
+    };
+    const origin = if (cursor) |c| c.origin else start;
+    return std.math.add(usize, origin, n - 1) catch {
+        if (pdv.diags) |d|
+            return d.fail(error.ExecError, 0, "INPUT #n line pointer is out of range", .{});
+        return error.ExecError;
+    };
+}
+
+fn flowToNextRecord(pdv: *Pdv, lines: []const []const u8, li: *usize, hi: *usize, cursor: ?*Cursor) diag.Error!bool {
+    if (cursor) |c| if (!c.flowover) return false;
+    const target = (if (cursor) |c| c.current else li.*) + 1;
+    if (!try moveRecord(pdv, lines, &.{}, li, hi, cursor, target)) return false;
+    flowNote(pdv, lines, if (cursor) |c| c.current - 1 else li.*);
+    return true;
+}
+
 fn inputLine(cursor: ?*Cursor, li: usize) usize {
-    return if (cursor) |c| c.rows else li + 1;
+    return if (cursor) |c| c.current else li + 1;
 }
 
 /// BUG-informatnotfoundcontinues (Language Reference: Concepts p.518, "How SAS Handles Invalid Data"):
@@ -794,7 +828,7 @@ fn noteInvalidNum(pdv: *Pdv, field: []const u8, suppress: u2, line: usize, colno
 /// `eof` is "I needed another record"; only the CALLER knows whether that means
 /// end-of-FILE (FLOWOVER, which was handed the whole file) or merely
 /// end-of-RECORD (MISSOVER/TRUNCOVER, handed a one-record window on purpose).
-pub const ListRead = struct { hi: usize, eof: bool = false };
+pub const ListRead = struct { hi: usize, at: usize, eof: bool = false };
 
 pub fn readList(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8, start: usize, dlm: ?[]const u8, dsd: bool, missover: bool, pos: ?*usize) diag.Error!ListRead {
     return readWindow(pdv, items, lines, start, dlm, dsd, missover, pos, null);
@@ -837,18 +871,13 @@ pub fn readWindow(pdv: *Pdv, items: []const ast.InputItem, lines: []const []cons
             const inf = item.informat orelse "";
             if (std.mem.eql(u8, inf, "@@")) continue; // @@ hold sentinel — executor-level, no read
             if (std.mem.eql(u8, inf, "@")) continue; // single-@ hold sentinel — executor-level, no read
-            if (inf.len >= 1 and inf[0] == '/') { // next input record
-                // GAP-inputeofdegrade: no next record → record it and STOP
-                // re-reading the current one. Falling through re-tokenized the
-                // SAME record, so `input x $ / y $;` over an odd record count
-                // handed y the value already in x — a fabricated value at exit 0.
-                if (li + 1 >= lines.len) {
+            if (try recordTarget(pdv, inf, start, li, cursor)) |target| {
+                if (!try moveRecord(pdv, lines, items, &li, &hi, cursor, target)) {
                     eof = true;
                     break;
                 }
-                li += 1;
-                hi = @max(hi, li);
                 col = 1;
+                if (inf[0] == '#') colmode = true;
                 fields = std.mem.tokenizeAny(u8, lines[li], " \t");
             } else if (inf.len >= 1 and inf[0] == '@') { // @col — move to a column
                 if (inf.len > 2 and inf[1] == '\'') {
@@ -885,24 +914,6 @@ pub fn readWindow(pdv: *Pdv, items: []const ast.InputItem, lines: []const []cons
                 // SAS yields missing, not a crash. Mirror of the @n/@s-e clamps.
                 const line = if (li < lines.len) lines[li] else "";
                 fields.index = @min(col - 1, line.len);
-            } else if (inf.len >= 1 and inf[0] == '#') { // #n — go to line n of the record
-                const n = std.fmt.parseInt(usize, inf[1..], 10) catch 1;
-                const target = start + (if (n > 0) n - 1 else 0);
-                // GAP-inputeofdegrade: `#n` is a record advance too, and asking
-                // for a record past the end is the same p.178 end-of-file stop as
-                // `/`. It used to fall through and tokenize the EMPTY string, so
-                // every variable after the pointer read missing and the partial
-                // observation went out.
-                if (target >= lines.len) {
-                    eof = true;
-                    break;
-                }
-                try checkOldLine(pdv, items, li, target);
-                li = target;
-                hi = @max(hi, li);
-                col = 1;
-                colmode = true;
-                fields = std.mem.tokenizeAny(u8, lines[li], " \t");
             }
             continue;
         }
@@ -1200,7 +1211,7 @@ pub fn readWindow(pdv: *Pdv, items: []const ast.InputItem, lines: []const []cons
         }
     }
     if (pos) |p| p.* = fields.index; // report where this record ended (for `@@` hold)
-    return .{ .hi = hi, .eof = eof };
+    return .{ .hi = hi, .at = li, .eof = eof };
 }
 
 /// GAP-inputarrayelem: evaluate an INPUT array-element subscript to the element
@@ -1269,28 +1280,11 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
             const inf = item.informat orelse "";
             if (std.mem.eql(u8, inf, "@@")) continue; // @@ hold sentinel — executor-level, no read
             if (std.mem.eql(u8, inf, "@")) continue; // single-@ hold sentinel — executor-level, no read
-            if (inf.len >= 1 and inf[0] == '/') { // next input record
-                // GAP-inputeofdegrade: the THIRD copy of this pattern, and the
-                // one the ticket did not name — a DLM=/DSD read advancing past
-                // EOF re-read the current record exactly as readList did.
-                if (li + 1 >= lines.len) {
+            if (try recordTarget(pdv, inf, start, li, cursor)) |target| {
+                if (!try moveRecord(pdv, lines, items, &li, &hi, cursor, target)) {
                     eof = true;
                     break;
                 }
-                li += 1;
-                hi = @max(hi, li);
-                line = if (li < lines.len) lines[li] else "";
-                fpos = 0;
-            } else if (inf.len >= 1 and inf[0] == '#') { // #n — line n of the record group
-                const n = std.fmt.parseInt(usize, inf[1..], 10) catch 1;
-                const target = start + (if (n > 0) n - 1 else 0);
-                if (target >= lines.len) { // same p.178 stop as `/` above
-                    eof = true;
-                    break;
-                }
-                try checkOldLine(pdv, items, li, target);
-                li = target;
-                hi = @max(hi, li);
                 line = lines[li];
                 fpos = 0;
             } else if (inf.len >= 1 and inf[0] == '@') { // @col — move the byte cursor
@@ -1423,7 +1417,7 @@ fn readDelim(pdv: *Pdv, items: []const ast.InputItem, lines: []const []const u8,
         }
     }
     if (pos) |p| p.* = fpos; // report where this record ended (for `@@` hold)
-    return .{ .hi = hi, .eof = eof };
+    return .{ .hi = hi, .at = li, .eof = eof };
 }
 
 /// Extract the next delimited field from `line`, advancing `pos` past it (and
@@ -1629,7 +1623,7 @@ fn ptrCol(pdv: *Pdv, name: []const u8) usize {
 /// loud (D-002); landing on column 1 would silently read the wrong column.
 fn evalColExpr(pdv: *Pdv, e: *const ast.Expr) diag.Error!usize {
     const d = pdv.diags orelse return error.ExecError;
-    var ev: eval.Evaluator = .{ .arena = pdv.arena, .pdv = pdv, .diags = d, .call_fn = &functions.dispatch };
+    var ev: eval.Evaluator = .{ .arena = pdv.value_arena orelse pdv.arena, .pdv = pdv, .diags = d, .call_fn = &functions.dispatch };
     const v = try ev.eval(e);
     return switch (v) {
         .num => |x| clampCol(x),
@@ -5028,4 +5022,17 @@ test "snapshot allocates row slice once and owns char bytes (GH#123)" {
     buf = [_]u8{ 'n', 'o' };
     try std.testing.expectEqualStrings("hi", ds.row(0)[0].str);
     try std.testing.expectEqual(@as(f64, 7), ds.row(0)[1].num);
+}
+
+test "INPUT #n rejects overflow and zero instead of collapsing to line 1" {
+    try std.testing.expectEqual(@as(?usize, 3), hashIndex("#3"));
+    try std.testing.expectEqual(@as(?usize, null), hashIndex("#0"));
+    try std.testing.expectEqual(@as(?usize, null), hashIndex("#"));
+    try std.testing.expectEqual(@as(?usize, null), hashIndex("#999999999999999999999"));
+    const items = [_]ast.InputItem{
+        .{ .name = "", .type = .num, .informat = "#2" },
+        .{ .name = "x", .type = .num },
+        .{ .name = "", .type = .num, .informat = "#4" },
+    };
+    try std.testing.expectEqual(@as(usize, 4), recordDepth(&items));
 }

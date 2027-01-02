@@ -4,7 +4,7 @@ from pathlib import Path
 
 from check_engine import LIMITS, check_range, identity, load_baseline, regressions, save, summarize
 from engine_queries import COMPLEX, COMPLEX_PERF, ENGINE_ONLY, FIXED, NESTED, NESTED_PERF, RANGE_CASES, RANGE_PERF, generated
-from engine_verify import check_plan
+from engine_verify import check_plan, resource_counts
 
 
 def rejects(fn, *args):
@@ -57,6 +57,13 @@ def main():
     rejects(check_plan, union.replace("sets=1", "sets=2"), compound, 256, 3)
 
     base = dict(ms=100, peak=100000, rss_kib=20000, spill=300000, rows=3, group="hash")
+    record = "OPENSAS_RESOURCES operator_peak=5 metadata_peak=3 temp_read=4 temp_written=9 work_peak=8 work_live=0"
+    assert resource_counts("", required=False) == {}
+    rejects(resource_counts, "")
+    rejects(resource_counts, record.replace("work_live=0", "work_live=1"))
+    rejects(resource_counts, record + "\n" + record)
+    sample = dict(base, resources=resource_counts(record))
+    assert summarize([sample, sample, sample])["resources"]["work_peak"] == 8
     assert not regressions(base, summarize([base, dict(base, ms=1000), base]))
     assert not regressions(dict(base, ms=1), dict(base, ms=6))
     rejects(regressions, base, dict(base, rows=0))

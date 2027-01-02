@@ -38,17 +38,18 @@ pub const File = struct {
     allocator: std.mem.Allocator,
 
     pub fn open(self: *File, io: std.Io, a: std.mem.Allocator, d: *diag.Diagnostics, path: []const u8, width: usize, skip: usize, take: usize, flowover: bool) diag.Error!void {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch
-            return d.fail(error.ExecError, 0, "Physical file does not exist, {s}", .{path});
-        errdefer file.close(io);
         const buf = try a.alloc(u8, 16 * 1024);
         errdefer a.free(buf);
+        const dest = try a.alloc(u8, width);
+        errdefer a.free(dest);
+        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch
+            return d.fail(error.ExecError, 0, "Physical file does not exist, {s}", .{path});
         self.io = io;
         self.allocator = a;
         self.reader = file.reader(io, buf);
         self.cursor = .{
             .reader = &self.reader.interface,
-            .dest = try a.alloc(u8, width),
+            .dest = dest,
             .path = path,
             .diags = d,
             .skip = skip,
@@ -79,6 +80,7 @@ pub const Cursor = struct {
     done: bool = false,
 
     fn read(self: *Cursor, dest: []u8) diag.Error!?usize {
+        try @import("cancel.zig").checkpoint(.data, self.diags);
         return readRecord(self.reader, dest) catch
             self.diags.fail(error.ExecError, 0, "I/O error reading INFILE file, {s}", .{self.path});
     }

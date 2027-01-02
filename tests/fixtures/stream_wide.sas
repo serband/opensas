@@ -1,0 +1,23 @@
+%put C08 VERSION &sysvlong4;
+data work.os08long;
+ length s $32767 id 8; label s='Boundary';
+ s=repeat('A',32765)||'Z'; id=77; output;
+ s='B  '; id=42; output;
+ s=' '; id=.A; output;
+run;
+data work.os08copy; set work.os08long; run;
+data _null_; set work.os08copy;
+ n=lengthn(s); w=vlength(s); tail=substr(s,32767,1); b=missing(s);
+ put 'C08 LONG ' id= n= w= tail= b=;
+run;
+data work.os08many;
+ length c1-c256 $128 id 8;
+ c1='A'; c256='Z'; id=77; output;
+run;
+data _null_; set work.os08many; w=vlength(c256); b=missing(c128);
+ put 'C08 MANY ' c1= c256= id= w= b=;
+run;
+%let h=%sysfunc(open(work.os08many));
+%put C08 VARS %sysfunc(attrn(&h,nvars)) %sysfunc(close(&h));
+/* Intentional error. Run last. */
+data work.os08bad; length bad $32768; bad='x'; run;

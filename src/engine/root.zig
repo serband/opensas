@@ -18,7 +18,11 @@ pub const column_table = @import("column_table.zig");
 pub const external_sort = @import("external_sort.zig");
 pub const dataset_sort = @import("dataset_sort.zig");
 pub const spill = @import("spill.zig");
+pub const cancel = @import("cancel.zig");
 pub const Budget = @import("budget.zig").Budget;
+pub const member_files = @import("member_files.zig");
+pub const delivery = @import("delivery.zig");
+pub const resources = @import("resources.zig");
 pub const batch = @import("batch.zig");
 pub const order = @import("order.zig");
 pub const work = @import("work.zig");
@@ -98,7 +102,7 @@ test "buffer_pool removes only its own spill file and preserves the directory" {
         try std.testing.expect(pool.spill_unlinked);
         if (@import("builtin").os.tag != .windows) {
             try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io, spill_name, .{}));
-            const st = try pool.spill_file.?.stat(io);
+            const st = try pool.spill_file.?.raw.stat(io);
             try std.testing.expectEqual(@as(@TypeOf(st.permissions.toMode()), 0o600), st.permissions.toMode() & 0o777);
         }
 
@@ -406,7 +410,7 @@ test "WORK keeps a full first buffer in RAM and spills on the next observation" 
             try t.expectEqual(@as(f64, @floatFromInt(n - 1)), column_table.readF64(&raw));
             try t.expectError(error.Damaged, file.read(n, &raw));
             if (n == 17) {
-                try file.handle.setLength(t.io, n * 16 - 1);
+                try file.handle.raw.setLength(t.io, n * 16 - 1);
                 try t.expectError(error.Damaged, work.materialize(ds));
                 try t.expectEqual(0, ds.rows.items.len);
                 try t.expect(ds.work_file != null);
@@ -433,4 +437,45 @@ test "outer join match bits survive page eviction and bound memory" {
     for ([_]usize{ 0, 32767, 32768, 120002, 15 }) |i| try matches.mark(i);
     for ([_]usize{ 32768, 15, 120002, 32767, 0 }) |i| try t.expect(try matches.contains(i));
     for ([_]usize{ 1, 32766, 32769, 120001, 14 }) |i| try t.expect(!try matches.contains(i));
+}
+
+test "engine resource counts overlapping files, short reads, rewrites and spool ownership transfers" {
+    const t = std.testing;
+    var c = resources.Counters{};
+    resources.active = &c;
+    defer resources.active = null;
+    var budget = Budget{ .parent = t.allocator, .limit = 128 };
+    {
+        const ds = try @import("../dataset.zig").Dataset.createOwned(t.allocator, "work.a");
+        defer ds.deinit();
+        _ = try ds.addColumn("x", .num);
+        {
+            var spool = work.Spool{};
+            try spool.init(&budget, t.io, 8);
+            defer spool.deinit();
+            for (0..3) |i| column_table.writeF64(try spool.reserve(), @floatFromInt(i));
+            try spool.install(ds);
+        }
+        try t.expectEqual(budget.peak, c.operator_peak);
+        try t.expect(c.operator_peak >= 16 and c.operator_peak <= budget.limit);
+        try t.expectEqual(24, c.work_live);
+        try t.expectEqual(0, budget.used);
+        {
+            var file = try BufferPool.anonymousFile(t.allocator, t.io);
+            defer file.close(t.io);
+            try file.writePositionalAll(t.io, "1234", 0);
+            try file.writePositionalAll(t.io, "xyz", 1);
+            var buf: [8]u8 = undefined;
+            try t.expectEqual(4, try file.readPositionalAll(t.io, &buf, 0));
+            try t.expectEqualStrings("1xyz", buf[0..4]);
+            try ds.work_file.?.read(0, &buf);
+            try ds.work_file.?.read(0, &buf);
+            try t.expectEqual(20, c.temp_read);
+            try t.expectEqual(31, c.temp_written);
+            try t.expectEqual(28, c.work_live);
+        }
+        try t.expectEqual(24, c.work_live);
+    }
+    try t.expectEqual(0, c.work_live);
+    try t.expectEqual(28, c.work_peak);
 }

@@ -141,6 +141,176 @@ alongside the compatibility changes in
    Each OPEN pins its member, including when TYPE= overrides the type
    for that handle. CLOSE releases that reader's row buffers.
 
+### Storage failure handling
+
+A native [stream writer](../src/sas7bdat.zig) seals its private file after
+writing the last page, patching the row counts and syncing the file. The
+[output target](../src/engine/output.zig) owns that file until the library
+is ready to publish it. A failure during a write or finish makes the writer
+unusable. Only cleanup is safe. A short page read leaves the reader at the
+same page so it cannot skip observations.
+
+For unencrypted directory members, the ordinary writer and the streaming
+plans share [companion file handling](../src/engine/member_files.zig).
+They stage any CSV and label files before publication. An ordinary write
+includes a CSV. A streamed write retires any previous CSV. Both remove
+obsolete labels. Existing companions move to private names in the same
+directory without copying their data. The writer installs the companions
+and publishes the native file last. On a reported failure before or during
+that final rename, it restores the old companions in reverse order and
+removes any newly installed ones. Readers already holding the old native
+file can continue to use it.
+
+Each rename covers one file. A concurrent open during publication could
+see a mixture of versions. A process crash or a second fault during rollback
+requires separate recovery. A failed restore leaves its backup for recovery.
+Failure to delete a backup after a successful commit is reported separately.
+
+A [WORK spool](../src/engine/work.zig) reuses the write buffer for reads.
+An unfinished disk tail must be flushed before reading, and a failed flush
+blocks further writes, reads and installation. A short read while converting
+a WORK file into rows leaves its original descriptor and file intact.
+See the [storage fault tests](engine-testing.md#storage-fault-tests).
+
+### Query cancellation
+
+On macOS and Linux, press Ctrl-C once during CLI execution. The signal
+handler only sets an atomic flag. At the next checkpoint execution
+unwinds, reports `Execution cancelled by user.` and exits with code 1.
+The interpreter stops the rest of that submission, including queued
+steps and macro iterations, even with NOSYNTAXCHECK. A request during
+a blocking read can wait for the read to return. An in-memory sort can
+finish its current block first. A second interrupt can terminate the
+process immediately and bypass cleanup. The CLI respects an inherited
+ignored SIGINT. Other targets keep their existing signal handling.
+
+An embedding application can bind a [cancellation token](../src/engine/cancel.zig)
+on the execution thread. Keep it alive until the work and all requesting
+threads have finished. Restore the previous binding when leaving the scope.
+Use a fresh token for each submission.
+
+```zig
+var token = sas.engine.cancel.Token{};
+const previous = sas.engine.cancel.bind(&token);
+defer _ = sas.engine.cancel.bind(previous);
+// Another thread can call token.request() while this thread runs the query.
+```
+
+The low-level result is `error.QueryCanceled`. Operators check it during
+scans, run generation, merge, WORK writes, SQL index construction and
+lookups, and fitted-model serialization and restore. The owner releases
+the same buffers, private files and descriptors it releases on an I/O
+failure. The interpreter never retries the interrupted query through
+another execution path.
+
+The last safe stop for a staged write is before installing its WORK
+descriptor, publishing the SQL listing, replacing the model or starting
+the companion and native file renames. Once publication starts it must
+finish or perform its normal rollback. A later interrupt can stop the
+next step. It cannot undo an already published member or retract text
+already delivered to a pipe. Ordinary directory outputs still waiting
+for end-of-program writeback are discarded on cancellation. This is
+cooperative cleanup within one process. It provides no recovery from a
+crash or forced termination.
+
+`RUN CANCEL;` in SAS source skips a pending step and allows subsequent
+steps to run. DATA preserves an existing target and creates no new one.
+For the tested SORT, SUMMARY and MEANS cases, explicit OUT= preserves
+an existing member and a new WORK target has an empty descriptor.
+The native writer cannot persist an empty zero-column descriptor.
+SQL statements already submitted still execute. See the
+[SAS 9.4 checks](engine-testing.md#cancellation-and-recovery) for scope.
+
+### Metadata round trips
+
+A dataset carries its column attributes and a separate description of its
+sort order. The [ordinary and streaming SORT paths](../src/main.zig) both
+record the BY keys before applying output options. The [option handler](../src/io.zig)
+renames surviving keys and stops at the first removed key. For example,
+after sorting by `grp descending id`, dropping `id` leaves `grp`. Dropping
+`grp` leaves no guaranteed order. Removing a key clears the duplicate
+flags. Comparisons still use the full BY list. SAS records at most 127
+ranks in the descriptor.
+
+| Operation | Attributes visible after the operation |
+| --- | --- |
+| SORT to WORK or native | Member and column labels, formats, informats, declared widths, surviving keys and duplicate options |
+| Simple SQL projection | Selected column attributes and the leading key sequence under the new names. The new table starts without a member label. |
+| DATA step SET | Column attributes. The new table starts without the source label or sort order. |
+| XPORT V5 | Member and column labels of up to 40 bytes, column attributes and physical field widths. The format carries no sort order or encoding tag. |
+
+[Native x64 files](../src/sas7bdat.zig) carry the ordered key ranks in
+the column names subheader. The reader checks that the ranks form one
+complete sequence of the declared size. A missing or duplicate rank
+invalidates the sort record. Reading an older 32-bit sort record remains
+outside this check. The native encoding byte survives a direct file round
+trip. New tables use the UTF-8 session default. `ATTRC` names UTF-8, Latin-1
+and Windows Latin-1. Other native encoding IDs have no display string yet.
+This handles metadata only. Character data in a different encoding still
+needs conversion before use in the UTF-8 session.
+
+The [V5 reader and writer](../src/xport.zig) distinguish physical IBM
+floating-point bytes, the width reported by SAS on an IEEE host and the
+engine's eight-byte numeric buffer. A four-byte V5 field occupies four
+bytes on disk and reports five when opened. SORT can stream a V5 member
+from a directory. PROC COPY to a transport file still uses the ordinary
+writer. See the [SAS checks](engine-testing.md#metadata-round-trips).
+
+### Wide rows and schemas
+
+[Scans](../src/engine/batch.zig) charge the column buffers and strides once
+per projected column. Each row needs its projected bytes and a selection
+index. A disk WORK scan also reads the full packed record. A batch normally
+uses up to one eighth of the remaining operator budget. When a single row
+needs more, the scan can still take one row if it fits. A caller that
+supplies a short destination can retry without losing the pending row.
+
+[WORK](../src/engine/work.zig) packs output directly into the staging
+buffer. A small packed table can expand substantially when converted to
+individual values. The writer estimates that space, including temporary
+cells, and keeps the table on disk if the estimate exceeds its allowance.
+A disk-backed [sort](../src/engine/order.zig) can also use packed runs
+when keeping blocks for each column would exceed its workspace.
+
+For eligible INFILE steps, the engine reserves output name references,
+initial expression space and the fixed row buffers before opening the
+input. An impossible layout leaves a one-shot input unread. Actual values
+can require more expression space later. On failure the diagnostic names
+the iteration and the staged result is discarded. A consumed input cannot
+be rewound automatically. MEMSIZE covers operator allocations. Existing
+resident data, compiled descriptors and process overhead have separate costs.
+
+The [native writer](../src/sas7bdat.zig) stores column attributes in a
+single subheader with a 16-bit length. Its 28 fixed bytes and 16 bytes per
+column allow at most 4,094 columns. Page size and metadata text can impose
+lower limits. This restriction belongs to the current OpenSAS writer.
+See the [width checks](engine-testing.md#wide-row-and-schema-checks)
+for the separate SAS character limit and measured operator boundaries.
+
+### Input admission and replay
+
+The [batch scan](../src/engine/batch.zig) validates projections, selection indexes,
+packed layouts and size arithmetic before allocating the batch. It reserves
+the batch before changing a file reader's projection or position. Descriptor
+reads may happen earlier. The checks below refer to observation reads.
+
+| Input | Admission and first observation | Replay |
+| --- | --- | --- |
+| Resident table | Check the backing kind, column indexes and types. The first pull copies cells from the existing rows. | Reset row index. Actual character values still have to fit at execution. |
+| SAS7BDAT | Bind the descriptor, including any supported native compression. Allocate projection scratch before switching columns. The first pull decodes a row. | Reset page and observation state. |
+| XPORT | The SORT adapter binds the member and checks widths. The first pull decodes a transport record. Padding determines EOF. | Reset to the observation start. |
+| File-backed WORK | Require a live file and packed offsets matching the descriptor. Reserve a full-width read buffer. The first pull issues a positional read. | Restart at byte zero, independent of other cursors. |
+| Staged SQL | Finish the child privately. Validate offsets, stride and whole records before reading the sealed buffer. A spilled child uses the WORK route. | Reset row index. No user table is published for the child. |
+| External text | Check the supported INPUT shape, declared output and assignment types. Reserve reader and record buffers before opening the path. The first INPUT can skip records for FIRSTOBS. | One pass. A failure after admission ends the step. |
+| FILENAME ZIP | Unsupported device. The declaration fails before the archive is opened. D13 covers stored and deflated members. | No reader yet. |
+
+For admitted producers the first visible table is the installed WORK
+descriptor or the completed native file. Private files may exist earlier.
+Discard steps publish no table. PUT and listing output have separate
+lifetimes, described under [CLI output](#cli-output). The [refusal checks](../scripts/check_resources.py)
+read a preloaded pipe after failure and reopen the previous destination.
+They also cover ordinary interpreter fallback on a regular file.
+
 The [scalar rules](../src/engine/expression_rules.zig) distinguish ordered
 DATA code, WHERE, RETAIN initialization, SQL rows and grouped SQL expressions.
 LAG and DIF run only in ordered DATA code. Each occurrence keeps its own
@@ -168,7 +338,7 @@ state and any buffered log or listing.
 
 ## Try it
 
-Use a fresh output name in a directory library. This example uses a small
+Use a directory library for the output. This example uses a small
 in-memory WORK source. An unloaded native input in a directory library
 uses the same plan and reads one page at a time.
 
@@ -228,9 +398,11 @@ two totals stay in memory. East sums to 250,000 and West to 245,000.
 - `src/engine/output.zig` routes packed rows to the native writer or
   `src/engine/work.zig`. Each WORK output reserves up to one eighth of the
   remaining step budget, capped at 256 KiB, rounded down to complete rows
-  with a minimum of one row that must fit. A full buffer stays in memory.
-  Only the next observation starts the file. Further writes reuse the
-  buffer. The descriptor, including names, lengths and formats, stays in RAM.
+  with a minimum of one row that must fit. During staging the first
+  observation beyond that buffer starts a file and further writes reuse
+  the buffer. At installation even a short table can go to disk if its
+  [expanded cells](#wide-rows-and-schemas) would exceed the allowance.
+  The descriptor, including names, lengths and formats, stays in RAM.
 - Supported producers include a single plain SET, external INPUT, eligible SORT and the
   grouped plans below. A single simple WORK output generated by DO loops
   or input cards can also use the same storage when the schema has fixed
@@ -250,11 +422,18 @@ two totals stay in memory. East sums to 250,000 and West to 245,000.
   [Out-of-core SORT](out-of-core-sort.md). Internal files use fixed-width
   records and are unlinked before data is written. They are private to
   the session. Save any permanent results to a directory library.
-- A replacement is staged separately until the last write succeeds.
-  Readers opened earlier retain the old contents through replacement
-  or deletion. Both copies can occupy disk at once. The session releases
-  retired files when no longer needed and closes remaining files at exit.
-  A truncated read reports an error before publishing a partial table.
+- DATA checks a WORK output against active readers before running its
+  body. A handle created by OPEN inside a DATA step expires at RUN.
+  Saving the number with CALL SYMPUTX does not extend its lifetime.
+  A handle opened through %SYSFUNC belongs to the macro session and
+  can prevent a later DATA step from replacing the table until CLOSE.
+  Each scope can independently issue ID 1 and reuse a closed slot.
+- Internal catalog replacement and eviction pin the exact old descriptor
+  while a reader still uses it. A staged replacement and its predecessor
+  can both occupy disk. At a safe step boundary the library can release
+  an unpinned retired file. Session teardown closes remaining files.
+  This lifetime guarantee does not imply SAS locking parity for PROC
+  DELETE, rename, in-place mutations or permanent libraries.
 
 Use `OPENSAS_PLAN=1` to inspect storage. `OPENSAS_WORK` reports
 `storage=memory` or `storage=disk`, row count, width and bytes written
@@ -286,17 +465,47 @@ and ALTER mark a loaded table for saving when they change rows or columns.
 An UPDATE matching no rows leaves the original files alone. A read-only
 library rejects those statements.
 
-The ordinary directory writer stages the native table, CSV and any labels
-before replacing existing files. Each file is renamed separately. A failure
-during staging leaves the originals intact. A failure after the first rename
-can leave files from different versions. The CLI reports an error in either
-case. Streamed tables have a separate publication step for labels. Check
-the process exit code before consuming output in another job.
+### Replacing a permanent table
+
+With MEMSIZE set, eligible DATA steps, SORT, MEANS, SUMMARY and SQL
+CREATE TABLE can publish into an existing plain SAS7BDAT member in a
+directory library. Before consuming input, the engine checks ownership,
+writability and the old member's native layout. The metadata scan reads
+the pages under the operator budget and checks row capacity without
+decoding every observation. In-place SORT reuses its input check.
+
+An active macro OPEN locks the member for output through every libref
+bound to the same directory. The DATA step and named procedure outputs
+check this before reading input, including on the ordinary path.
+Close all the handles before replacing the table. See the [SAS 9.4
+comparison](engine-testing.md#live-sas-comparison-for-open-permanent-members).
+
+A read-only copy loaded earlier can be evicted. A table with pending
+session changes stays on the ordinary path. The engine checks other
+librefs bound to the same directory too. An encrypted, indexed, damaged
+or read-only member is ineligible for this replacement. XPORT stays on
+the transport path. SQL retains its restrictions on reading the target
+in the same statement and on existing WORK outputs.
+
+The engine records physical names, file identities, sizes, modification
+and status-change times and permissions for the data, CSV and labels.
+After staging, it resolves the member again. A changed destination stops
+publication. A new table still requires an exclusive final link. The
+native temporary file uses the old permission bits subject to the process
+umask. Internal file readers can finish on the original file. After a successful
+publish the engine invalidates clean cached copies under each matching
+libref, so new readers see the new columns, rows and labels.
+
+This detects changes during execution. Another writer can still race
+between the last check and a rename. Serialize writers to the same
+member. See [storage failure handling](#storage-failure-handling) for
+companion rollback and [replacement tests](engine-testing.md#permanent-table-replacement)
+for the limits of the reader checks.
 
 ## Streaming SELECT, WHERE and joins
 
 With MEMSIZE set, the native CLI can stream CREATE TABLE AS SELECT
-into a fresh WORK or native member. A plain PROC SQL can also contain
+into a new WORK table or a plain native member. A plain PROC SQL can also contain
 several such statements and standalone SELECT listings. Use WORK inputs or
 unloaded native SAS7BDAT files. With the sample above, this selects two
 West observations and then finds the two observations that were left out.
@@ -346,6 +555,40 @@ directory narrows each lookup. RIGHT and FULL joins track matches in a
 bitmap that can spill and rescan the right input to emit unmatched rows.
 Every active index needs some buffer space, so a longer chain or wider
 keys may require a larger MEMSIZE.
+
+### Reusing projected inputs
+
+Within a single SQL statement, two sibling queries that select the same
+source columns in the same order can read one completed result. This
+includes inline views, fixed set arms and simple subqueries. Aliases can
+differ. Each consumer retains its own output descriptor. For example,
+`select id,tag from t union all select id,tag from t` reads the source
+once and emits both copies through independent row cursors.
+
+[Binding](../src/main.zig) compares the two inputs while both are live.
+[The plan](../src/sql_plan.zig) requires the same WORK object or the
+same native member name with matching open file metadata, including
+inode, size, timestamps and row count. Only direct column references
+qualify. Filters, expressions, grouping, ordering, DISTINCT, parameters,
+nested children and joins inside the candidate projection prevent this
+reuse. The engine makes no cross-statement cache or snapshot guarantee
+against concurrent external file changes.
+
+Right sides of joins can independently reuse a sorted index over the
+same source, projected column positions and key prefix. Two probes over
+the same sealed result can also share an index with the same key count.
+[Each reader](../src/engine/join.zig) borrows immutable records and
+the sparse directory. It has a private position and, for disk input,
+a private buffer charged to the operator budget. The buffer holds up
+to four pages so opposite ends of a range can stay available together.
+Each join applies its own conditions and tracks its own unmatched rows.
+The owner releases the file after readers finish or unwind.
+
+In the trace, `projections` counts child results staged for the statement,
+`reused_projections` counts skipped sibling builds and `reused_indexes`
+counts shared lookup readers. These differ from `reused_work`, which
+reports borrowing an already ordered WORK member. See the
+[replay and byte measurements](engine-testing.md#projected-input-reuse).
 
 ## ORDER BY and DISTINCT
 
@@ -447,7 +690,7 @@ quit;
 
 ## Nested queries, distinct counts and remerging
 
-The CLI requires MEMSIZE. CREATE TABLE needs a fresh target. This example keeps the largest qualifying amount in each region.
+The CLI requires MEMSIZE. The same [target rules](#replacing-a-permanent-table) apply. This example keeps the largest qualifying amount in each region.
 All ties survive. The count on each retained row includes every different
 nonmissing amount in the region that passed WHERE.
 
@@ -582,8 +825,32 @@ Each query in a simple chain finishes before the next one binds its
 inputs. If binding declines, the ordinary interpreter runs only that
 statement. Earlier statements are never replayed. A standalone SELECT uses a private WORK buffer.
 The first pass measures column widths and the second formats rows.
-The CLI still buffers the final listing text, so use CREATE TABLE or
-NOPRINT for large results. The trace uses `sink=listing`.
+The trace uses `sink=listing`. The CLI stages large formatted results in
+anonymous WORK storage and releases them after the statement succeeds.
+
+### CLI output
+
+The native [output channels](../src/engine/delivery.zig) keep a 16 KiB
+window each for the listing (stdout) and log (stderr). A DATA step
+releases completed PUT lines in batches and reuses temporary formatting
+space after each statement. An unfinished line stays editable for column
+pointers and trailing `@`. Eligible SET and INFILE steps can use top-level
+FILE PRINT and FILE LOG. PUTLOG stays on the log even during FILE PRINT.
+
+Separate streams drain directly. The CLI checks those writes before
+publishing a DATA result. A failed channel reports failure at exit and
+never resends a prefix. Large SQL listings have an extra pass over
+formatted bytes so a formatting error can discard the statement.
+If stdout and stderr share a destination, large pending streams also use
+anonymous WORK files. This preserves the listing before the remaining log
+and lets %PUT release preceding log entries immediately. Errors that first
+occur at final playback cannot undo an already committed table.
+
+The [million-row checks](engine-testing.md#cli-output-checks) measure
+child RSS separately from MEMSIZE. A single wide line, accumulated
+diagnostics, ordinary procedure reports and external FILE output can
+still use extra memory. Embedded and WebAssembly callers keep the
+existing in-memory output interface.
 
 Options beyond NOPRINT, statements such as RESET, SELECT INTO, data set
 options, mixed character/numeric set columns, formatted grouping keys,
@@ -597,7 +864,7 @@ comparisons can still take quadratic time.
 - `src/means_plan.zig` accepts one unformatted CLASS key, one numeric VAR,
   NWAY, optional MISSING, and an explicit OUTPUT OUT= with named N, NMISS,
   SUM, MIN, MAX or MEAN statistics. SUMMARY must be silent. MEANS requires
-  NOPRINT. The target can be a new native directory member or a WORK table.
+  NOPRINT. The target can be a plain native directory member or a WORK table.
 - `src/engine/batch.zig` projects the key and any required measure. Native SAS7BDAT files store
   rows, so page I/O still reads all bytes. Only projected cells are decoded.
   The batch holds up to 1,024 rows, with smaller capacities for small
@@ -627,8 +894,8 @@ comparisons can still take quadratic time.
   tables, interpreter and descriptor state, label sidecars, allocator
   overhead and the rest of the process. Very wide rows and columnar spill
   indexes can exhaust a small budget even with spill available.
-- A fresh native output is published atomically. Labels are a separate
-  sidecar. An unsupported shape, an existing native destination, formatted CLASS,
+- The native file is published last, after [staging its companions](#storage-failure-handling).
+  An unsupported shape, formatted CLASS,
   active ODS requests, OBS restrictions or other ineligible inputs use the
   ordinary interpreter, which can materialize data. An execution error
   after selecting a plan does not trigger an unbounded retry.

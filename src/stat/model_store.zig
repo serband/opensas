@@ -1,6 +1,7 @@
 //! Versioned OpenSAS fitted models. Stream fixed-endian data and a SHA-256
 //! trailer. Restore all pointers from validated sizes, never process addresses.
 const std = @import("std");
+const cancel = @import("../engine/cancel.zig");
 const Model = @import("fitted_model.zig").Model;
 const design = @import("design_reader.zig");
 const Factor = @import("model_inference.zig").Factor;
@@ -49,6 +50,7 @@ pub fn save(model: *Model, io: std.Io, dir: std.Io.Dir, path: []const u8, replac
     out.hash.final(&digest);
     try out.w.writeAll(&digest);
     try out.w.flush();
+    try cancel.check(.model_publish);
     if (replace) try file.replace(io) else try file.link(io);
 }
 
@@ -91,6 +93,7 @@ pub const Output = struct {
     hash: Sha = Sha.init(.{}),
 
     pub fn bytes(self: *Output, data: []const u8) !void {
+        try cancel.check(.model_write);
         self.hash.update(data);
         try self.w.writeAll(data);
     }
@@ -128,6 +131,7 @@ pub const Input = struct {
     remaining: u64,
 
     pub fn bytes(self: *Input, dest: []u8) !void {
+        try cancel.check(.model_read);
         if (dest.len > self.remaining) return error.CorruptStore;
         try self.r.readSliceAll(dest);
         self.remaining -= dest.len;

@@ -21,6 +21,8 @@ const OpenDs = struct {
     // TYPE= belongs to the cursor and never duplicates file ownership.
     ds: *const Dataset,
     type_override: ?[]const u8 = null,
+    // Keep the binding at OPEN even when another LIBNAME resets the cache.
+    member_dir: ?[]const u8 = null,
     open: bool = true,
     cur: usize = 0, // 1-based current observation; 0 = none fetched yet
     row: ?[]const Value = null,
@@ -57,16 +59,34 @@ const OpenDs = struct {
 };
 
 var g_arena: ?std.heap.ArenaAllocator = null;
-var opens: std.ArrayList(OpenDs) = .empty;
+// SAS numbers DATA step handles and macro handles independently. Reuse
+// closed slots so repeatedly opening a member does not grow the ID table.
+var session_opens: std.ArrayList(OpenDs) = .empty;
+var step_opens: std.ArrayList(OpenDs) = .empty;
+var opens = &session_opens;
+
+pub fn beginDataStep() void {
+    std.debug.assert(opens == &session_opens);
+    opens = &step_opens;
+}
+
+pub fn endDataStep() void {
+    for (step_opens.items) |*o| if (o.open) o.release();
+    step_opens.clearRetainingCapacity();
+    opens = &session_opens;
+}
+
 var bound: ?*Library = null;
 
 /// Drop all handles from a prior run (taste #12) — open dsids point at that
 /// run's (now-freed) Library, the disk-load cache at this module's arena.
 pub fn resetPerRun() void {
-    for (opens.items) |*o| if (o.open) o.release();
+    endDataStep();
+    for (session_opens.items) |*o| if (o.open) o.release();
     if (g_arena) |*ar| ar.deinit();
     g_arena = null;
-    opens = .empty;
+    session_opens = .empty;
+    step_opens = .empty;
     disk_loaded = .empty;
     bound = null;
     librefs = &.{};
@@ -84,9 +104,33 @@ pub fn bind(lib: *Library) void {
 }
 
 /// True if any open SCL cursor (`OPEN(...)`) currently references `ds`.
-/// Used by `Library.releaseDataset` to defer freeing until session end.
+/// Used by Library.releaseDataset to pin the member across eviction.
 pub fn isOpen(ds: *const Dataset) bool {
-    for (opens.items) |o| if (o.open and o.ds == ds) return true;
+    for (session_opens.items) |o| if (o.open and o.ds == ds) return true;
+    for (step_opens.items) |o| if (o.open and o.ds == ds) return true;
+    return false;
+}
+
+pub fn sameDirectory(io: std.Io, lhs: []const u8, rhs: []const u8) bool {
+    if (std.mem.eql(u8, lhs, rhs)) return true;
+    var a: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    const n = cwd.realPathFile(io, lhs, &a) catch return false;
+    const m = cwd.realPathFile(io, rhs, &b) catch return false;
+    return std.mem.eql(u8, a[0..n], b[0..m]);
+}
+
+/// SAS macro OPEN takes a member lock independent of the libref spelling.
+/// Internal file readers do not participate in this language-level lock.
+pub fn permanentInUse(io: std.Io, dir: []const u8, member: []const u8) bool {
+    for (session_opens.items) |o| {
+        if (!o.open) continue;
+        const path = o.member_dir orelse continue;
+        const name = o.ds.name;
+        const leaf = if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| name[d + 1 ..] else name;
+        if (eqi(leaf, member) and sameDirectory(io, path, dir)) return true;
+    }
     return false;
 }
 
@@ -217,8 +261,11 @@ fn loadFromDisk(name: []const u8) ?*Dataset {
 fn find(name: []const u8) ?*Dataset {
     const lib = bound orelse return null;
     if (lib.peek(name)) |ds| return ds; // handles `work.` + one-level names
-    // fall back to the bare member (after any libref) for other librefs
-    if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| return lib.peek(name[d + 1 ..]);
+    // A bound permanent member must never resolve to its WORK namesake.
+    if (std.mem.lastIndexOfScalar(u8, name, '.')) |d| {
+        if (librefDir(name[0..d]) != null) return null;
+        return lib.peek(name[d + 1 ..]);
+    }
     return null;
 }
 
@@ -282,7 +329,15 @@ pub fn open(name: []const u8) f64 {
     if (bound) |lib| if (lib.encryptedMember(member) != null) return 0;
     const ds = find(member) orelse loadFromDisk(member) orelse return 0;
     const kind = if (override) |ov| std.ascii.allocUpperString(arena(), ov.type_name) catch return 0 else null;
-    opens.append(arena(), .{ .ds = ds, .type_override = kind }) catch return 0;
+    const nm = std.mem.trim(u8, member, " ");
+    const dir = if (std.mem.indexOfScalar(u8, nm, '.')) |dot| librefDir(nm[0..dot]) else null;
+    const cursor = OpenDs{ .ds = ds, .type_override = kind, .member_dir = dir };
+    for (opens.items, 0..) |*o, i| {
+        if (o.open) continue;
+        o.* = cursor;
+        return @floatFromInt(i + 1);
+    }
+    opens.append(arena(), cursor) catch return 0;
     return @floatFromInt(opens.items.len);
 }
 
@@ -322,9 +377,15 @@ fn typeOverride(name: []const u8) ?TypeOverride {
     return .{ .member = std.mem.trim(u8, name[0..lp], " "), .type_name = v };
 }
 
-/// CLOSE(dsid): 0 on success (the id is retired), a non-zero SAS-ish error else.
+// A positive integral id can belong to another scope or a closed cursor.
+// Preserve the invalid-argument result for missing and malformed numbers.
+fn invalidId(id: f64) f64 {
+    return if (id >= 1 and id <= std.math.maxInt(i32) and id == @trunc(id)) 70021 else -1;
+}
+
+/// CLOSE(dsid): SAS 9.4 M9 returns 70021 when an id is already retired.
 pub fn close(dsid: f64) f64 {
-    const o = entry(dsid) orelse return -1;
+    const o = entry(dsid) orelse return invalidId(dsid);
     o.release();
     return 0;
 }
@@ -339,9 +400,33 @@ pub fn attrn(dsid: f64, attr: []const u8) f64 {
     return miss;
 }
 
-/// ATTRC(dsid, attr): a character attribute — currently MEMNAME (the table name).
+/// SORTEDBY is assembled in the caller's arena, never in the pinned member.
+pub fn attrcOwned(a: std.mem.Allocator, dsid: f64, attr: []const u8) ![]const u8 {
+    if (!eqi(attr, "SORTEDBY")) return a.dupe(u8, attrc(dsid, attr));
+    const o = entry(dsid) orelse return "";
+    const keys = o.ds.sorted_by orelse return "";
+    var result: std.ArrayList(u8) = .empty;
+    for (keys) |key| {
+        const ci = o.ds.indexOf(key.name) orelse break;
+        if (result.items.len > 0) try result.append(a, ' ');
+        if (key.desc) try result.appendSlice(a, "DESCENDING ");
+        try result.appendSlice(a, o.ds.columns.items[ci].name);
+    }
+    return result.items;
+}
+
+/// ATTRC values borrowed from the open dataset.
 pub fn attrc(dsid: f64, attr: []const u8) []const u8 {
     const o = entry(dsid) orelse return "";
+    if (eqi(attr, "ENCODING")) {
+        const id = o.ds.encoding orelse return "Default";
+        return switch (id) {
+            Dataset.session_encoding => "utf-8 Unicode (UTF-8)",
+            29 => "latin1 Western (ISO)",
+            62 => "wlatin1 Western (Windows)",
+            else => "",
+        };
+    }
     if (eqi(attr, "MEMNAME")) return o.ds.name;
     // STAT-DATASET-001: the data set TYPE= attribute, blank for an ordinary set (SAS).
     if (eqi(attr, "TYPE")) return o.type_override orelse o.ds.ds_type orelse "";
@@ -398,7 +483,7 @@ pub fn copyLinked(dsid: f64, pdv: *Pdv, links: []const SetLink) !void {
 /// FETCH(dsid): read the next observation into the current row. 0 on success,
 /// -1 at end of file.
 pub fn fetch(dsid: f64) f64 {
-    const o = entry(dsid) orelse return -1;
+    const o = entry(dsid) orelse return invalidId(dsid);
     if (o.cur >= o.ds.rowCount()) {
         o.row = null;
         return -1;
@@ -409,15 +494,15 @@ pub fn fetch(dsid: f64) f64 {
 /// FETCHOBS(dsid, n): read the n-th (1-based) observation. 0 on success, -1 if
 /// the observation number is out of range.
 pub fn fetchobs(dsid: f64, n: f64) f64 {
-    const o = entry(dsid) orelse return -1;
+    const o = entry(dsid) orelse return invalidId(dsid);
     const i = idx(n, o.ds.rowCount()) orelse return -1;
     return o.position(i);
 }
 
-/// CUROBS(dsid): the observation number of the current row, 0 if none is fetched.
+/// CUROBS(dsid) is missing before FETCH, after REWIND and at EOF.
 pub fn curobs(dsid: f64) f64 {
-    const o = entry(dsid) orelse return 0;
-    return if (o.row == null) 0 else @floatFromInt(o.cur);
+    const o = entry(dsid) orelse return miss;
+    return if (o.row == null) miss else @floatFromInt(o.cur);
 }
 
 /// GETVARN(dsid, n): the n-th variable of the current row as a number (missing if
@@ -488,12 +573,11 @@ pub fn varinfmt(dsid: f64, n: f64) []const u8 {
     return c.informat orelse "";
 }
 
-/// VARLEN(dsid, n): the n-th variable's storage length — 8 for a numeric, and the
-/// widest stored value for a character (the model keeps no declared length).
+/// Declared byte width, falling back to the widest stored string for legacy columns.
 pub fn varlen(dsid: f64, n: f64) f64 {
     const c = col(dsid, n) orelse return miss;
+    if (c.len) |l| return @floatFromInt(l);
     if (c.type == .num) return 8;
-    if (c.len) |l| return @floatFromInt(l); // declared LENGTH width (BUG-sclmeta)
     const o = entry(dsid).?;
     const ci: usize = @intFromFloat(n);
     var w: usize = 1;
@@ -532,7 +616,7 @@ pub fn point(dsid: f64, marker: f64) f64 {
 
 /// REWIND(dsid): reposition before the first observation (next fetch reads obs 1).
 pub fn rewind(dsid: f64) f64 {
-    const o = entry(dsid) orelse return -1;
+    const o = entry(dsid) orelse return invalidId(dsid);
     o.cur = 0;
     o.row = null;
     return 0;
@@ -671,7 +755,7 @@ test "SCL engine: open/exist/attrn/varnum/fetch/getvar/curobs/fetchobs/close" {
     try t.expectEqual(@as(f64, 0), varnum(id, "missing"));
 
     // no row fetched yet → CUROBS 0, GETVAR* empty/missing
-    try t.expectEqual(@as(f64, 0), curobs(id));
+    try t.expect(std.math.isNan(curobs(id)));
     try t.expect(std.math.isNan(getvarn(id, 2)));
 
     // FETCH the first row → read a char and a numeric variable
@@ -688,7 +772,7 @@ test "SCL engine: open/exist/attrn/varnum/fetch/getvar/curobs/fetchobs/close" {
 
     // past the end → -1, current row cleared
     try t.expectEqual(@as(f64, -1), fetch(id));
-    try t.expectEqual(@as(f64, 0), curobs(id));
+    try t.expect(std.math.isNan(curobs(id)));
 
     // FETCHOBS jumps to a specific observation
     try t.expectEqual(@as(f64, 0), fetchobs(id, 1));
@@ -717,7 +801,7 @@ test "SCL engine: open/exist/attrn/varnum/fetch/getvar/curobs/fetchobs/close" {
     // CLOSE retires the id; a closed id no longer resolves
     try t.expectEqual(@as(f64, 0), close(id));
     try t.expect(std.math.isNan(attrn(id, "NOBS"))); // closed → missing
-    try t.expectEqual(@as(f64, -1), fetch(id)); // closed → EOF
+    try t.expectEqual(@as(f64, 70021), fetch(id)); // a closed handle is distinct from EOF
 }
 
 test "GAP-opendisk: OPEN lazy-loads a disk-only member into the dsfns arena, not the Library" {
@@ -778,4 +862,73 @@ test "STAT-DATASET-001: OPEN member(TYPE=name) overrides the type on the dsid on
     try t.expectEqual(@as(f64, 0), open("nope(type=cov)"));
     try t.expect(typeOverride("raw(type=1x)") == null); // not a SAS name
     try t.expect(typeOverride("raw(where=(x>1))") == null);
+}
+
+test "engine resource two cursors pin the exact WORK descriptor through replacement and eviction" {
+    const work = @import("engine/work.zig");
+    const batch = @import("engine/batch.zig");
+    const ct = @import("engine/column_table.zig");
+    const Budget = @import("engine/budget.zig").Budget;
+    var ga = std.heap.ArenaAllocator.init(t.allocator);
+    defer ga.deinit();
+    var lib = Library.init(ga.allocator());
+    defer lib.deinit();
+    resetPerRun();
+    bind(&lib);
+    defer resetPerRun();
+
+    var budget = Budget{ .parent = t.allocator, .limit = 128 };
+    var spool = work.Spool{};
+    try spool.init(&budget, t.io, 8);
+    defer spool.deinit();
+    for ([_]f64{ 11, 22, 33 }) |x| ct.writeF64(try spool.reserve(), x);
+    const old = try Dataset.createOwned(t.allocator, "src");
+    try lib.put("src", old);
+    _ = try old.addColumn("x", .num);
+    try spool.install(old);
+    try t.expect(old.work_file != null);
+    const p = batch.Projection{ .columns = &.{0}, .schema = &.{ct.ColSpec.num("x")} };
+    try t.expectError(error.SchemaMismatch, batch.Scan.open(&budget, .{ .memory = old }, p, .all, 1));
+    try t.expectError(error.SchemaMismatch, batch.Scan.open(&budget, .{ .work = old }, .{ .columns = &.{1}, .schema = p.schema }, .all, 1));
+
+    const a = open("work.src");
+    const b = open("src");
+    try t.expect(a > 0 and b != a and b > 0);
+    try t.expect(std.math.isNan(curobs(a)));
+    try t.expectEqual(0, fetch(a));
+    try t.expectEqual(0, fetchobs(b, 2));
+    try t.expectEqual(11, getvarn(a, 1));
+    try t.expectEqual(22, getvarn(b, 1));
+    try t.expectEqual(0, fetchobs(a, 3));
+    try t.expectEqual(-1, fetch(a));
+    try t.expect(std.math.isNan(curobs(a)) and std.math.isNan(getvarn(a, 1)));
+    try t.expectEqual(0, rewind(a));
+    try t.expect(std.math.isNan(curobs(a)));
+    try t.expectEqual(0, fetch(a));
+    try t.expectEqual(11, getvarn(a, 1));
+
+    // Exercise internal catalog operations independently of DATA output locks.
+    lib.beginStep();
+    const fresh = try Dataset.createOwned(t.allocator, "src");
+    try lib.putInput("src", fresh);
+    _ = try fresh.addColumn("x", .num);
+    try fresh.appendRow(&.{.{ .num = 99 }});
+    lib.endStep();
+    try t.expectEqual(1, lib.deferred_frees.items.len);
+    const c = open("src");
+    try t.expectEqual(0, fetch(c));
+    try t.expectEqual(99, getvarn(c, 1));
+    try t.expectEqual(0, close(c));
+    try t.expectEqual(0, close(a));
+    try t.expectEqual(70021, close(a));
+    lib.removeAt(0);
+    lib.endStep();
+    try t.expectEqual(0, open("src"));
+    try t.expectEqual(1, lib.deferred_frees.items.len);
+    try t.expectEqual(2, curobs(b));
+    try t.expectEqual(0, fetch(b));
+    try t.expectEqual(33, getvarn(b, 1));
+    try t.expectEqual(0, close(b));
+    lib.endStep();
+    try t.expectEqual(0, lib.deferred_frees.items.len);
 }

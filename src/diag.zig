@@ -97,6 +97,9 @@ pub const Diagnostics = struct {
     os_command_declined: bool = false,
     /// How many entries `takePending` has already handed to the log.
     taken: usize = 0,
+    /// Native CLI only. Keep semantic diagnostics in the list for step
+    /// marks and status checks. Completed PUT bytes need no list entry.
+    delivery: ?*@import("engine/delivery.zig").Delivery = null,
     /// The running DATA step's PUT-to-log buffer, and how much of it is already
     /// in `list`. Finished lines move over before anything else is recorded, so
     /// PUT text and messages keep the order they happened in.
@@ -223,7 +226,32 @@ pub const Diagnostics = struct {
         const buf = self.put_log orelse return;
         defer self.put_log = null;
         try self.drainPut();
-        if (buf.items.len > self.put_done) try self.appendPlain(buf.items[self.put_done..]);
+        if (buf.items.len > self.put_done) try self.putText(buf.items[self.put_done..]);
+    }
+
+    fn putText(self: *Diagnostics, text: []const u8) error{OutOfMemory}!void {
+        const output = self.delivery orelse return self.appendPlain(text);
+        const pending = if (self.taken < self.list.items.len) try self.renderFrom(self.taken) else "";
+        self.taken = self.list.items.len;
+        // Traces and some format errors still write directly to stderr.
+        // If this batch crosses a window, finish the last record before
+        // returning control so they cannot split a PUT line in two.
+        const full = pending.len + text.len + 1 >= output.log.buffer.len - output.log.used;
+        output.log.write(pending);
+        output.log.write(text);
+        output.log.write("\n");
+        if (full) output.log.checkpoint();
+    }
+
+    /// Called only with a complete record. A diagnostic or macro may
+    /// already have consumed the prefix of this same buffer.
+    pub fn releaseLines(self: *Diagnostics, buf: *std.ArrayList(u8)) Error!void {
+        const output = self.delivery orelse return;
+        std.debug.assert(self.put_log == buf and buf.getLast() == '\n');
+        try self.drainPut();
+        buf.clearRetainingCapacity();
+        self.put_done = 0;
+        if (output.log.failure != null) return error.ExecError;
     }
 
     /// Record the PUT lines finished since the last call.
@@ -231,7 +259,7 @@ pub const Diagnostics = struct {
         const buf = self.put_log orelse return;
         const nl = std.mem.lastIndexOfScalar(u8, buf.items, '\n') orelse return;
         if (nl < self.put_done) return;
-        try self.appendPlain(buf.items[self.put_done..nl]);
+        try self.putText(buf.items[self.put_done..nl]);
         self.put_done = nl + 1;
     }
 

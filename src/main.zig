@@ -23,6 +23,7 @@
 const std = @import("std");
 const Io = std.Io;
 const sas = @import("sas");
+const cancel = sas.engine.cancel;
 const build_options = @import("build_options"); // build.zig: `-Dversion=` / git describe / "dev" (GH#10)
 
 const Token = sas.lexer.Token;
@@ -32,6 +33,7 @@ const means_plan = @import("means_plan.zig");
 const sql_plan = @import("sql_plan.zig");
 var trace_plan: bool = false;
 var require_engine: bool = false;
+var trace_resources: bool = false;
 const stream_step = @import("engine/stream_step.zig");
 var trace_step: bool = false;
 var trace_sort: bool = false;
@@ -39,6 +41,7 @@ var trace_sort: bool = false;
 pub fn main(init: std.process.Init) !void {
     trace_plan = std.mem.eql(u8, init.environ_map.get("OPENSAS_PLAN") orelse "", "1");
     require_engine = std.mem.eql(u8, init.environ_map.get("OPENSAS_REQUIRE_ENGINE") orelse "", "1");
+    trace_resources = std.mem.eql(u8, init.environ_map.get("OPENSAS_RESOURCES") orelse "", "1");
     sas.engine.dataset_sort.trace_plan = trace_plan;
     sas.engine.work.trace = trace_plan;
     trace_step = std.mem.eql(u8, init.environ_map.get("OPENSAS_STEP_STATS") orelse "", "1");
@@ -100,25 +103,36 @@ pub fn main(init: std.process.Init) !void {
 
     var diags = sas.diag.Diagnostics.init(a);
     var out: std.ArrayList(u8) = .empty;
-    interpretNative(a, &out, &diags, src, io, graphics_dir) catch |e| {
+    var counters = sas.engine.resources.Counters{};
+    if (trace_resources) sas.engine.resources.active = &counters;
+    var delivery = sas.engine.delivery.Delivery.init(io, &out);
+    diags.delivery = &delivery;
+    runCli(a, &out, &diags, src, io, graphics_dir) catch |e| {
         // A propagated lex/parse/exec error already recorded a located diagnostic
         // via diags.fail() — render() below prints `ERROR(Ln): …`. Only emit the
         // bare error-name line when NO diagnostic carries the detail (e.g.
         // OutOfMemory), so we don't duplicate a location-less `ERROR: LexError`
         // above the real one (DIAG-lexloc). exit(1) still fires below via
         // diags.hasErrors().
-        if (!diags.hasErrors()) failLoud("{t}", .{e});
+        if (!diags.hasErrors() and !delivery.failed())
+            failLoud("{t}", .{e});
     };
 
-    // stdout carries the listing; the log (PUT lines, NOTEs and messages) goes
-    // to stderr, as SAS -stdio splits them (D-037).
-    var buf: [4096]u8 = undefined;
-    var fw = stdoutWriter(io, &buf);
-    const w = &fw.interface;
-    try w.writeAll(out.items);
-    try w.flush();
-
-    std.debug.print("{s}", .{try diags.takePending()}); // what no %PUT line flushed
+    const remaining = diags.takePending() catch |err| {
+        delivery.finish();
+        return err;
+    };
+    delivery.log.write(remaining);
+    delivery.finish();
+    if (trace_resources) {
+        sas.engine.resources.active = null;
+        counters.report();
+    }
+    const failure: ?anyerror = if (delivery.listing.failure != null) delivery.listing.failure else delivery.log.failure;
+    if (failure) |err| {
+        std.debug.print("ERROR: Cannot write {s} ({t})\n", .{ if (delivery.listing.failure != null) "listing" else "log", err });
+        std.process.exit(1);
+    }
 
     const rc = processExitCode(&diags);
     if (rc != 0) std.process.exit(rc);
@@ -203,6 +217,40 @@ fn userErr(diags: *sas.diag.Diagnostics, comptime fmt: []const u8, args: anytype
 
 /// Native CLI graphics sessions are scoped to one interpretation. The bare
 /// `interpret` path (unit tests / corpus) keeps its numerical-consumer contract.
+// Only the command-line driver owns the signal disposition. An embedded
+// caller can bind a token itself without changing any process-wide state.
+const Interrupt = struct {
+    var token = cancel.Token{};
+
+    fn request(_: std.posix.SIG) callconv(.c) void {
+        token.request();
+    }
+};
+
+fn runCli(a: std.mem.Allocator, out: *std.ArrayList(u8), d: *sas.diag.Diagnostics, src: []const u8, io: Io, graphics_dir: ?[]const u8) !void {
+    switch (@import("builtin").os.tag) {
+        .macos, .linux => {
+            const posix = std.posix;
+            var previous: posix.Sigaction = undefined;
+            posix.sigaction(.INT, null, &previous);
+            if (previous.handler.handler == posix.SIG.IGN)
+                return interpretNative(a, out, d, src, io, graphics_dir);
+            const saved = cancel.bind(&Interrupt.token);
+            defer _ = cancel.bind(saved);
+            // A second interrupt remains an emergency hard stop.
+            const act = posix.Sigaction{
+                .handler = .{ .handler = Interrupt.request },
+                .mask = posix.sigemptyset(),
+                .flags = posix.SA.RESETHAND,
+            };
+            posix.sigaction(.INT, &act, null);
+            defer posix.sigaction(.INT, &previous, null);
+            return interpretNative(a, out, d, src, io, graphics_dir);
+        },
+        else => return interpretNative(a, out, d, src, io, graphics_dir),
+    }
+}
+
 fn interpretNative(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag.Diagnostics, src: []const u8, io: Io, graphics_dir: ?[]const u8) !void {
     var graphics = sas.proc.native_graphics.Session{ .arena = a, .io = io, .diags = diags, .cli_dir = graphics_dir, .listing = &ods_listing };
     native_graphics_session = &graphics;
@@ -264,6 +312,7 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     lib.diags = diags; // GH#15: so a read-only-libref output access reports LOUD
     sas.functions.bindLibrary(&lib); // BUG-sclbind: give SCL fns the live Library
     defer lib.deinit();
+    defer sas.dsfns.resetPerRun();
     defer lib.wipeOutputIntents();
 
     // One up-front expand (throwaway diags, discarded output) purely to discover
@@ -361,10 +410,18 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
         var mit = lib.macro_vars.iterator();
         while (mit.next()) |e| try session.seedVar(e.key_ptr.*, e.value_ptr.*);
 
+        try cancel.checkpoint(.step, diags);
         const remainder = try session.expandExec(chunk, &ctx, interleaveStep);
+        // A cancelled step can return through the macro callback, whose
+        // error set only admits allocation failures. Never run its tail.
+        if (cancel.pending()) {
+            if (diags.hasStepErrors()) return error.ExecError;
+            return cancel.report(diags);
+        }
         try runExpanded(&ctx, remainder);
         chunk_line += std.mem.count(u8, chunk, "\n");
     }
+    try cancel.checkpoint(.step, diags);
     // STAT-PLAN-004: a PROC PLAN left open at the end of the program.
     try sas.plan.finish(diags);
 
@@ -515,6 +572,7 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
     }
     const segs = try segments(a, toks, ctx.diags);
     for (segs) |seg| {
+        try cancel.checkpoint(.step, ctx.diags);
         if (seg.global) {
             // NOTE-globalstmtunresolved: a top-level global statement never
             // passes bindStepVars (that is the step path), so discharge the
@@ -601,9 +659,18 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
             // is the run-time value (SYMGET, the next chunk's macro text); the
             // step's own macro text was reset by macro.zig's process().
             try ctx.lib.setMacroVar("sysinfo", "0");
+            const whole = toks[seg.start..seg.end];
+            const run_cancel = endsRunCancel(whole);
+            if (run_cancel and (eqi(whole[0].text, "data") or !eqi(whole[1].text, "sql"))) {
+                try cancelBeforeRun(ctx, whole);
+                try ctx.session.stepEnded(1);
+                continue;
+            }
+            // SQL statements execute immediately. RUN CANCEL cannot undo them.
+            const program = if (run_cancel) whole[0 .. whole.len - 3] else whole;
             const step_mark = ctx.diags.count();
-            defer ctx.session.stepEnded(stepCode(ctx.diags, step_mark, toks[seg.start..seg.end])) catch {};
-            const bound_toks = try sas.macro.bindStepVars(a, toks[seg.start..seg.end], &ctx.lib.macro_vars, ctx.diags);
+            defer ctx.session.stepEnded(stepCode(ctx.diags, step_mark, program)) catch {};
+            const bound_toks = try sas.macro.bindStepVars(a, program, &ctx.lib.macro_vars, ctx.diags);
             const step_toks = try sas.parser.mergeWhereAugments(a, bound_toks, ctx.diags) orelse {
                 try ctx.diags.note(0, step_halt_note, .{});
                 continue;
@@ -659,10 +726,119 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
     while (mit.next()) |e| try ctx.session.seedVar(e.key_ptr.*, e.value_ptr.*);
 }
 
+// Check the current member, not a retired descriptor with the same name.
+// An active OPEN prevents a DATA writer from replacing its input in SAS.
+fn checkDataOutput(lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, name: []const u8, line: usize) sas.diag.Error!void {
+    if (!sas.exec.Library.isWork(name) or eqi(name, "_null_")) return;
+    const ds = lib.peek(name) orelse return;
+    if (sas.dsfns.isOpen(ds)) try diags.report(.err, line, "Cannot open WORK.{s} for output access because it is in use", .{streamStripWork(name)});
+}
+
+fn checkPermanentOutput(lib: *sas.exec.Library, diags: *sas.diag.Diagnostics, io: Io, refs: []const Libref, name: []const u8, line: usize, sql: bool) sas.diag.Error!void {
+    const dst = splitTwoLevel(refs, name) orelse return;
+    if (!sas.dsfns.permanentInUse(io, dst.lr.dir, dst.ds)) return;
+    if (sql) {
+        try lib.setMacroVar("sqlrc", "24");
+        try lib.setMacroVar("sqlobs", "0");
+    }
+    try diags.report(.err, line, "Cannot open {s} for output access because it is in use", .{name});
+}
+
+/// Check before either execution route can read an input or stage a write.
+fn checkProcOutput(ctx: *StepCtx, io: Io, toks: []const Token) sas.diag.Error!void {
+    if (toks.len < 3 or !eqi(toks[0].text, "proc")) return;
+    const sql = eqi(toks[1].text, "sql");
+    const sort = eqi(toks[1].text, "sort");
+    if (!sql and !sort and !eqi(toks[1].text, "means") and !eqi(toks[1].text, "summary")) return;
+    var i: usize = 2;
+    while (i + 2 < toks.len) {
+        if (toks[i].tag == .lparen) {
+            _ = skipParens(toks, &i);
+            continue;
+        }
+        if (sort and toks[i].tag == .semicolon) break;
+        const output = if (sql)
+            toks[i - 1].tag == .semicolon and eqi(toks[i].text, "create") and eqi(toks[i + 1].text, "table")
+        else
+            eqi(toks[i].text, "out") and toks[i + 1].tag == .eq;
+        if (output and toks[i + 2].tag == .name) {
+            const target = toks[i + 2];
+            try checkPermanentOutput(ctx.lib, ctx.diags, io, ctx.librefs.items, target.text, target.line, sql);
+            if (sort or ctx.diags.hasStepErrors()) return;
+        }
+        i += 1;
+    }
+    if (sort) {
+        if (sortInPlaceTarget(toks)) |name| try checkPermanentOutput(ctx.lib, ctx.diags, io, ctx.librefs.items, name, toks[1].line, false);
+    }
+}
+
+fn endsRunCancel(toks: []const Token) bool {
+    const n = toks.len;
+    return n >= 5 and toks[n - 4].tag == .semicolon and toks[n - 3].tag == .name and
+        eqi(toks[n - 3].text, "run") and toks[n - 2].tag == .name and
+        eqi(toks[n - 2].text, "cancel") and toks[n - 1].tag == .semicolon;
+}
+
+// RUN CANCEL is a source statement. It skips this step without requesting
+// interruption of the submission. SAS still opens some PROC outputs.
+fn cancelBeforeRun(ctx: *StepCtx, toks: []const Token) sas.diag.Error!void {
+    if (eqi(toks[0].text, "data"))
+        return ctx.diags.warn(0, "DATA step not executed at user's request.", .{});
+    try ctx.diags.warn(0, "The procedure was not executed at the user's request.", .{});
+    const sort = eqi(toks[1].text, "sort");
+    if (!sort and !eqi(toks[1].text, "means") and !eqi(toks[1].text, "summary")) return;
+    try ctx.lib.setMacroVar("sysnobs", "-1");
+    var i: usize = 2;
+    var output_stmt = sort;
+    while (i + 2 < toks.len) {
+        if (toks[i].tag == .lparen) {
+            _ = skipParens(toks, &i);
+            continue;
+        }
+        if (toks[i].tag == .semicolon) {
+            if (sort) break;
+            output_stmt = toks[i + 1].tag == .name and eqi(toks[i + 1].text, "output");
+        }
+        if (output_stmt and toks[i].tag == .name and eqi(toks[i].text, "out") and
+            toks[i + 1].tag == .eq and toks[i + 2].tag == .name)
+        {
+            i += 2;
+            const name = try dataName(ctx.a, toks, &i);
+            if (ctx.lib.peek(name) != null or sas.dsfns.onDisk(name)) {
+                try ctx.diags.warn(0, "Data set {s} was not replaced because new file is incomplete.", .{name});
+            } else if (workMember(ctx, name)) {
+                const empty = try ctx.a.create(sas.dataset.Dataset);
+                empty.* = sas.dataset.Dataset.init(ctx.a, name);
+                try ctx.lib.putInput(name, empty);
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
 fn runBoundStep(ctx: *StepCtx, step_toks: []const Token) sas.diag.Error!void {
     const a = ctx.a;
+    try cancel.checkpoint(.step, ctx.diags);
+    defer if (sas.engine.resources.active) |c| c.sample(ctx.lib);
+    if (ctx.diags.delivery) |delivery| try delivery.checkpoint(false);
+    const data = step_toks.len > 0 and eqi(step_toks[0].text, "data");
+    if (data) sas.dsfns.beginDataStep();
+    defer if (data) sas.dsfns.endDataStep();
+    if (data and step_toks.len > 1 and step_toks[1].tag == .name) {
+        var pos: usize = 1;
+        const name = try dataName(a, step_toks, &pos);
+        try checkDataOutput(ctx.lib, ctx.diags, name, step_toks[1].line);
+        if (ctx.io) |io| try checkPermanentOutput(ctx.lib, ctx.diags, io, ctx.librefs.items, name, step_toks[1].line, false);
+        if (ctx.diags.hasStepErrors()) return;
+    }
     var streamed = false;
     if (ctx.io) |iov| {
+        if (!data) {
+            try checkProcOutput(ctx, iov, step_toks);
+            if (ctx.diags.hasStepErrors()) return;
+        }
         streamed = try tryEngine(ctx, step_toks, iov);
         if (!streamed) {
             const load_toks = try coalesceLibrefs(a, step_toks, ctx.librefs.items);
@@ -749,6 +925,9 @@ fn interleaveStep(ctx_ptr: *anyopaque, text: []const u8) std.mem.Allocator.Error
         // so a SELECT of a non-existent column silently skipped the proc and exited
         // 0. If nothing was recorded, surface the error loudly so it can't hide.
         else => if (!ctx.diags.hasErrors()) {
+            // A failed destination is reported exactly once by main, after
+            // closing spills. Do not misclassify it as an interpreter gap.
+            if (ctx.diags.delivery) |output| if (output.failed()) return;
             // GAP-gapsexitingone §5d: an error with NO diagnostic is OUR defect,
             // never the user's — the CLI surface of this same invariant
             // (runFile's `failLoud("{t}")`, audit §2 row 67) already exits 2, and
@@ -1488,6 +1667,7 @@ fn streamCloneMetadata(a: std.mem.Allocator, src: *const sas.dataset.Dataset, na
     ds.* = sas.dataset.Dataset.init(a, try a.dupe(u8, name));
     ds.label = if (src.label) |l| try a.dupe(u8, l) else null;
     ds.ds_type = if (src.ds_type) |t| try a.dupe(u8, t) else null;
+    ds.encoding = src.encoding;
     ds.crdate = src.crdate;
     ds.modate = src.modate;
     ds.sortseq_linguistic = src.sortseq_linguistic;
@@ -1551,6 +1731,7 @@ fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
         break :blk if (sorted) .executed else .ineligible_sort;
     } else if (eqi(toks[1].text, "means") or eqi(toks[1].text, "summary") or eqi(toks[1].text, "sql"))
         runTablePlan(ctx, toks, io, &budget) catch |err| {
+            if (err == error.QueryCanceled) return cancel.report(ctx.diags);
             if (err == error.ExecError and ctx.diags.hasStepErrors()) return error.ExecError;
             if (err == error.OutOfMemory and !budget.exceeded) return error.OutOfMemory;
             if (err == error.OutOfMemory or err == error.OutOfBufferMemory or err == error.MemoryBudgetTooSmall)
@@ -1561,6 +1742,7 @@ fn tryEngine(ctx: *StepCtx, toks: []const Token, io: Io) sas.diag.Error!bool {
         .unsupported_procedure;
     if (decision == .executed or ctx.diags.hasStepErrors()) return true;
 
+    try cancel.checkpoint(.step, ctx.diags);
     // Discard only speculative notes and warnings. Ordinary execution
     // diagnoses its own program once, and strict runs never load it.
     ctx.diags.list.shrinkRetainingCapacity(mark);
@@ -1595,24 +1777,63 @@ fn workMember(ctx: *StepCtx, name: []const u8) bool {
         findLibref(ctx.librefs.items, "work") == null;
 }
 
-fn engineTarget(ctx: *StepCtx, a: std.mem.Allocator, io: Io, name: []const u8, spool: *Spool) !?Target {
+const TargetUse = enum { table, sort, sort_in_place };
+
+/// Resolve aliases before any input is consumed. Only clean disk caches may
+/// be evicted. A session-owned table still needs the ordinary write-back path.
+fn engineTarget(ctx: *StepCtx, a: std.mem.Allocator, io: Io, name: []const u8, spool: *Spool, budget: *sas.engine.Budget, use: TargetUse) !?Target {
     if (ctx.lib.readonlyOut(name) or ctx.lib.invalidOut(name) or ctx.damaged.contains(name) or ctx.lib.encryptedMember(name) != null) return null;
     if (workMember(ctx, name)) return .{ .work = spool };
-    if (ctx.lib.peek(name) != null) return null;
     const dst = splitTwoLevel(ctx.librefs.items, name) orelse return null;
     if (eqi(dst.lr.name, "work") or sas.io.endsWithIgnoreCase(dst.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(dst.lr.dir, ".xpt")) return null;
+    Io.Dir.cwd().access(io, dst.lr.dir, .{}) catch return null;
+    var aliases: std.ArrayList([]const u8) = .empty;
+    for (ctx.librefs.items) |lr| {
+        if (!sas.dsfns.sameDirectory(io, lr.dir, dst.lr.dir)) continue;
+        if (eqi(lr.name, "work")) return null;
+        const alias = try std.fmt.allocPrint(a, "{s}.{s}", .{ lr.name, dst.ds });
+        const key = try std.ascii.allocLowerString(a, alias);
+        if (ctx.lib.output_intents.contains(key) or ctx.lib.encryptedMember(alias) != null or ctx.damaged.contains(alias)) return null;
+        if (ctx.lib.peek(alias)) |ds| {
+            if (!ds.read_only_loaded or ds.write_blocked) return null;
+        }
+        try aliases.append(a, alias);
+    }
     const files = try resolveMember(a, io, ctx.diags, dst.lr.dir, dst.ds);
-    if (files.input() != null or files.existing(sas.io.label_ext) != null) return null;
-    return .{ .native = try files.output(a, ".sas7bdat") };
+    // D-005 leaves XPORT to the ordinary transport writer. SORT also
+    // supports converting a CSV-only member to a native output.
+    if (files.existing(".xpt") != null) return null;
+    if (use == .table and files.existing(".sas7bdat") == null and
+        (files.existing(".csv") != null or files.existing(sas.io.label_ext) != null)) return null;
+    const expected = sas.engine.member_files.Snapshot.capture(io, &files) catch |err|
+        return ctx.diags.fail(error.ExecError, 0, "Cannot replace member {s} ({t}).", .{ name, err });
+    if (expected.native) |old| {
+        // In-place SORT opens this same file immediately below in the
+        // caller. For other outputs check the old layout under MEMSIZE.
+        if (use != .sort_in_place) {
+            sas.sas7bdat.StreamReader.checkReplacement(budget.allocator(), io, old.path, name) catch |err| switch (err) {
+                error.QueryCanceled => return cancel.report(ctx.diags),
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unsupported => return null,
+                error.Damaged, error.NotSas7bdat => return ctx.diags.fail(error.ExecError, 0, "cannot load {s}: the file exists but is damaged or truncated", .{old.path}),
+                else => return ctx.diags.fail(error.ExecError, 0, "Cannot replace member {s} ({t}).", .{ name, err }),
+            };
+        }
+    }
+    return try Target.directory(a, try files.output(a, ".sas7bdat"), expected, aliases.items);
 }
 
 fn publishResult(ctx: *StepCtx, io: Io, a: std.mem.Allocator, target: Target, name: []const u8, meta: *const sas.dataset.Dataset, rows: usize, update_last: bool) sas.diag.Error!void {
-    if (target == .native) return publishStreamed(ctx, io, a, name, meta, rows, update_last);
+    if (target == .native) return publishStreamed(ctx, io, a, target.native.pending.?, name, meta, rows, update_last);
     const spool = target.work;
     const ds = try sas.dataset.Dataset.cloneOwned(ctx.lib.backing.?, meta, name);
     errdefer ds.deinit();
-    spool.install(ds) catch |err| return ctx.diags.fail(error.ExecError, 0, "Cannot finish WORK member {s} ({t})", .{ name, err });
+    spool.install(ds) catch |err| {
+        if (err == error.QueryCanceled) return cancel.report(ctx.diags);
+        return ctx.diags.fail(error.ExecError, 0, "Cannot finish WORK member {s} ({t})", .{ name, err });
+    };
     if (ds.rowCount() != rows) return ctx.diags.fail(error.ExecError, 0, "Incomplete WORK member {s}", .{name});
+    try cancel.checkpoint(.publish, ctx.diags);
     if (update_last) try ctx.lib.put(name, ds) else try ctx.lib.putInput(name, ds);
     spool.report(name);
 }
@@ -1648,6 +1869,7 @@ fn openPlanInput(input: *PlanInput, ctx: *StepCtx, a: std.mem.Allocator, io: Io,
         const files = try resolveMember(a, io, ctx.diags, src.lr.dir, src.ds);
         const path = files.existing(".sas7bdat") orelse return .native_reader;
         input.reader = sas.sas7bdat.StreamReader.open(budget.allocator(), io, path, name) catch |err| switch (err) {
+            error.QueryCanceled => return cancel.report(ctx.diags),
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => return ctx.diags.fail(error.ExecError, line, "cannot load {s}: the file exists but is damaged or truncated", .{path}),
             else => return .native_reader,
@@ -1682,6 +1904,9 @@ const NestedStats = struct {
     shortcuts: usize = 0,
     calls: usize = 0,
     blocks: usize = 0,
+    projections: usize = 0,
+    reused_projections: usize = 0,
+    reused_indexes: usize = 0,
     writes: u64 = 0,
 };
 
@@ -1697,15 +1922,28 @@ const SqlBlock = struct {
     children: []?*SqlBlock = &.{},
     staged: Spool = .{},
     disk: bool = false,
+    // Earlier siblings own sealed output until the parent has finished.
+    reuse: ?usize = null,
+    sealed: ?sas.engine.batch.Source = null,
 
     fn release(self: *SqlBlock) void {
         if (self.prepared_arm) |*prepared| prepared.deinit();
         self.prepared_arm = null;
-        if (self.active) |a| for (self.plan.probes) |*probe| probe.deinit(a);
+        if (self.active) |a| {
+            var i = self.plan.probes.len;
+            while (i > 0) {
+                i -= 1;
+                self.plan.probes[i].deinit(a);
+            }
+        }
         self.active = null;
         for (self.inputs) |*input| input.deinit();
         self.inputs = &.{};
-        for (self.children) |child| if (child) |block| block.deinit();
+        var i = self.children.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.children[i]) |block| block.deinit();
+        }
         self.children = &.{};
     }
 
@@ -1737,6 +1975,7 @@ const SqlBlock = struct {
             };
             self.plan.out = self.compound.?.out;
             self.plan.compound = .{ .op = &self.compound.? };
+            self.linkProjections();
             return null;
         }
         var req = request;
@@ -1811,7 +2050,25 @@ const SqlBlock = struct {
             if (item.informat) |f| col.informat = f;
             if (item.label) |l| col.label = l;
         }
+        self.linkProjections();
         return null;
+    }
+
+    // Compare inputs while both readers are still open. Only leaf SELECTs
+    // can share. No input, projection or sorted index escapes this statement.
+    fn linkProjections(self: *SqlBlock) void {
+        for (self.children, 0..) |child, i| {
+            const block = child orelse continue;
+            if (block.inputs.len != 1 or block.children[0] != null) continue;
+            for (self.children[0..i], 0..) |prior, j| {
+                const owner = prior orelse continue;
+                if (owner.reuse != null or owner.inputs.len != 1 or owner.children[0] != null) continue;
+                if (block.plan.sameProjection(&owner.plan) and sql_plan.sameInput(block.sources[0], owner.sources[0])) {
+                    block.reuse = j;
+                    break;
+                }
+            }
+        }
     }
 
     fn source(self: *SqlBlock) !sas.engine.batch.Source {
@@ -1832,11 +2089,20 @@ const SqlBlock = struct {
         return .{ .staged = .{ .ds = ds, .raw = self.staged.buf[0..self.staged.used], .width = pos, .offsets = offsets } };
     }
 
-    fn stage(self: *SqlBlock, budget: *sas.engine.Budget, io: Io, d: *sas.diag.Diagnostics, nested: *NestedStats) anyerror!void {
+    fn stage(parent: *SqlBlock, self: *SqlBlock, budget: *sas.engine.Budget, io: Io, d: *sas.diag.Diagnostics, nested: *NestedStats) anyerror!*SqlBlock {
+        if (self.reuse) |j| {
+            try cancel.check(.scan);
+            self.release();
+            nested.reused_projections += 1;
+            return parent.children[j].?;
+        }
         const stats = try self.execute(budget, io, d, .{ .work = &self.staged }, nested);
         try self.staged.finishWrites();
+        nested.projections += 1;
+        nested.reused_indexes += stats.join.reused_indexes;
         nested.writes += stats.join.index_write + stats.join.sort_write + stats.staged_bytes + stats.order_write + stats.distinct_write + stats.remerge_write + self.staged.written;
         if (stats.group) |g| nested.writes += g.spill_write;
+        return self;
     }
 
     fn prepare(self: *SqlBlock, budget: *sas.engine.Budget, io: Io, d: *sas.diag.Diagnostics, nested: *NestedStats) anyerror!void {
@@ -1846,8 +2112,8 @@ const SqlBlock = struct {
             for (self.children, &set.arms) |child, *arm| {
                 const block = child.?;
                 if (block.plan.params.items.len == 0) {
-                    try block.stage(budget, io, d, nested);
-                    arm.* = .{ .fixed = &block.staged };
+                    const owner = try self.stage(block, budget, io, d, nested);
+                    arm.* = .{ .fixed = &owner.staged };
                     continue;
                 }
                 try block.prepare(budget, io, d, nested);
@@ -1877,14 +2143,22 @@ const SqlBlock = struct {
                 }
                 continue;
             }
-            try block.stage(budget, io, d, nested);
-            const src = try block.source();
+            const owner = try self.stage(block, budget, io, d, nested);
+            if (owner.sealed == null) owner.sealed = try owner.source();
+            const src = owner.sealed.?;
             if (i < self.sources.len) {
                 self.sources[i] = src;
             } else {
                 const probe = &self.plan.probes[i - self.sources.len];
-                try probe.open(budget, io, src, &self.plan.pdv, d);
-                if (probe.index) |idx| nested.writes += idx.stats.index_write + idx.stats.sort_write;
+                const previous = if (block.reuse) |j|
+                    if (j >= self.sources.len) &self.plan.probes[j - self.sources.len] else null
+                else
+                    null;
+                try probe.open(budget, io, src, &self.plan.pdv, d, previous);
+                if (probe.index) |idx| {
+                    if (idx.shared) nested.reused_indexes += 1;
+                    nested.writes += idx.stats.index_write + idx.stats.sort_write;
+                }
             }
         }
     }
@@ -1913,8 +2187,8 @@ const SqlBlock = struct {
             nested.sets += 1;
             var arms: [2]*Spool = undefined;
             for (self.children, 0..) |child, i| {
-                try child.?.stage(budget, io, d, nested);
-                arms[i] = &child.?.staged;
+                const owner = try self.stage(child.?, budget, io, d, nested);
+                arms[i] = &owner.staged;
             }
             const stats = try compound.execute(budget, io, arms, target);
             self.release();
@@ -1934,12 +2208,13 @@ fn runSelectPlan(ctx: *StepCtx, a: std.mem.Allocator, toks: []const Token, io: I
         else => return .unsupported_syntax,
     }) orelse return .unsupported_syntax;
     if ((req.grouped() or req.q.joins.len != 0 or req.q.distinct or req.q.order.len != 0) and sas.io.global_sortseq_linguistic) return .session_options;
-    if (ctx.lib.peek(req.output) != null or eqi(streamStripWork(req.q.table), streamStripWork(req.output))) return .not_fresh;
+    if ((workMember(ctx, req.output) and ctx.lib.peek(req.output) != null) or eqi(streamStripWork(req.q.table), streamStripWork(req.output))) return .not_fresh;
     var spool = Spool{};
     defer spool.deinit();
     const listing = eqi(req.output, sas.sql.StreamSelect.listing_name);
     if (listing and ods_listing.trace != null) return .session_options;
-    const target: Target = if (listing) .{ .work = &spool } else try engineTarget(ctx, a, io, req.output, &spool) orelse return .not_fresh;
+    const target: Target = if (listing) .{ .work = &spool } else try engineTarget(ctx, a, io, req.output, &spool, budget, .table) orelse return .not_fresh;
+    defer target.discardPending(io);
     var root = SqlBlock{};
     defer root.deinit();
     if (try root.bind(ctx, a, io, budget, req, req.output, 0, null)) |reason| return reason;
@@ -1957,9 +2232,19 @@ fn runSelectPlan(ctx: *StepCtx, a: std.mem.Allocator, toks: []const Token, io: I
             } else if (ods_listing.accepts("sql")) {
                 const start = ctx.out.items.len;
                 errdefer ctx.out.shrinkRetainingCapacity(start);
+                // Preserve statement rollback while formatting a sealed
+                // result. Stage only text exceeding the listing window.
+                var staged = sas.engine.delivery.Channel{ .io = io, .dest = .stdout(), .staged = true };
+                defer staged.deinit();
                 try ctx.globals.emitTitles(ctx.a, ctx.out);
-                try sas.sql.reportSpool(budget.allocator(), ctx.a, ctx.out, plan.out, &spool);
+                try sas.sql.reportSpool(budget.allocator(), ctx.a, ctx.out, plan.out, &spool, if (ctx.diags.delivery != null) &staged else null, start);
                 try ctx.globals.emitFootnotes(ctx.a, ctx.out);
+                try cancel.check(.publish);
+                if (ctx.diags.delivery) |delivery| {
+                    staged.publish(&delivery.listing);
+                    if (staged.failure) |err| return err;
+                    try delivery.checkpoint(false);
+                }
             }
         }
     } else try publishResult(ctx, io, a, target, req.output, plan.out, stats.output, true);
@@ -1979,6 +2264,9 @@ fn runSelectPlan(ctx: *StepCtx, a: std.mem.Allocator, toks: []const Token, io: I
         });
         if (nested.sets != 0) std.debug.print(" sets={d}", .{nested.sets});
         if (nested.blocks != 0 or nested.sets != 0) std.debug.print(" subqueries={d} subquery_write={d}", .{ nested.blocks, nested.writes });
+        if (nested.projections != 0) std.debug.print(" projections={d} reused_projections={d}", .{ nested.projections, nested.reused_projections });
+        if (inputs.len > 1 or nested.blocks != 0 or nested.sets != 0)
+            std.debug.print(" reused_indexes={d}", .{stats.join.reused_indexes + nested.reused_indexes});
         if (nested.dependent != 0) std.debug.print(" dependent={d} indexed={d} calls={d}", .{ nested.dependent, nested.indexed, nested.calls });
         if (nested.ranges != 0) std.debug.print(" ranges={d} shortcuts={d}", .{ nested.ranges, nested.shortcuts });
         if (plan.group) |g| std.debug.print(" count_distinct={d} distinct_write={d} remerge={} remerge_write={d}", .{
@@ -2000,12 +2288,13 @@ fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.
         if (eqi(toks[1].text, "sql")) return runSelectPlan(ctx, a, toks, io, budget);
         return .unsupported_syntax;
     };
-    if (request.sql and (ctx.lib.peek(request.output) != null or
+    if (request.sql and ((workMember(ctx, request.output) and ctx.lib.peek(request.output) != null) or
         eqi(streamStripWork(request.input), streamStripWork(request.output)) or
         sas.io.global_sortseq_linguistic)) return .member_state;
     var spool = Spool{};
     defer spool.deinit();
-    const target = try engineTarget(ctx, a, io, request.output, &spool) orelse return .not_fresh;
+    const target = try engineTarget(ctx, a, io, request.output, &spool, budget, .table) orelse return .not_fresh;
+    defer target.discardPending(io);
     var input = PlanInput{};
     defer input.deinit();
     if (try openPlanInput(&input, ctx, a, io, budget, request.input, toks[1].line)) |reason| return reason;
@@ -2023,8 +2312,6 @@ fn runTablePlan(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.
 }
 
 /// Decide before the ordinary loader reads the member or a writer starts.
-/// Only new disk destinations qualify. Existing members and sidecars keep
-/// the normal interpreter's replacement and encryption checks.
 fn tryStreamingStep(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.engine.Budget) sas.diag.Error!TableDecision {
     if (toks.len < 6 or toks[1].tag != .name or toks[2].tag != .semicolon) return .ineligible_step;
     const input = stream_step.sourceOf(toks[3..]) orelse return .ineligible_step;
@@ -2036,7 +2323,8 @@ fn tryStreamingStep(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     const body = if (input == .infile) try resolveFilerefs(a, toks[3..]) else toks[3..];
     var spool = Spool{};
     defer spool.deinit();
-    const dest: ?sas.engine.output.Target = if (eqi(target, "_null_")) null else try engineTarget(ctx, a, io, target, &spool) orelse return .output_library;
+    const dest: ?sas.engine.output.Target = if (eqi(target, "_null_")) null else try engineTarget(ctx, a, io, target, &spool, budget, .table) orelse return .output_library;
+    defer if (dest) |sink| sink.discardPending(io);
     // Discard speculative diagnostics on fallback. The ordinary path will
     // parse the original program and report any errors exactly once.
     var probe = sas.diag.Diagnostics.init(a);
@@ -2062,7 +2350,7 @@ fn tryStreamingStep(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     const declared = try lengthVars(a, body, ctx.diags);
     if (ctx.diags.hasStepErrors()) return .executed;
     defer sas.io.resetStepCaches();
-    const stats = (stream_step.run(a, io, ctx.diags, table, &out, dest, program, declared, budget) catch |err| switch (err) {
+    const stats = (stream_step.run(a, io, ctx.diags, table, &out, dest, ctx.globals, program, declared, budget) catch |err| switch (err) {
         error.Fallback => return .output_schema,
         else => |e| return e,
     }) orelse return .executed;
@@ -2148,15 +2436,8 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     var scratch_arena = std.heap.ArenaAllocator.init(budget.parent);
     defer scratch_arena.deinit();
     const scratch_a = scratch_arena.allocator();
-    const dest: Target = if (workMember(ctx, out_target)) .{ .work = &spool } else blk: {
-        const dst = splitTwoLevel(ctx.librefs.items, out_target) orelse return false;
-        if (eqi(dst.lr.name, "work") or sas.io.endsWithIgnoreCase(dst.lr.dir, ".sas7bdat") or sas.io.endsWithIgnoreCase(dst.lr.dir, ".xpt")) return false;
-        Io.Dir.cwd().access(io, dst.lr.dir, .{}) catch return false;
-        // D-005: a native file must not shadow an existing XPORT member.
-        const files = try resolveMember(scratch_a, io, ctx.diags, dst.lr.dir, dst.ds);
-        if (files.existing(".xpt") != null) return false;
-        break :blk .{ .native = try files.output(scratch_a, ".sas7bdat") };
-    };
+    const dest = try engineTarget(ctx, scratch_a, io, out_target, &spool, budget, if (in_place) .sort_in_place else .sort) orelse return false;
+    defer dest.discardPending(io);
     var in_path: []const u8 = "";
     var input_format: sas.engine.stream_sort.InputFormat = .sas7bdat;
     var labels: ?[]const u8 = null;
@@ -2170,6 +2451,7 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
         };
         labels = files.existing(sas.io.label_ext);
         break :blk sas.engine.stream_sort.Reader.open(budget.allocator(), io, input_format, in_path, input_name) catch |err| switch (err) {
+            error.QueryCanceled => return cancel.report(ctx.diags),
             error.OutOfMemory => return error.OutOfMemory,
             error.Damaged => return ctx.diags.fail(error.ExecError, toks[1].line, "cannot load {s}: the file exists but is damaged or truncated", .{in_path}),
             error.KeyRequired, error.WrongKey, error.UnsupportedEncryption, error.PasswordRequired => return ctx.diags.fail(
@@ -2201,23 +2483,6 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
         if (ctx.diags.hasStepErrors()) return true;
     }
     const input_projection = try streamMapProjection(scratch_a, source_ds, in_view, in_old.items, in_new.items) orelse return false;
-
-    const out_view = try streamCloneMetadata(scratch_a, in_view, if (dest == .work) out_target else splitTwoLevel(ctx.librefs.items, out_target).?.ds);
-    var out_old: std.ArrayList([]const u8) = .empty;
-    var out_new: std.ArrayList([]const u8) = .empty;
-    try streamCollectRenames(scratch_a, out_opts, &out_old, &out_new);
-    if (out_opts.len > 0) {
-        sas.io.applyDatasetOptions(scratch_a, out_view, out_opts, ctx.diags, false) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return true;
-        };
-        if (ctx.diags.hasStepErrors()) return true;
-    }
-    if (out_view.columns.items.len == 0) return false;
-    const output_projection = try streamMapProjection(scratch_a, in_view, out_view, out_old.items, out_new.items) orelse return false;
-    out_view.crdate = null;
-    out_view.modate = null;
-    out_view.stamp();
 
     var j = header_end;
     while (j < toks.len and toks[j].tag == .semicolon) j += 1;
@@ -2257,22 +2522,41 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     while (j < toks.len and (toks[j].tag == .semicolon or toks[j].tag == .eof)) j += 1;
     if (j < toks.len) return false;
 
-    if (dest == .work) {
-        const sk = try scratch_a.alloc(sas.dataset.SortedKey, keys.items.len);
-        for (keys.items, sk) |k, *field| {
-            const pos = std.mem.indexOfScalar(usize, output_projection, k.col) orelse break;
-            field.* = .{ .name = out_view.columns.items[pos].name, .desc = k.desc };
-        } else out_view.sorted_by = sk;
-        out_view.sorted_nodupkey = nodupkey;
-        out_view.sorted_noduprec = noduprec;
-        out_view.sortseq_linguistic = linguistic;
+    const out_view = try streamCloneMetadata(scratch_a, in_view, if (dest == .work) out_target else splitTwoLevel(ctx.librefs.items, out_target).?.ds);
+    // As for ordinary SORT, record the BY keys before applying output
+    // options. KEEP, DROP and RENAME then transform the descriptor together.
+    const sk = try scratch_a.alloc(sas.dataset.SortedKey, keys.items.len);
+    for (keys.items, sk) |key, *field| {
+        field.* = .{ .name = out_view.columns.items[key.col].name, .desc = key.desc };
     }
+    // A newly sorted WORK or native member has a session encoding even
+    // when its input came from an untagged V5 transport.
+    out_view.encoding = sas.dataset.Dataset.session_encoding;
+    out_view.recordSort(sk, nodupkey, noduprec);
+    out_view.sortseq_linguistic = linguistic;
+    var out_old: std.ArrayList([]const u8) = .empty;
+    var out_new: std.ArrayList([]const u8) = .empty;
+    try streamCollectRenames(scratch_a, out_opts, &out_old, &out_new);
+    if (out_opts.len > 0) {
+        sas.io.applyDatasetOptions(scratch_a, out_view, out_opts, ctx.diags, false) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return true;
+        };
+        if (ctx.diags.hasStepErrors()) return true;
+    }
+    if (out_view.columns.items.len == 0) return false;
+    const output_projection = try streamMapProjection(scratch_a, in_view, out_view, out_old.items, out_new.items) orelse return false;
+    out_view.crdate = null;
+    out_view.modate = null;
+    out_view.stamp();
+
     const memory_limit = budget.limit;
     ctx.lib.beginStep();
     defer ctx.lib.endStep();
     const result = sas.engine.stream_sort.execute(budget, io, &reader, .{
         .input_path = in_path,
-        .output_path = if (dest == .native) dest.native else "",
+        .output_path = if (dest == .native) dest.native.path else "",
+        .pending = if (dest == .native) dest.native.pending else null,
         .spool = if (dest == .work) &spool else null,
         .input_projection = input_projection,
         .output_projection = output_projection,
@@ -2284,6 +2568,7 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
         .memory_limit = memory_limit,
         .input_format = input_format,
     }) catch |err| switch (err) {
+        error.QueryCanceled => return cancel.report(ctx.diags),
         error.OutOfMemory => return error.OutOfMemory,
         error.MemoryBudgetTooSmall, error.OutOfBufferMemory => return ctx.diags.fail(
             error.ExecError,
@@ -2310,33 +2595,32 @@ fn tryStreamingSort(ctx: *StepCtx, toks: []const Token, io: Io, budget: *sas.eng
     return true;
 }
 
-fn publishStreamed(ctx: *StepCtx, io: Io, scratch_a: std.mem.Allocator, out_target: []const u8, out_view: *const sas.dataset.Dataset, rows: usize, update_last: bool) sas.diag.Error!void {
+fn publishStreamed(ctx: *StepCtx, io: Io, scratch_a: std.mem.Allocator, pending: *sas.engine.output.Pending, out_target: []const u8, out_view: *const sas.dataset.Dataset, rows: usize, update_last: bool) sas.diag.Error!void {
     const out_two = splitTwoLevel(ctx.librefs.items, out_target).?;
-    // Prefer the native file (authoritative on reload) and remove a stale CSV
-    // sidecar so no reader can observe rows from the previous contents.
-    const files = try resolveMember(scratch_a, io, ctx.diags, out_two.lr.dir, out_two.ds);
-    const csv_path = try files.output(scratch_a, ".csv");
-    Io.Dir.cwd().deleteFile(io, csv_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => try ctx.diags.report(.err, 0, "Could not remove stale CSV sidecar {s} ({t}).", .{ csv_path, err }),
-    };
-    const lpath = try files.output(scratch_a, sas.io.label_ext);
-    if (try sas.io.labelSidecar(scratch_a, out_view)) |meta| {
-        replaceFile(io, lpath, meta) catch |err| {
-            try ctx.diags.report(.err, 0, "Could not write label sidecar {s} ({t}).", .{ lpath, err });
-        };
-    } else {
-        Io.Dir.cwd().deleteFile(io, lpath) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => try ctx.diags.report(.err, 0, "Could not remove stale label sidecar {s} ({t}).", .{ lpath, err }),
-        };
-    }
+    const initial = sas.io.MemberFiles{ .dir = out_two.lr.dir, .member = out_two.ds };
+    const lpath = if (pending.expected.labels) |old| old.path else try initial.output(scratch_a, sas.io.label_ext);
+    var labels: ?Io.File.Atomic = if (try sas.io.labelSidecar(scratch_a, out_view)) |meta|
+        stageFile(io, lpath, meta) catch |err| return ctx.diags.fail(error.ExecError, 0, "Could not write label sidecar {s} ({t}).", .{ lpath, err })
+    else
+        null;
+    defer if (labels) |*file| file.deinit(io);
+    // Re-resolve after staging. Never upgrade a new-only link to a
+    // replacement, or retire a companion changed during the scan.
+    const final = try resolveMember(scratch_a, io, ctx.diags, out_two.lr.dir, out_two.ds);
+    const current = sas.engine.member_files.Snapshot.capture(io, &final) catch |err|
+        return ctx.diags.fail(error.ExecError, 0, "Cannot publish member {s} ({t}).", .{ out_target, err });
+    if (!pending.expected.matches(current))
+        return ctx.diags.fail(error.ExecError, 0, "Member {s} changed during execution.", .{out_target});
+    try cancel.checkpoint(.publish, ctx.diags);
+    // Streamed members omit CSV. Retire an old CSV only as part of the
+    // same publication as the native rows and their label metadata.
+    publishMember(scratch_a, io, ctx.diags, &final, &pending.file.?, pending.expected.native != null, null, if (labels) |*f| f else null) catch |err|
+        return ctx.diags.fail(error.ExecError, 0, "Could not publish member {s} ({t}).", .{ out_target, err });
 
-    sas.dsfns.invalidateDiskMember(out_target);
-    if (streamFindCachedSlot(ctx.lib, out_target)) |slot| ctx.lib.removeAt(slot);
-    ctx.lib.clearOutputIntent(out_target);
-    const enc_key = try std.ascii.allocLowerString(scratch_a, streamStripWork(out_target));
-    _ = ctx.lib.loaded_encrypted.remove(enc_key);
+    for (pending.aliases) |alias| {
+        sas.dsfns.invalidateDiskMember(alias);
+        if (streamFindCachedSlot(ctx.lib, alias)) |slot| ctx.lib.removeAt(slot);
+    }
     if (update_last) {
         const nobs = try std.fmt.allocPrint(scratch_a, "{d}", .{rows});
         try ctx.lib.setMacroVar("sysnobs", nobs);
@@ -2662,6 +2946,7 @@ fn stageFile(io: Io, path: []const u8, bytes: []const u8) !Io.File.Atomic {
     var file = try cwd.createFileAtomic(io, path, .{ .replace = true, .permissions = perms });
     errdefer file.deinit(io);
     try file.file.writeStreamingAll(io, bytes);
+    try file.file.sync(io);
     return file;
 }
 
@@ -2669,6 +2954,20 @@ fn replaceFile(io: Io, path: []const u8, bytes: []const u8) !void {
     var file = try stageFile(io, path, bytes);
     defer file.deinit(io);
     try file.replace(io);
+}
+
+fn publishMember(arena: std.mem.Allocator, io: Io, diags: *sas.diag.Diagnostics, files: *const sas.io.MemberFiles, native: *Io.File.Atomic, replace: bool, csv: ?*Io.File.Atomic, labels: ?*Io.File.Atomic) !void {
+    const member = sas.engine.member_files;
+    var companions = [_]member.Companion{
+        .{ .path = try files.output(arena, ".csv"), .existed = files.existing(".csv") != null, .staged = csv },
+        .{ .path = try files.output(arena, sas.io.label_ext), .existed = files.existing(sas.io.label_ext) != null, .staged = labels },
+    };
+    member.publish(arena, io, native, replace, &companions) catch |err| switch (err) {
+        // The rows have changed. Invalidate cached readers even if removing
+        // an old companion backup failed after the commit.
+        error.CommittedBackupCleanupFailed => try diags.report(.err, 0, "Published {s} but could not remove a companion backup.", .{files.member}),
+        else => return err,
+    };
 }
 
 fn writeError(diags: *sas.diag.Diagnostics, path: []const u8, err: anyerror) void {
@@ -2859,17 +3158,9 @@ fn writeMemberWithIntent(a: std.mem.Allocator, io: Io, lr: Libref, ds_name: []co
         null;
     defer if (labels) |*file| file.deinit(io);
 
-    // Each rename is atomic. Report any failure in the sequence.
-    native.replace(io) catch |err| return writeError(diags, s7, err);
-    csv.replace(io) catch |err| return writeError(diags, path, err);
-    if (labels) |*file| {
-        file.replace(io) catch |err| return writeError(diags, lpath, err);
-    } else if (files.existing(sas.io.label_ext) != null) {
-        Io.Dir.cwd().deleteFile(io, lpath) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => userErr(diags, "Could not remove stale labels {s} ({t}).", .{ lpath, err }),
-        };
-    }
+    try cancel.checkpoint(.publish, diags);
+    publishMember(a, io, diags, &files, &native, true, &csv, if (labels) |*f| f else null) catch |err|
+        return writeError(diags, s7, err);
 }
 
 /// Indices where a step begins: a `data`/`proc` name token at the very start or
@@ -3132,6 +3423,7 @@ fn stepEnd(toks: []const Token, from: usize) usize {
     while (i < toks.len) : (i += 1) {
         if (toks[i - 1].tag != .semicolon or toks[i].tag != .name) continue;
         const w = toks[i].text;
+        if (i + 3 <= toks.len and endsRunCancel(toks[from .. i + 3])) return i + 3;
         if ((eqi(w, "run") or eqi(w, "quit")) and i + 1 < toks.len and toks[i + 1].tag == .semicolon)
             return i + 2; // past `run;` / `quit;`
         if (eqi(w, "data") or eqi(w, "proc")) return i; // next step, no run/quit seen
@@ -4342,7 +4634,11 @@ fn runStep(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
         defer primary.intent.deinit();
         defer for (extras.items) |*x| x.intent.deinit();
         try primary.prepare(diags, librefs, io != null);
-        for (extras.items) |*x| try x.prepare(diags, librefs, io != null);
+        for (extras.items) |*x| {
+            try checkDataOutput(lib, diags, x.name, toks[0].line);
+            if (io) |iov| try checkPermanentOutput(lib, diags, iov, librefs, x.name, toks[0].line, false);
+            try x.prepare(diags, librefs, io != null);
+        }
         if (diags.hasStepErrors()) return;
         try runData(a, out, lib, diags, toks[pos + 1 ..], &primary, io, extras.items, g);
     } else {
@@ -4532,6 +4828,8 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     try diags.endPut();
 
     try out.appendSlice(a, ex.print_out.items);
+    ex.print_out.clearRetainingCapacity();
+    if (diags.delivery) |delivery| try delivery.checkpoint(!eqi(name, "_null_") or extras.len != 0);
     // This step's own errors: main skips a step once any prior one errored.
     // MODIFY is EXEMPT — it edits the master IN PLACE, so there is no "replace"
     // for Language Reference: Concepts' warning to be about, and its re-emitted master is the edit.
@@ -9308,7 +9606,7 @@ test "QL-D2: prx/dsfns/hashing globals reset per run — stale handles die, not 
     out.clearRetainingCapacity();
     try interpret(a, &out, &diags,
         "data _null_; m=prxmatch(1,'abc'); f=fetch(1); t=hashing_term(1); put m= f= t=; run;", null);
-    try std.testing.expect(std.mem.indexOf(u8, (try diags.render()), "m=0 f=-1 t=.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try diags.render()), "m=0 f=70021 t=.") != null);
 }
 
 test "BUG-likepercentname: an unresolved %word stays text; as a statement it is invalid" {
@@ -13244,10 +13542,14 @@ test "OPTIONS MEMSIZE validates its value and resets between runs" {
     try std.testing.expect(std.mem.indexOf(u8, log, "Invalid value for the MEMSIZE option.") != null);
     try std.testing.expectEqual(@as(?usize, 2 * 1024 * 1024), sas.io.global_memsize_bytes);
 
-    // Prove a set MEMSIZE really enters the bounded sort and fails loud when
-    // the requested budget cannot hold the minimum workspace.
+    // A generated WORK row now obeys the same limit. Test admission and
+    // SORT separately so an earlier DATA failure cannot mask the SORT.
     try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out,
-        "options memsize=1; data d; do x=1 to 2; output; end; run; proc sort data=d; by x; run;",
+        "options memsize=1; data d; do x=1 to 2; output; end; run;",
+        &log, std.testing.io));
+    try std.testing.expect(std.mem.indexOf(u8, log, "is too small for one WORK row") != null);
+    try std.testing.expectEqual(@as(u8, 1), try rcOfIo(a, &out,
+        "data d; do x=1 to 2; output; end; run; options memsize=1; proc sort data=d; by x; run;",
         &log, std.testing.io));
     try std.testing.expect(std.mem.indexOf(u8, log, "is too small for the out-of-core sort") != null);
 }
@@ -13367,18 +13669,11 @@ test "GH#123 OPEN with TYPE= override keeps backing dataset alive after DELETE" 
     var log: []const u8 = "";
     const src =
         \\data a; x=1; s='hello world'; output; run;
-        \\data _null_;
-        \\  dsid = open('a(type=cov)');
-        \\  call symputx('id', dsid);
-        \\run;
+        \\%let id=%sysfunc(open(a(type=cov)));
         \\proc delete data=a; run;
-        \\data _null_;
-        \\  rc = fetch(&id);
-        \\  t = attrc(&id, 'TYPE');
-        \\  v = getvarc(&id, 2);
-        \\  put 'TYPE=' t 'VAL=' v;
-        \\  rc = close(&id);
-        \\run;
+        \\%let rc=%sysfunc(fetch(&id));
+        \\%put TYPE=%sysfunc(attrc(&id,TYPE)) VAL=%sysfunc(getvarc(&id,2));
+        \\%let rc=%sysfunc(close(&id));
     ;
     try std.testing.expectEqual(@as(u8, 0), try rcOf(arena.allocator(), &out, src, &log));
     try std.testing.expect(std.mem.indexOf(u8, log, "TYPE=COV VAL=hello world") != null);
@@ -13793,11 +14088,13 @@ test "streamed SORT retains sidecar metadata and the implicit PROC input" {
     const sort = try std.fmt.allocPrint(a,
         \\libname o '{s}'; options memsize=1m;
         \\data earlier; old=77; run;
-        \\data _null_; h=open('o.dest'); call symputx('held',h); run;
+        \\%let held=%sysfunc(open(o.dest));
+        \\%let before=%sysfunc(attrn(&held,NOBS));
+        \\%let rc=%sysfunc(close(&held));
         \\proc sort data=o.src out=o.dest(rename=(id=seq)) sortseq=linguistic nodupkey; by k; run;
         \\data _null_;
-        \\  h=open('o.dest'); n=attrn(h,'NOBS'); before=attrn(&held,'NOBS');
-        \\  put n= before=; rc=close(h); rc=close(&held);
+        \\  h=open('o.dest'); n=attrn(h,'NOBS'); before=&before;
+        \\  put n= before=; rc=close(h);
         \\run;
         \\proc print noobs; run;
     , .{dir});
@@ -14104,7 +14401,7 @@ test "grouped planner declines unsupported options and rolls back insufficient m
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "fail.sas7bdat", .{}));
 }
 
-test "disk WORK preserves open cursors through replacement, rename and deletion" {
+test "disk WORK retires step handles before replacement and pins macro readers across eviction" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -14118,19 +14415,20 @@ test "disk WORK preserves open cursors through replacement, rename and deletion"
         \\data OLD; set work.old; where id>1000; tag='current'; run;
         \\%put COUNT=&sysnobs;
         \\proc datasets lib=work nolist; change old=recent; quit;
-        \\data _null_; d=open('work.recent'); call symputx('new',d); run;
-        \\proc delete data=recent; run;
+        \\%let new=%sysfunc(open(work.recent));
         \\data _null_;
-        \\  f=fetchobs(&prior,2); a=getvarn(&prior,2); s=getvarc(&prior,1);
-        \\  f=fetch(&new); b=getvarn(&new,2); t=getvarc(&new,1);
-        \\  n=attrn(&prior,'nobs'); m=attrn(&new,'nobs'); e=exist('recent');
-        \\  put a= b= s= t= n= m= e=;
-        \\  f=close(&prior); f=close(&new);
+        \\  stale=fetch(&prior); d=open('recent'); rc=fetchobs(d,2); v=getvarn(d,2);
+        \\  put stale= d= v=;
         \\run;
+        \\proc delete data=recent; run;
+        \\%let rc=%sysfunc(fetch(&new));
+        \\%put NEW=%sysfunc(getvarn(&new,2)) %sysfunc(getvarc(&new,1)) %sysfunc(attrn(&new,nobs)) %sysfunc(exist(recent));
+        \\%let rc=%sysfunc(close(&new));
     ;
     try t.expectEqual(0, try rcOfIo(arena.allocator(), &out, job, &log, t.io));
     try t.expect(std.mem.indexOf(u8, log, "COUNT=2000") != null);
-    try t.expect(std.mem.indexOf(u8, log, "a=2 b=1001 s=saved t=current n=3000 m=2000 e=0") != null);
+    try t.expect(std.mem.indexOf(u8, log, "stale=70021 d=1 v=1002") != null);
+    try t.expect(std.mem.indexOf(u8, log, "NEW=1001 current 2000 0") != null);
 }
 
 test "WORK in-place SORT feeds grouped execution and an ordinary consumer" {
@@ -14337,6 +14635,27 @@ test "BUG-sqldisklibwriteback: an in-place PROC SORT of a disk-loaded member per
     _ = try diskRun(a, prefix, "proc sort data=o.t; by v; run;", 0);
     try std.testing.expectEqualStrings("i,v\n3,1\n2,2\n1,3\n", try dir.dir.readFileAlloc(io_, "t.csv", a, max_file));
     try std.testing.expectEqualStrings("i   v\n\n3   1\n2   2\n1   3\n", try diskRun(a, prefix, "proc print data=o.t noobs; run;", 0));
+}
+
+test "storage fault: streamed and ordinary publication preserve open readers and companion files" {
+    defer resetRcSignals();
+    try @import("storage_fault_test.zig").memberFailures(rcOfIo);
+}
+
+test "cancellation closes spilled runs, SQL indexes and WORK without replacing an open member" {
+    defer resetRcSignals();
+    const saved = require_engine;
+    require_engine = true;
+    defer require_engine = saved;
+    try @import("storage_fault_test.zig").cancellations(rcOfIo);
+}
+
+test "two native readers keep their positions through failed and successful DATA replacement" {
+    defer resetRcSignals();
+    const saved = require_engine;
+    require_engine = true;
+    defer require_engine = saved;
+    try @import("storage_fault_test.zig").replacements(rcOfIo);
 }
 
 test "GH#150 a failed sidecar write preserves the original native data" {

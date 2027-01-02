@@ -27,6 +27,7 @@ pub const InputFormat = enum { sas7bdat, xpt };
 pub const Plan = struct {
     input_path: []const u8,
     output_path: []const u8,
+    pending: ?*destination.Pending = null,
     spool: ?*@import("work.zig").Spool = null,
     input_projection: []const usize,
     output_projection: []const usize,
@@ -146,7 +147,7 @@ pub fn execute(budget: *Budget, io: std.Io, reader: *Reader, plan: Plan) !Result
     const source = reader.source();
     const schema = try batch.fileSchema(allocator, source, plan.input_projection);
     defer allocator.free(schema);
-    const row_bytes = ct_mod.rowByteWidth(schema);
+    const row_bytes = try ct_mod.rowByteWidth(schema);
 
     var out_raw_bytes: usize = 0;
     for (plan.output_projection) |view_idx| {
@@ -163,7 +164,7 @@ pub fn execute(budget: *Budget, io: std.Io, reader: *Reader, plan: Plan) !Result
         }
     }
 
-    const target: destination.Target = if (plan.spool) |s| .{ .work = s } else .{ .native = plan.output_path };
+    const target: destination.Target = if (plan.spool) |s| .{ .work = s } else .{ .native = .{ .path = plan.output_path, .pending = plan.pending } };
     var writer = try destination.Writer.open(budget, io, target, plan.output_meta);
     defer writer.deinit(io);
     if (writer.width != out_raw_bytes) return error.SchemaMismatch;

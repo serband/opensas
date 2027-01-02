@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 
+from engine_verify import resource_counts
 from bench_engine import ROW, generate, verify, verify_totals
 
 
@@ -42,10 +43,14 @@ run;
 data o.totals; set work.totals; run;
 data o.dst; set stage; run;
 """)
+        n = (args.rows + 1) // 2
+        limit = args.mib * 1024**2
+        must_spill = n * ROW.size > min(limit // 8, 256 * 1024)
         with (root / "log").open("w+") as log:
             start = time.perf_counter()
             with subprocess.Popen([exe, "--work-dir", "private", "work.sas"], cwd=root,
-                                  env=dict(os.environ, OPENSAS_PLAN="1"), stderr=log) as proc:
+                                  env=dict(os.environ, OPENSAS_PLAN="1", OPENSAS_RESOURCES="1",
+                                           OPENSAS_REQUIRE_ENGINE=str(int(must_spill))), stderr=log) as proc:
                 _, status, usage = os.wait4(proc.pid, 0)
                 proc.returncode = os.waitstatus_to_exitcode(status)
             seconds = time.perf_counter() - start
@@ -62,10 +67,15 @@ data o.dst; set stage; run;
 
         members = traces("OPENSAS_WORK")
         plans = traces("OPENSAS_PLAN")
-        n = (args.rows + 1) // 2
-        limit = args.mib * 1024**2
-        # A small table is reordered in place. Zero or one row needs no sort.
         disk = members and members[0]["storage"] == "disk"
+        # Resident WORK goes through the ordinary dispatcher before the
+        # budgeted in-memory sort. Only that specific handoff is allowed.
+        if not disk:
+            if plans[1:2] != [dict(fallback="ordinary", reason="ineligible_sort")]:
+                raise ValueError(f"unexpected resident SORT dispatch: {plans}")
+            del plans[1]
+            if n > 1 and (plans[1].get("op"), plans[1].get("scan")) != ("sort", "memory"):
+                raise ValueError(f"resident SORT missing: {plans}")
         if (len(members) != (3 if disk else 2) or any(m["storage"] == "materialized" for m in members)
                 or len(plans) != (5 if n > 1 else 4)
                 or any("fallback" in p or int(p["peak"]) > limit for p in plans)):
@@ -73,7 +83,7 @@ data o.dst; set stage; run;
         for member in members[:-1]:
             if int(member["rows"]) != n or int(member["width"]) != ROW.size:
                 raise ValueError(member)
-            if n * ROW.size > min(limit // 8, 256 * 1024) and member["storage"] != "disk":
+            if must_spill and member["storage"] != "disk":
                 raise ValueError(f"large table stayed in memory: {member}")
         for member in members:
             written = int(member["rows"]) * int(member["width"]) if member["storage"] == "disk" else 0
@@ -89,10 +99,17 @@ data o.dst; set stage; run;
         groups = verify_totals(root / "totals.sas7bdat", args.rows)
         if int(members[-1]["rows"]) != groups:
             raise ValueError(members[-1])
+        counts = resource_counts("\n".join(lines))
+        if not 0 < counts["operator_peak"] <= limit or not counts["metadata_peak"]:
+            raise ValueError(counts)
+        if disk and (counts["work_peak"] < n * ROW.size * 2
+                     or counts["temp_written"] < n * ROW.size * 2
+                     or counts["temp_read"] < n * ROW.size * 3):
+            raise ValueError(f"missing overlapping WORK or I/O: {counts}")
         rss = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
         print(json.dumps(dict(input_rows=args.rows, sorted_rows_verified=n, groups_verified=groups,
                               memsize_mib=args.mib, peak_rss_bytes=rss, seconds=round(seconds, 4),
-                              members=members, plans=plans)))
+                              resources=counts, members=members, plans=plans)))
 
 
 if __name__ == "__main__":

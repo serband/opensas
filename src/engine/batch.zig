@@ -23,7 +23,7 @@ pub const Source = union(enum) {
             .native => |r| r.declaredRowCount(),
             .memory, .work => |ds| ds.rowCount(),
             .xpt => null,
-            .staged => |p| p.raw.len / p.width,
+            .staged => |p| if (p.width == 0) null else p.raw.len / p.width,
         };
     }
 };
@@ -136,20 +136,63 @@ pub const Scan = struct {
     batches: usize = 0,
     selected: usize = 0,
 
-    /// Leave space for downstream operators, including a writer whose
-    /// descriptor may only become available at the first OUTPUT.
-    pub fn open(budget: *Budget, source: Source, p: Projection, filter: Filter, max_batch: usize) !Scan {
-        const extra = if (source == .work) source.work.work_file.?.width else 0;
-        const width = ct.rowByteWidth(p.schema) +| @sizeOf(usize) +| extra;
-        const capacity = @min(max_batch, @max(1, source.count() orelse max_batch), (budget.limit - budget.used) / 8 / width);
+    /// Prefer one eighth of the available bytes for batch rows. A wide
+    /// projection may use more for one row, but never exceed the budget.
+    /// The index vector and disk WORK read buffer are in validate's width.
+    fn capacityFor(available: usize, columns: usize, width: usize, wanted: usize) !usize {
+        const fixed = try ct.DataChunk.descriptorBytes(columns);
+        const fits = (available -| fixed) / width;
+        const preferred = @max(1, available / 8 / width);
+        const capacity = @min(wanted, preferred, fits);
         if (capacity == 0) return error.MemoryBudgetTooSmall;
-        return init(budget.allocator(), source, p, filter, capacity);
+        return capacity;
+    }
+
+    pub fn open(budget: *Budget, source: Source, p: Projection, filter: Filter, max_batch: usize) !Scan {
+        const width = try validate(source, p, filter);
+        const wanted = @min(max_batch, @max(1, source.count() orelse max_batch));
+        const capacity = try capacityFor(budget.limit -| budget.used, p.schema.len, width, wanted);
+        return bind(budget.allocator(), source, p, filter, capacity);
     }
 
     pub fn init(a: std.mem.Allocator, source: Source, p: Projection, filter: Filter, capacity: usize) !Scan {
+        const width = try validate(source, p, filter);
+        if (capacity == 0 or capacity > std.math.maxInt(usize) / width) return error.SchemaMismatch;
+        return bind(a, source, p, filter, capacity);
+    }
+
+    // Staged SQL and disk WORK use the same packed record layout. Validate
+    // the entire descriptor, even if the projection reads only one field.
+    fn packedWidth(ds: *const Dataset, width: usize, offsets: []const usize) !void {
+        if (width == 0 or offsets.len != ds.columns.items.len) return error.SchemaMismatch;
+        var end: usize = 0;
+        for (ds.columns.items, offsets) |c, offset| {
+            const len = if (c.type == .num) 8 else c.len orelse return error.SchemaMismatch;
+            if (offset != end or len == 0 or len > width - end) return error.SchemaMismatch;
+            end += len;
+        }
+        if (end != width) return error.SchemaMismatch;
+    }
+
+    fn validate(source: Source, p: Projection, filter: Filter) !usize {
+        var width: usize = @sizeOf(usize);
+        switch (source) {
+            .memory => |ds| if (ds.work_file != null) return error.SchemaMismatch,
+            .work => |ds| {
+                const f = ds.work_file orelse return error.SchemaMismatch;
+                try packedWidth(ds, f.width, f.offsets);
+                width = std.math.add(usize, width, f.width) catch return error.SchemaMismatch;
+            },
+            .staged => |s| {
+                try packedWidth(s.ds, s.width, s.offsets);
+                if (s.raw.len % s.width != 0) return error.SchemaMismatch;
+            },
+            .native, .xpt => {},
+        }
         if (filter == .present and filter.present >= p.columns.len) return error.SchemaMismatch;
-        if (p.columns.len != p.schema.len) return error.SchemaMismatch;
+        if (p.columns.len == 0 or p.columns.len != p.schema.len) return error.SchemaMismatch;
         for (p.columns, p.schema) |idx, c| {
+            width = std.math.add(usize, width, c.width) catch return error.SchemaMismatch;
             if (c.width == 0 or (c.kind == .num and c.width != 8)) return error.SchemaMismatch;
             switch (source) {
                 inline .native, .xpt => |r| {
@@ -160,12 +203,20 @@ pub const Scan = struct {
                 inline .memory, .work, .staged => |src, kind| {
                     const ds = if (kind == .staged) src.ds else src;
                     if (source == .memory and idx == Projection.row_id and c.kind == .num) continue;
-                    if (source == .work and (ds.work_file == null or idx >= ds.columns.items.len or
-                        (c.kind == .char and ds.columns.items[idx].len != c.width))) return error.SchemaMismatch;
                     if (idx >= ds.columns.items.len or (ds.columns.items[idx].type == .char) != (c.kind == .char)) return error.SchemaMismatch;
+                    if (kind != .memory and c.kind == .char and ds.columns.items[idx].len != c.width) return error.SchemaMismatch;
                 },
             }
         }
+        return width;
+    }
+
+    // Allocate before changing a shared reader. Both setProjection methods
+    // commit their own scratch and position together after allocation.
+    fn bind(a: std.mem.Allocator, source: Source, p: Projection, filter: Filter, capacity: usize) !Scan {
+        var b = try Batch.init(a, p, capacity);
+        errdefer b.deinit();
+        if (source == .work) b.raw = try a.alloc(u8, try std.math.mul(usize, source.work.work_file.?.width, capacity));
         switch (source) {
             inline .native, .xpt => |r| {
                 if (std.mem.eql(usize, p.columns, r.proj_cols))
@@ -175,9 +226,6 @@ pub const Scan = struct {
             },
             .memory, .work, .staged => {},
         }
-        var b = try Batch.init(a, p, capacity);
-        errdefer b.deinit();
-        if (source == .work) b.raw = try a.alloc(u8, try std.math.mul(usize, source.work.work_file.?.width, capacity));
         return .{ .source = source, .batch = b, .filter = filter };
     }
 
@@ -197,6 +245,7 @@ pub const Scan = struct {
         const p = b.projection;
         const count = self.source.count();
         while (true) {
+            try @import("cancel.zig").check(.scan);
             var n = @min(b.data.capacity, (count orelse std.math.maxInt(usize)) - self.rows);
             if (n == 0) return null;
             switch (self.source) {
@@ -314,12 +363,151 @@ pub const Rows = struct {
     pub fn nextRawInto(self: *Rows, dst: []u8) !bool {
         if (try self.finishIfExhausted()) return false;
         const row = self.pending[0];
-        self.pending = self.pending[1..];
         var off: usize = 0;
         for (self.scan.batch.projection.schema, 0..) |c, i| {
+            if (c.width > dst.len - off) return error.SchemaMismatch;
             @memcpy(dst[off..][0..c.width], self.scan.batch.data.cellBytes(i, row));
             off += c.width;
         }
+        self.pending = self.pending[1..];
         return true;
     }
 };
+
+test "engine resource admission rejects malformed memory, WORK and staged projections before allocation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ds = Dataset.init(arena.allocator(), "src");
+    _ = try ds.addColumn("x", .num);
+    _ = try ds.addColumn("c", .char);
+    ds.setLen("c", 2);
+    const p = Projection{ .columns = &.{0}, .schema = &.{ct.ColSpec.num("x")} };
+    const bad = Projection{ .columns = &.{2}, .schema = p.schema };
+    var budget = Budget{ .parent = t.allocator, .limit = 4096 };
+    const raw = [_]u8{0} ** 10;
+    var staged = Source{ .staged = .{ .ds = &ds, .raw = &raw, .width = 10, .offsets = &.{ 0, 8 } } };
+    for ([_]Source{ .{ .memory = &ds }, staged }) |source| {
+        try t.expectError(error.SchemaMismatch, Scan.open(&budget, source, bad, .all, 8));
+        try t.expectError(error.SchemaMismatch, Scan.open(&budget, source, p, .{ .present = 1 }, 8));
+        try t.expectError(error.SchemaMismatch, Scan.init(t.allocator, source, p, .all, std.math.maxInt(usize)));
+    }
+    try t.expectError(error.SchemaMismatch, Scan.open(&budget, .{ .work = &ds }, p, .all, 8));
+    try t.expectError(error.SchemaMismatch, Scan.open(&budget, staged, .{ .columns = &.{1}, .schema = &.{ct.ColSpec.char("c", 3)} }, .all, 8));
+    for ([_][]const usize{ &.{0}, &.{ 0, 9 }, &.{ 0, std.math.maxInt(usize) } }) |offsets| {
+        staged.staged.offsets = offsets;
+        try t.expectError(error.SchemaMismatch, Scan.open(&budget, staged, p, .all, 8));
+    }
+    staged.staged.offsets = &.{ 0, 8 };
+    staged.staged.raw = raw[0..9];
+    try t.expectError(error.SchemaMismatch, Scan.open(&budget, staged, p, .all, 8));
+    staged.staged.width = 0;
+    try t.expectError(error.SchemaMismatch, Scan.open(&budget, staged, p, .all, 8));
+    try t.expectEqual(0, budget.peak);
+}
+
+test "engine resource admission keeps native and XPORT readers positioned after refusal or failed allocation" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "src");
+    _ = try ds.addColumn("x", .num);
+    _ = try ds.addColumn("y", .num);
+    for ([_]f64{ 11, 22 }) |x| try ds.appendRow(&.{ .{ .num = x }, .{ .num = x + 1 } });
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ @import("../sas7bdat.zig"), @import("../xport.zig") }, 0..) |format, i| {
+        const file = if (i == 0) "src.sas7bdat" else "src.xpt";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = try format.write(a, &ds) });
+        var r = try format.StreamReader.open(t.allocator, t.io, try tmp.dir.realPathFileAlloc(t.io, file, a), "src");
+        defer r.deinit();
+        const source = if (i == 0) Source{ .native = &r } else Source{ .xpt = &r };
+        var row: [2]Value = undefined;
+        try t.expect(try r.nextRow(&row));
+        try t.expectEqual(11, row[0].num);
+        var budget = Budget{ .parent = t.allocator, .limit = 1 };
+        const p = Projection{ .columns = &.{1}, .schema = &.{ct.ColSpec.num("y")} };
+        try t.expectError(error.SchemaMismatch, Scan.open(&budget, source, .{ .columns = &.{2}, .schema = p.schema }, .all, 1));
+        try t.expectError(error.MemoryBudgetTooSmall, Scan.open(&budget, source, p, .all, 1));
+        try t.expectError(error.OutOfMemory, Scan.init(budget.allocator(), source, p, .all, 1));
+        try t.expectEqualSlices(usize, &.{ 0, 1 }, r.proj_cols);
+        try t.expect(try r.nextRow(&row));
+        try t.expectEqual(22, row[0].num);
+        budget.limit = 4096;
+        var scan = try Scan.open(&budget, source, p, .all, 1);
+        defer scan.batch.deinit();
+        try t.expectEqual(1, (try scan.next()).?.len);
+        try t.expectEqual(12, ct.readF64(scan.batch.data.cellBytes(0, 0)));
+    }
+}
+
+test "wide scan fits one maximum-length cell and refuses the first byte beyond its budget" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ds = Dataset.init(arena.allocator(), "wide");
+    _ = try ds.addColumn("s", .char);
+    ds.setLen("s", 32767);
+    const value = "A" ** 32766 ++ "Z";
+    try ds.appendRow(&.{.{ .str = value }});
+    try ds.appendRow(&.{.{ .str = " " }});
+    const p = Projection{ .columns = &.{0}, .schema = &.{ct.ColSpec.char("s", value.len)} };
+    const required = value.len + @sizeOf(usize) + @sizeOf([]u8) + @sizeOf(usize);
+    var budget = Budget{ .parent = t.allocator, .limit = required - 1 };
+    try t.expectError(error.MemoryBudgetTooSmall, Scan.open(&budget, .{ .memory = &ds }, p, .all, 1024));
+    try t.expectEqual(0, budget.peak);
+    budget.limit = required;
+    {
+        var scan = try Scan.open(&budget, .{ .memory = &ds }, p, .all, 1024);
+        defer scan.batch.deinit();
+        try t.expectEqual(1, scan.batch.data.capacity);
+        try t.expectEqual(required, budget.used);
+        var cells: [1]Value = undefined;
+        var rows = Rows{ .scan = &scan };
+        var short: [8]u8 = undefined;
+        try t.expectError(error.SchemaMismatch, rows.nextRawInto(&short));
+        try t.expect(try rows.nextValues(&cells));
+        try t.expectEqualStrings(value, cells[0].str);
+        try t.expect(try rows.nextValues(&cells));
+        try t.expectEqual(0, cells[0].str.len);
+        try t.expect(!try rows.nextValues(&cells));
+    }
+    try t.expectEqual(0, budget.used);
+}
+
+test "wide scan counts every descriptor and rejects column 257 before allocating" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ds = Dataset.init(arena.allocator(), "many");
+    var columns: [257]usize = undefined;
+    var schema: [257]ct.ColSpec = undefined;
+    const values = [_]Value{.{ .str = "A" }} ** 257;
+    for (&columns, &schema, 0..) |*col, *spec, i| {
+        const name = try std.fmt.allocPrint(arena.allocator(), "v{d}", .{i});
+        col.* = try ds.addColumn(name, .char);
+        ds.columns.items[i].len = 128;
+        spec.* = ct.ColSpec.char(name, 128);
+    }
+    try ds.appendRow(&values);
+    const per_column = 128 + @sizeOf([]u8) + @sizeOf(usize);
+    var budget = Budget{ .parent = t.allocator, .limit = 256 * per_column + @sizeOf(usize) };
+    const source = Source{ .memory = &ds };
+    const all = Projection{ .columns = &columns, .schema = &schema };
+    try t.expectError(error.MemoryBudgetTooSmall, Scan.open(&budget, source, all, .all, 1024));
+    try t.expectEqual(0, budget.peak);
+    {
+        var scan = try Scan.open(&budget, source, .{ .columns = columns[0..256], .schema = schema[0..256] }, .all, 1024);
+        defer scan.batch.deinit();
+        try t.expectEqual(budget.limit, budget.used);
+        try t.expectEqual(1, (try scan.next()).?.len);
+        try t.expectEqualStrings("A", ct.trimTrailingSpaces(scan.batch.data.cellBytes(255, 0)));
+    }
+    try t.expectEqual(0, budget.used);
+    budget.limit += per_column;
+    var retry = try Scan.open(&budget, source, all, .all, 1);
+    defer retry.batch.deinit();
+    try t.expectEqual(budget.limit, budget.used);
+    try t.expectEqual(1, (try retry.next()).?.len);
+}

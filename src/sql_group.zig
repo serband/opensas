@@ -509,7 +509,7 @@ const GroupSink = struct {
         const g = self.group;
         const a = budget.allocator();
         const keys = schema[0..g.keys.len];
-        const key_width = ct.rowByteWidth(keys);
+        const key_width = try ct.rowByteWidth(keys);
         self.counts = try a.alloc(Count, g.unique.items.len);
         defer a.free(self.counts);
         @memset(self.counts, .{});
@@ -592,7 +592,7 @@ const GroupSink = struct {
         rows.rewind();
         rows.extra = g.details.items;
         if (g.terms.len == 0) {
-            const row = try a.alloc(u8, ct.rowByteWidth(cols));
+            const row = try a.alloc(u8, try ct.rowByteWidth(cols));
             defer a.free(row);
             while (try rows.nextRawInto(row)) try details.appendRawRow(row);
         } else {

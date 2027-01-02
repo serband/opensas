@@ -101,14 +101,29 @@ def timeout(signum, frame):
     raise TimeoutError("OpenSAS query exceeded 30 seconds")
 
 
-def execute(folder, exe, program):
+def resource_counts(log, *, required=True):
+    """Read one completed session, allowing pre-counter comparison binaries."""
+    lines = [line for line in log.splitlines() if line.startswith("OPENSAS_RESOURCES ")]
+    if not lines and not required:
+        return {}
+    if len(lines) != 1:
+        raise ValueError(f"expected one session resource record, got {lines}")
+    counts = {k: int(v) for k, v in (field.split("=") for field in lines[0].split()[1:])}
+    if (set(counts) != {"operator_peak", "metadata_peak", "temp_read", "temp_written", "work_peak", "work_live"}
+            or min(counts.values()) < 0 or counts["work_live"] != 0):
+        raise ValueError(f"invalid resource counts or unclosed WORK file: {counts}")
+    return counts
+
+
+def execute(folder, exe, program, *, strict=False):
     (folder / "job.sas").write_text(program)
     with tempfile.TemporaryFile(dir=folder) as log:
         previous = signal.signal(signal.SIGALRM, timeout)
         try:
             start = time.perf_counter_ns()
             with subprocess.Popen([exe, "--work-dir", ".", "job.sas"], cwd=folder,
-                                  stderr=log, env=dict(os.environ, OPENSAS_PLAN="1")) as proc:
+                                  stderr=log, env=dict(os.environ, OPENSAS_PLAN="1", OPENSAS_RESOURCES="1",
+                                                       OPENSAS_REQUIRE_ENGINE=str(int(strict)))) as proc:
                 signal.alarm(30)
                 try:
                     _, status, usage = os.wait4(proc.pid, 0)
@@ -175,7 +190,7 @@ def check_plan(log, sql, kib, count):
     return plan
 
 
-def verify(folder, exe, case, kib, answer, *, tolerance=0):
+def verify(folder, exe, case, kib, answer, *, tolerance=0, strict=False):
     fields, expected = answer
     options = f"options memsize={kib}k;" if kib else ""
     program = f"""libname o '..'; libname dest '.'; {options}
@@ -184,7 +199,7 @@ proc sql; create table dest.result as {case.sql}; quit;
 """
     try:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            log, elapsed, rss = execute(Path(tmp), exe, program)
+            log, elapsed, rss = execute(Path(tmp), exe, program, strict=strict)
             counts = [line for line in log.splitlines() if line.startswith("OBS ")]
             if counts != [f"OBS {len(expected)} 0"]:
                 raise ValueError(f"expected {len(expected)} rows and SQLRC 0, got {counts}")
@@ -205,10 +220,13 @@ proc sql; create table dest.result as {case.sql}; quit;
              ("sort_write", "index_write", "group_write", "staged", "order_write",
               "subquery_write", "distinct_write", "remerge_write"))
     return dict(ms=round(elapsed, 3), rss_kib=rss, peak=int(plan.get("peak", 0)),
+                resources=resource_counts(log, required=False),
                 spill=io, rows=len(expected), group=plan.get("group", "-"),
                 remerge=plan.get("remerge") == "true",
                 ranges=int(plan.get("ranges", 0)), shortcuts=int(plan.get("shortcuts", 0)),
                 indexed=int(plan.get("indexed", 0)), calls=int(plan.get("calls", 0)),
+                reused_projections=int(plan.get("reused_projections", 0)),
+                reused_indexes=int(plan.get("reused_indexes", 0)),
                 nested_write=int(plan.get("subquery_write", 0)),
                 distinct_write=int(plan.get("distinct_write", 0)),
                 remerge_write=int(plan.get("remerge_write", 0)))

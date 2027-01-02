@@ -3101,7 +3101,17 @@ pub fn applyDatasetOptionsObs(a: std.mem.Allocator, ds: *Dataset, opt_toks: []co
         // for `Oxygen=OXYGEN` (SAS 9.4 runs) — while an INPUT `rename=` (and
         // PROC DATASETS RENAME, proc.zig) stores the new spelling.
         if (!input and std.ascii.eqlIgnoreCase(o, n)) continue;
-        ds.columns.items[ci].name = try ds.arena.dupe(u8, n);
+        const renamed = try ds.arena.dupe(u8, n);
+        if (ds.sorted_by) |keys| {
+            for (keys, 0..) |key, rank| {
+                if (!std.ascii.eqlIgnoreCase(key.name, o)) continue;
+                const updated = try ds.arena.dupe(@import("dataset.zig").SortedKey, keys);
+                updated[rank].name = renamed;
+                ds.sorted_by = updated;
+                break;
+            }
+        }
+        ds.columns.items[ci].name = renamed;
     }
 }
 
@@ -3295,6 +3305,16 @@ fn filterColumns(a: std.mem.Allocator, ds: *Dataset, mask: []const bool) !void {
     var cols: std.ArrayList(@TypeOf(ds.columns.items[0])) = .empty;
     for (kept.items) |ci| try cols.append(ds.arena, ds.columns.items[ci]);
     ds.columns = cols;
+    // Only an uninterrupted leading prefix still proves an ordering.
+    if (ds.sorted_by) |keys| {
+        for (keys, 0..) |key, i| {
+            if (ds.indexOf(key.name) != null) continue;
+            ds.sorted_by = if (i > 0) keys[0..i] else null;
+            ds.sorted_nodupkey = false;
+            ds.sorted_noduprec = false;
+            break;
+        }
+    }
 }
 
 fn nameIn(list: []const []const u8, name: []const u8) bool {

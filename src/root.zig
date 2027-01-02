@@ -365,6 +365,9 @@ test {
     _ = @import("sysfunc_args.zig");
     _ = @import("sql.zig");
     _ = @import("engine/root.zig");
+    _ = @import("engine/batch.zig");
+    _ = @import("engine/delivery.zig");
+    _ = @import("dsfns.zig");
     _ = @import("engine/external_sort.zig");
     _ = @import("engine/dataset_sort.zig");
     _ = @import("engine/stream_sort.zig");

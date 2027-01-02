@@ -22,6 +22,12 @@ pub const Budget = struct {
         };
     }
 
+    fn updatePeak(self: *Budget) void {
+        if (self.used <= self.peak) return;
+        self.peak = self.used;
+        if (@import("resources.zig").active) |c| c.operator_peak = @max(c.operator_peak, self.peak);
+    }
+
     fn fits(self: *Budget, extra: usize) bool {
         if (extra > self.limit -| self.used) {
             self.exceeded = true;
@@ -35,7 +41,7 @@ pub const Budget = struct {
         if (!self.fits(len)) return null;
         const ptr = self.parent.rawAlloc(len, alignment, ret_addr) orelse return null;
         self.used += len;
-        self.peak = @max(self.peak, self.used);
+        self.updatePeak();
         return ptr;
     }
 
@@ -47,7 +53,7 @@ pub const Budget = struct {
             if (!self.fits(extra)) return false;
             if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
             self.used += extra;
-            self.peak = @max(self.peak, self.used);
+            self.updatePeak();
             return true;
         }
         if (!self.parent.rawResize(memory, alignment, new_len, ret_addr)) return false;
@@ -62,7 +68,7 @@ pub const Budget = struct {
             if (!self.fits(extra)) return null;
             const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
             self.used += extra;
-            self.peak = @max(self.peak, self.used);
+            self.updatePeak();
             return ptr;
         }
         const ptr = self.parent.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;

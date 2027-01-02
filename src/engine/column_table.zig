@@ -88,9 +88,12 @@ pub fn trimTrailingSpaces(src: []const u8) []const u8 {
 }
 
 /// Compute raw fixed-width bytes per row for a schema.
-pub fn rowByteWidth(schema: []const ColSpec) usize {
+pub fn rowByteWidth(schema: []const ColSpec) error{SchemaMismatch}!usize {
     var total: usize = 0;
-    for (schema) |c| total += c.stride();
+    for (schema) |c| {
+        if (c.width == 0 or c.width != c.stride()) return error.SchemaMismatch;
+        total = std.math.add(usize, total, c.width) catch return error.SchemaMismatch;
+    }
     return total;
 }
 
@@ -102,7 +105,14 @@ pub const DataChunk = struct {
     col_data: [][]u8,
     col_strides: []usize,
 
+    /// The two column arrays are fixed costs, even for a one-row batch.
+    pub fn descriptorBytes(columns: usize) error{SchemaMismatch}!usize {
+        return std.math.mul(usize, columns, @sizeOf([]u8) + @sizeOf(usize)) catch error.SchemaMismatch;
+    }
+
     pub fn init(allocator: std.mem.Allocator, schema: []const ColSpec, capacity: usize) Error!DataChunk {
+        _ = try descriptorBytes(schema.len);
+        _ = std.math.mul(usize, try rowByteWidth(schema), capacity) catch return error.SchemaMismatch;
         const col_data = try allocator.alloc([]u8, schema.len);
         errdefer allocator.free(col_data);
         const col_strides = try allocator.alloc(usize, schema.len);
@@ -155,6 +165,7 @@ pub const ColumnTable = struct {
 
     pub fn init(allocator: std.mem.Allocator, pool: *BufferPool, schema_in: []const ColSpec) Error!ColumnTable {
         const ncols = schema_in.len;
+        const rbytes = try rowByteWidth(schema_in);
         const schema = try allocator.alloc(ColSpec, ncols);
         errdefer allocator.free(schema);
         var names_duped: usize = 0;
@@ -166,7 +177,6 @@ pub const ColumnTable = struct {
         const col_blocks = try allocator.alloc(std.ArrayList(BlockId), ncols);
         errdefer allocator.free(col_blocks);
 
-        var rbytes: usize = 0;
         for (schema_in, 0..) |c, i| {
             const st = c.stride();
             if (st > pool.block_size) return error.OutOfBufferMemory;
@@ -178,7 +188,6 @@ pub const ColumnTable = struct {
             names_duped += 1;
             rpb[i] = @max(@as(usize, 1), pool.block_size / st);
             col_blocks[i] = .empty;
-            rbytes += st;
         }
 
         return .{
@@ -292,6 +301,11 @@ pub const TableWriter = struct {
 
     pub fn appendRow(self: *TableWriter, values: []const Value) Error!void {
         if (values.len != self.table.schema.len) return error.SchemaMismatch;
+        // The PDV handles SAS assignment truncation. A storage mismatch
+        // must not silently trim a value or advance only some columns.
+        for (self.table.schema, values) |col, value| {
+            if (col.kind == .char and value == .str and value.str.len > col.width) return error.SchemaMismatch;
+        }
         for (self.table.schema, 0..) |col, c| {
             const dst = try self.nextCell(c);
             switch (col.kind) {
@@ -331,9 +345,10 @@ pub const TableWriter = struct {
     /// Append a row from a slice of per-column raw cell slices.
     pub fn appendRawCells(self: *TableWriter, cells: []const []const u8) Error!void {
         if (cells.len != self.table.schema.len) return error.SchemaMismatch;
-        for (self.table.schema, 0..) |col, c| {
+        for (self.table.schema, cells) |col, cell| if (cell.len != col.width) return error.SchemaMismatch;
+        for (cells, 0..) |cell, c| {
             const dst = try self.nextCell(c);
-            @memcpy(dst, cells[c][0..col.width]);
+            @memcpy(dst, cell);
         }
         self.table.row_count += 1;
     }
@@ -512,3 +527,27 @@ pub const TableScanner = struct {
         return self.pinned_buf[proj_i].?[r * st .. (r + 1) * st];
     }
 };
+
+test "overflowing row and chunk sizes fail before allocating" {
+    const t = std.testing;
+    const max = std.math.maxInt(usize);
+    try t.expectError(error.SchemaMismatch, rowByteWidth(&.{ ColSpec.char("a", max), ColSpec.num("b") }));
+    try t.expectError(error.SchemaMismatch, DataChunk.descriptorBytes(max));
+    try t.expectError(error.SchemaMismatch, DataChunk.init(t.allocator, &.{ColSpec.num("x")}, max / 8 + 1));
+}
+
+test "a character wider than storage cannot advance part of a row" {
+    const t = std.testing;
+    var pool = try BufferPool.init(t.allocator, null, null, 65536, 4096);
+    defer pool.deinit();
+    var table = try ColumnTable.init(t.allocator, &pool, &.{ ColSpec.num("id"), ColSpec.char("s", 2) });
+    defer table.deinit();
+    var w = try table.writer();
+    defer w.finish();
+    try t.expectError(error.SchemaMismatch, w.appendRow(&.{ .{ .num = 77 }, .{ .str = "ABC" } }));
+    try t.expectError(error.SchemaMismatch, w.appendRawCells(&.{ "12345678", "X" }));
+    try t.expectEqual(0, table.row_count);
+    try t.expectEqual(0, table.blockCount());
+    try w.appendRow(&.{ .{ .num = 42 }, .{ .str = "AB" } });
+    try t.expectEqual(1, table.row_count);
+}

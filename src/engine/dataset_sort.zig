@@ -100,6 +100,7 @@ fn execute(budget: *Budget, io: ?std.Io, ds: *Dataset, opts: Options) !sort_mod.
         .block_size = opts.block_size,
     });
     if (dest.rows.items.len != ds.rowCount()) return error.IncompleteRead;
+    try @import("cancel.zig").check(.publish);
     ds.rows.deinit(ds.arena);
     ds.rows = dest.rows;
     if (trace_plan) std.debug.print("OPENSAS_PLAN scan=memory columns={d} op=sort sink=memory rows={d} batches={d} output={d} limit={d} peak={d} runs={d} passes={d} spill_write={d} spill_read={d}\n", .{

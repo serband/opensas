@@ -134,6 +134,7 @@ pub fn procInputObs(arena: std.mem.Allocator, ds: *Dataset, toks: []const Token,
 fn procInputWith(arena: std.mem.Allocator, ds: *Dataset, opts: []const Token, wstmt: ?[]const Token, diags: *diag.Diagnostics, strict: bool) diag.Error!ProcInput {
     if (opts.len == 0 and wstmt == null and !io.globalObsActive()) return .{ .ds = ds };
     const copy = try dupDataset(arena, ds);
+    copy.label = ds.label;
     copy.ds_type = ds.ds_type; // STAT-DATASET-001: the filtered copy keeps the member's TYPE=
     var optdiags = diag.Diagnostics.init(arena); // local: PROC dataset-option WARNINGS drop here (.err promoted below)
     // ponytail: PROC data= is INPUT, but dataset-option WARNINGS are dropped
@@ -149,7 +150,6 @@ fn procInputWith(arena: std.mem.Allocator, ds: *Dataset, opts: []const Token, ws
     // finishResolve, BUG-wherestmtobsorder).
     var srcobs: ?[]const usize = null;
     if (strict) {
-        copy.label = ds.label;
         var i: usize = 0;
         while (i < opts.len) {
             const o = dsoptKey(opts, i) orelse {
@@ -212,6 +212,7 @@ fn procInputWith(arena: std.mem.Allocator, ds: *Dataset, opts: []const Token, ws
 fn dupDataset(arena: std.mem.Allocator, src: *const Dataset) !*Dataset {
     const ds = try arena.create(Dataset);
     ds.* = Dataset.init(arena, src.name);
+    ds.encoding = src.encoding;
     ds.sortseq_linguistic = src.sortseq_linguistic;
     for (src.columns.items) |c| try ds.columns.append(arena, c);
     for (src.rows.items) |r| try ds.rows.append(arena, r);
@@ -664,6 +665,7 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
         return;
     }
     if (diags.hasStepErrors()) return;
+    target.encoding = Dataset.session_encoding;
     target.sortseq_linguistic = linguistic;
 
     // A 0-observation input goes through the rest too: SAS still creates DUPOUT=,
@@ -681,6 +683,7 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
             .memory_limit = memory_limit,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.QueryCanceled => return @import("engine/cancel.zig").report(diags),
             error.MemoryBudgetTooSmall, error.OutOfBufferMemory => return diags.fail(error.ExecError, 0, "PROC SORT: MEMSIZE={d} is too small for the out-of-core sort of this dataset", .{memory_limit}),
             error.SpillIoError => return diags.fail(error.ExecError, 0, "PROC SORT: out-of-core sort could not create or use a spill file", .{}),
             else => return diags.fail(error.ExecError, 0, "PROC SORT: out-of-core sort failed ({s})", .{@errorName(err)}),
@@ -739,9 +742,7 @@ pub fn runSort(cx: ProcCtx, toks: []const Token) diag.Error!void {
     {
         const sk = try target.arena.alloc(@import("dataset.zig").SortedKey, keys.items.len);
         for (keys.items, sk) |k, *d| d.* = .{ .name = target.columns.items[k.idx].name, .desc = k.desc };
-        target.sorted_by = sk;
-        target.sorted_nodupkey = nodupkey;
-        target.sorted_noduprec = noduprec;
+        target.recordSort(sk, nodupkey, noduprec);
     }
 
     // OUT=X(keep=/drop=/rename=) applied AFTER the sort, so a BY variable that

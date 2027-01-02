@@ -251,8 +251,7 @@ pub const Store = struct {
         for (positions) |pos| @memcpy(try sorted.reserve(), try levels.row(pos));
         try sorted.finishWrites();
         std.mem.swap(work.Spool, &levels.spool, &sorted);
-        levels.page_rows = 0;
-        levels.page_first = 0;
+        levels.invalidatePages();
         return true;
     }
 

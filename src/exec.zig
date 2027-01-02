@@ -1098,6 +1098,7 @@ pub const Executor = struct {
     /// hold or at the end of the step, for `@` and `@@` alike.
     put_held: ?*std.ArrayList(u8) = null,
     put_held_owes: bool = false,
+    put_scratch: ?*std.heap.ArenaAllocator = null,
     vnext_idx: usize = 0, // CALL VNEXT cursor over PDV variables
 
     // filled by `scan`
@@ -1327,6 +1328,10 @@ pub const Executor = struct {
 
     /// Execute one DATA step, filling `out` with its observations.
     pub fn run(self: *Executor, program: ast.Program, out: *Dataset) Error!void {
+        var put_scratch = std.heap.ArenaAllocator.init(if (self.stream) |s| s.scratch else std.heap.page_allocator);
+        defer put_scratch.deinit();
+        if (self.diags.delivery != null) self.put_scratch = &put_scratch;
+        defer self.put_scratch = null;
         self.cur_out = out;
         self.lib.var_labels.clearRetainingCapacity(); // labels are per-step (like self.formats)
         // BUG-declaredobjnamevalue: register this step's component-object names
@@ -1731,11 +1736,15 @@ pub const Executor = struct {
             try self.pdv.set(nv, .{ .num = @floatFromInt(n) });
         }
 
+        defer if (self.stream) |*stream| {
+            stream.scratch.free(stream.names);
+            stream.names = &.{};
+        };
         if (self.stream) |*stream| {
             // The output names can change, but pack must read the original
             // PDV slots. Freeze both before a one-shot source can advance.
             try self.seedSchema(out);
-            const names = try self.arena.alloc([]const u8, out.columns.items.len);
+            const names = try stream.scratch.alloc([]const u8, out.columns.items.len);
             for (out.columns.items, names) |c, *name| name.* = c.name;
             stream.names = names;
             try self.renameOutputs(out);
@@ -1745,20 +1754,6 @@ pub const Executor = struct {
                 return;
             }
         }
-
-        var text: text_input.File = undefined;
-        if (self.stream) |stream| if (self.infile) |inf| {
-            const width = try self.externalWidth(inf);
-            const window = recordWindow(inf);
-            try text.open(self.io.?, stream.scratch, self.diags, inf.path, @min(width, inf.linesize orelse width), window.skip, window.take, inf.overflow == .flowover);
-            self.text_cursor = &text.cursor;
-        };
-        defer if (self.text_cursor) |c| {
-            self.stream.?.records_read = c.rows;
-            self.text_cursor = null;
-            self.li = .{};
-            text.close();
-        };
 
         // Per-iteration scratch (BUG-datastepoom): eval temporaries (every
         // upcase/strip/put/… result) went into the run arena and were never
@@ -1773,6 +1768,27 @@ pub const Executor = struct {
             std.heap.ArenaAllocator.init(scratch_allocator),
         };
         defer for (&scratch) |*s| s.deinit();
+        var text: text_input.File = undefined;
+        if (self.stream) |stream| if (self.infile) |inf| {
+            // Reserve both initial iteration buffers before opening a
+            // non-rewindable source. Freeing the last allocation rewinds
+            // the arena while retaining its backing node for evaluation.
+            for (&scratch) |*iteration| {
+                const temp = iteration.allocator();
+                temp.free(try temp.alloc(u8, 128));
+            }
+            const width = try self.externalWidth(inf);
+            const window = recordWindow(inf);
+            try text.open(self.io.?, stream.scratch, self.diags, inf.path, @min(width, inf.linesize orelse width), window.skip, window.take, inf.overflow == .flowover);
+            self.text_cursor = &text.cursor;
+        };
+        defer if (self.text_cursor) |c| {
+            self.stream.?.records_read = c.rows;
+            self.text_cursor = null;
+            self.li = .{};
+            text.close();
+        };
+
         var cur: usize = 0;
         const saved_arena = self.ev.arena;
         const saved_state = self.ev.state_arena;
@@ -1810,6 +1826,7 @@ pub const Executor = struct {
         };
 
         while (true) {
+            try @import("engine/cancel.zig").checkpoint(.data, self.diags);
             if (self.stream != null) self.pdv.value_arena = self.ev.arena;
             self.file = null; // FILE is executable: each iteration starts at the log
             for (self.pdv.vars.items) |*v| {
@@ -6266,7 +6283,9 @@ pub const Executor = struct {
         const base = self.link_stack.items.len;
         defer self.link_stack.shrinkRetainingCapacity(base);
         var on_detour = false;
-        while (true) {
+        var poll: u8 = 0;
+        while (true) : (poll +%= 1) {
+            if (poll == 0) try @import("engine/cancel.zig").checkpoint(.data, self.diags);
             // NOTE-linkimplicitreturn: falling off the END of the op stream is
             // the step's implied RETURN — "Every DATA step has an implied
             // RETURN as its last executable statement" (Statements p.325) —
@@ -6471,6 +6490,7 @@ pub const Executor = struct {
     }
 
     fn runStmts(self: *Executor, stmts: []const ast.Stmt) Error!Flow {
+        try @import("engine/cancel.zig").checkpoint(.data, self.diags);
         for (stmts) |*s| {
             // Stamp FORMAT/INFORMAT/LABEL onto vars defined so far, so a V-attribute
             // function reading them mid-step sees them (EXEC-varattr). Guarded so a
@@ -8942,13 +8962,18 @@ pub const Executor = struct {
         self.put_held = null;
         self.put_held_owes = false;
         self.put_cursor = null;
-        try b.append(self.arena, '\n');
+        try self.finishPutLine(b);
     }
 
     /// PUTLOG writes to the log even while a FILE statement is active: the
     /// external-file destination and its column pointer are set aside for the
     /// statement and restored afterwards.
     fn runPut(self: *Executor, items: []const ast.PutItem) Error!void {
+        // A DO loop can execute millions of PUTs within one PDV iteration.
+        // Recycle only formatting temporaries, never PDV values or held text.
+        defer if (self.put_scratch) |scratch| {
+            _ = scratch.reset(.retain_capacity);
+        };
         if (items.len == 0 or items[0] != .to_log) {
             // A held line belongs to its destination: writing elsewhere ends it,
             // so its column pointer never carries into another buffer.
@@ -9078,7 +9103,7 @@ pub const Executor = struct {
                 // `put a[i]` (runtime index) / `put a[*]` (every element) — BUG-putarrayref
                 .array_elem => |ae| {
                     // special-list array members come from the live PDV (GH#48)
-                    const elements = if (ae.special) |k| try eval.specialArrayMembers(self.arena, self.pdv, ae.name, k) else ae.elements;
+                    const elements = if (ae.special) |k| try eval.specialArrayMembers(self.putTemp(), self.pdv, ae.name, k) else ae.elements;
                     // one element for `a[i]`, every element for `a[*]`
                     var first: usize = 0;
                     var end: usize = elements.len;
@@ -9109,7 +9134,7 @@ pub const Executor = struct {
                                 if (std.ascii.startsWithIgnoreCase(nm, "_temp_")) {
                                     try self.putWriteSlice(ae.name);
                                     try self.putWriteByte('[');
-                                    try self.putWriteSlice(try std.fmt.allocPrint(self.arena, "{d}", .{pos}));
+                                    try self.putWriteSlice(try std.fmt.allocPrint(self.putTemp(), "{d}", .{pos}));
                                     try self.putWriteByte(']');
                                 } else {
                                     try self.putWriteSlice(nm);
@@ -9122,7 +9147,7 @@ pub const Executor = struct {
                             const pa = peelAlign(f);
                             const ml = peelColon(pa.fmt);
                             if (ml.colon) {
-                                const txt = try format.apply(self.arena, ev_, ml.fmt.?);
+                                const txt = try format.apply(self.putTemp(), ev_, ml.fmt.?);
                                 try self.emitPutValue(.{ .str = std.mem.trim(u8, txt, " ") }, null, .none);
                             } else {
                                 try self.emitPutValue(ev_, ml.fmt, pa.al);
@@ -9186,7 +9211,7 @@ pub const Executor = struct {
                             // quoting still sees the final field exactly as
                             // written; `-R`/`-L` justification within a field
                             // width is meaningless once the field is trimmed away.
-                            const s = try format.apply(self.arena, val, ml.fmt.?);
+                            const s = try format.apply(self.putTemp(), val, ml.fmt.?);
                             try self.emitPutValue(.{ .str = std.mem.trim(u8, s, " ") }, null, .none);
                         } else {
                             // explicit `put x fmt.` wins; otherwise honour the variable's
@@ -9265,7 +9290,7 @@ pub const Executor = struct {
         }
         const n = toF64(self.pdv.get(len_var) orelse Value.missing);
         const take: usize = if (!(n >= 1)) 0 else if (n >= @as(f64, @floatFromInt(w))) w else @intFromFloat(n);
-        const out = try self.arena.alloc(u8, take);
+        const out = try self.putTemp().alloc(u8, take);
         @memset(out, ' ');
         const copy = @min(take, value.len);
         @memcpy(out[0..copy], value[0..copy]);
@@ -9348,7 +9373,7 @@ pub const Executor = struct {
             const base = if (startsWithI(name, "first.")) name[6..] else name[5..];
             const bcase = if (self.pdv.indexOf(base)) |i| self.pdv.vars.items[i].name else base;
             const prefix: []const u8 = if (startsWithI(name, "first.")) "FIRST." else "LAST.";
-            return try std.fmt.allocPrint(self.arena, "{s}{s}", .{ prefix, bcase });
+            return try std.fmt.allocPrint(self.putTemp(), "{s}{s}", .{ prefix, bcase });
         }
         if (eqi(name, "_n_")) return "_N_";
         if (eqi(name, "_error_")) return "_ERROR_";
@@ -9377,7 +9402,7 @@ pub const Executor = struct {
             // character variable holds no bytes yet lists as the one blank a
             // blank value does.
             if (self.resolveFormat(v.name)) |f| {
-                const text = std.mem.trim(u8, try format.apply(self.arena, v.value, peelAlign(f).fmt orelse f), " ");
+                const text = std.mem.trim(u8, try format.apply(self.putTemp(), v.value, peelAlign(f).fmt orelse f), " ");
                 try self.putWriteSlice(if (text.len == 0) " " else text);
             } else if (v.value == .str) {
                 // a character value too, as `put s=;` writes it (SAS 9.4: `s=pad`)
@@ -9447,7 +9472,7 @@ pub const Executor = struct {
 
     /// Write one PUT item (a literal, a formatted or list value, `name=value`).
     fn putWriteSlice(self: *Executor, s: []const u8) Error!void {
-        if (self.put_unit) |u| return u.appendSlice(self.arena, s);
+        if (self.put_unit) |u| return u.appendSlice(self.putTemp(), s);
         try self.putCommit(s);
     }
 
@@ -9528,9 +9553,27 @@ pub const Executor = struct {
         self.put_cursor = pos;
     }
 
+    fn putTemp(self: *Executor) std.mem.Allocator {
+        return if (self.put_scratch) |scratch| scratch.allocator() else self.arena;
+    }
+
     fn putNewline(self: *Executor) Error!void {
         self.put_cursor = null;
-        try self.putBuf().append(self.arena, '\n');
+        try self.finishPutLine(self.putBuf());
+    }
+
+    fn finishPutLine(self: *Executor, buf: *std.ArrayList(u8)) Error!void {
+        try buf.append(self.arena, '\n');
+        const delivery = self.diags.delivery orelse return;
+        if (buf.items.len < @import("engine/delivery.zig").chunk) return;
+        if (buf == &self.log) {
+            try self.diags.releaseLines(buf);
+        } else if (buf == &self.print_out) {
+            try delivery.out.appendSlice(self.diags.arena, buf.items);
+            buf.clearRetainingCapacity();
+            delivery.drainListing();
+            if (delivery.listing.failure != null) return error.ExecError;
+        }
     }
 
     /// Length of the line currently being built in the put buffer (bytes since the
@@ -9557,7 +9600,7 @@ pub const Executor = struct {
             .str => |s| s,
             // SAS default numeric format (BEST12.) — trims f64 noise; a
             // missing writes the MISSING= char or its special letter.
-            .num => |x| try format.bestNum(self.arena, x),
+            .num => |x| try format.bestNum(self.putTemp(), x),
         };
     }
 
@@ -9576,7 +9619,7 @@ pub const Executor = struct {
     /// for a blank value (BUG-leadingblanks).
     fn emitNamedValue(self: *Executor, val: Value, name: []const u8, explicit: ?[]const u8) Error!void {
         const text = if (explicit orelse self.resolveFormat(name)) |f|
-            try format.apply(self.arena, val, peelAlign(f).fmt orelse f)
+            try format.apply(self.putTemp(), val, peelAlign(f).fmt orelse f)
         else
             try self.putValueText(val);
         const stripped = std.mem.trim(u8, text, " ");
@@ -9589,7 +9632,7 @@ pub const Executor = struct {
         // leading and trailing blanks, and a blank value as one blank (SAS:
         // v='           .' lists as `.`; `put e a;` with a blank e is `  ab`).
         if (explicit == null and al == .none and val == .str) {
-            const rendered = if (assigned) |fmt| try format.apply(self.arena, val, fmt) else val.str;
+            const rendered = if (assigned) |fmt| try format.apply(self.putTemp(), val, fmt) else val.str;
             const stripped = std.mem.trim(u8, rendered, " ");
             return self.emitPutValue(.{ .str = if (stripped.len == 0) " " else stripped }, null, .none);
         }
@@ -9597,7 +9640,7 @@ pub const Executor = struct {
         // An explicitly formatted PUT item retains the requested width.
         if (explicit == null and al == .none and val == .num) {
             if (assigned) |fmt| {
-                const rendered = try format.apply(self.arena, val, fmt);
+                const rendered = try format.apply(self.putTemp(), val, fmt);
                 return self.emitPutValue(.{ .str = std.mem.trim(u8, rendered, " ") }, null, .none);
             }
         }
@@ -9615,12 +9658,12 @@ pub const Executor = struct {
         if (std.mem.indexOfScalar(u8, raw, dlm) == null and std.mem.indexOfAny(u8, raw, "\"\n\r") == null)
             return self.putWriteSlice(raw);
         var q: std.ArrayList(u8) = .empty;
-        try q.append(self.arena, '"');
+        try q.append(self.putTemp(), '"');
         for (raw) |c| {
-            if (c == '"') try q.append(self.arena, '"');
-            try q.append(self.arena, c);
+            if (c == '"') try q.append(self.putTemp(), '"');
+            try q.append(self.putTemp(), c);
         }
-        try q.append(self.arena, '"');
+        try q.append(self.putTemp(), '"');
         try self.putWriteSlice(q.items);
     }
 
@@ -9663,13 +9706,13 @@ pub const Executor = struct {
 
     fn emitFieldText(self: *Executor, val: Value, fmt: ?[]const u8, al: PutAlign) Error![]const u8 {
         if (al == .none) {
-            return if (fmt) |f| try format.apply(self.arena, val, f) else try self.putValueText(val);
+            return if (fmt) |f| try format.apply(self.putTemp(), val, f) else try self.putValueText(val);
         }
-        const s = if (fmt) |f| try format.apply(self.arena, val, f) else switch (val) {
+        const s = if (fmt) |f| try format.apply(self.putTemp(), val, f) else switch (val) {
             .str => |x| x,
-            .num => |x| try format.bestNum(self.arena, x),
+            .num => |x| try format.bestNum(self.putTemp(), x),
         };
-        return justifyField(self.arena, s, al) catch s;
+        return justifyField(self.putTemp(), s, al) catch s;
     }
 
     /// Re-justify a width-padded field: trim the blanks, repad on the requested side
@@ -9862,6 +9905,8 @@ pub const Executor = struct {
         if (out.columns.items.len == 0) try self.seedSchema(out);
         if (self.work_output) |capture| {
             if (capture.append(out, self.pdv) catch |err| {
+                if (err == error.MemoryBudgetTooSmall)
+                    return self.diags.fail(error.ExecError, 0, "MEMSIZE={d} is too small for one WORK row of {s}", .{ capture.budget.limit, out.name });
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 return self.diags.fail(error.ExecError, 0, "Cannot write WORK member {s} ({t})", .{ out.name, err });
             }) return;

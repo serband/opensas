@@ -3,11 +3,33 @@ const std = @import("std");
 const native = @import("../sas7bdat.zig");
 const Dataset = @import("../dataset.zig").Dataset;
 const work = @import("work.zig");
+const Snapshot = @import("member_files.zig").Snapshot;
 const Budget = @import("budget.zig").Budget;
 
+/// A directory member may need labels and CSV changes alongside its rows.
+/// Keep the sealed file private until the caller has staged all of them.
+pub const Pending = struct {
+    file: ?std.Io.File.Atomic = null,
+    expected: Snapshot,
+    aliases: []const []const u8,
+};
+
 pub const Target = union(enum) {
-    native: []const u8,
+    native: struct { path: []const u8, pending: ?*Pending = null },
     work: *work.Spool,
+
+    pub fn directory(arena: std.mem.Allocator, path: []const u8, expected: Snapshot, aliases: []const []const u8) !Target {
+        const pending = try arena.create(Pending);
+        pending.* = .{ .expected = expected, .aliases = aliases };
+        return .{ .native = .{ .path = path, .pending = pending } };
+    }
+
+    pub fn discardPending(self: Target, io: std.Io) void {
+        if (self != .native) return;
+        const pending = self.native.pending orelse return;
+        if (pending.file) |*file| file.deinit(io);
+        pending.file = null;
+    }
 };
 
 pub const Writer = struct {
@@ -18,10 +40,11 @@ pub const Writer = struct {
 
     pub fn open(budget: *Budget, io: std.Io, target: Target, ds: *const Dataset) !Writer {
         switch (target) {
-            .native => |path| {
+            .native => |dest| {
                 var w = try native.StreamWriter.prepare(budget.allocator(), ds);
                 errdefer w.deinit(io);
-                try w.openAtomic(io, path);
+                const old = if (dest.pending) |pending| pending.expected.native else null;
+                try w.openAtomicPermissions(io, dest.path, if (old) |v| v.stat.permissions else .default_file);
                 return .{ .target = target, .width = w.rawRowBytes(), .disk = w };
             },
             .work => |spool| {
@@ -45,8 +68,12 @@ pub const Writer = struct {
     /// WORK stays staged until its descriptor and rows can be installed
     /// together by the library. The caller owns the spool on every exit.
     pub fn finish(self: *Writer, replace: bool) !void {
+        try @import("cancel.zig").check(.output);
         if (self.disk) |*w| {
-            if (replace) try w.finish() else try w.finishNew();
+            if (self.target.native.pending) |pending| {
+                if (pending.file != null) return error.Damaged;
+                pending.file = try w.seal();
+            } else if (replace) try w.finish() else try w.finishNew();
         }
     }
 

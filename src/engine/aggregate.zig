@@ -134,7 +134,7 @@ fn Entry(comptime State: type) type {
 }
 
 fn collect(comptime State: type, layout: Layout, map: *std.StringHashMapUnmanaged([]State), table_allocator: Allocator, a: Allocator, input: anytype, stats: *Metrics) ![]Entry(State) {
-    const raw = try a.alloc(u8, ct.rowByteWidth(layout.schema));
+    const raw = try a.alloc(u8, try ct.rowByteWidth(layout.schema));
     while (try input.nextRawInto(raw)) {
         stats.selected += 1;
         const key = raw[0..layout.width];

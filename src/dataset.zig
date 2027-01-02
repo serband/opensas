@@ -40,6 +40,9 @@ pub const Dataset = struct {
     /// "Data Set Type" are blank). Set by the TYPE= output data set option or by
     /// a procedure writing a special data set; a DATA step SET never copies it.
     ds_type: ?[]const u8 = null,
+    /// Native SAS encoding id. New datasets use UTF-8. V5 transport
+    /// has no encoding tag. This records the descriptor, without transcoding.
+    encoding: ?u8 = session_encoding,
     /// Set when an output encryption request reached a writer path that cannot
     /// honor it. The member must not be written (neither encrypted nor plain).
     write_blocked: bool = false,
@@ -91,6 +94,7 @@ pub const Dataset = struct {
         const a = ds.arena;
         ds.label = if (src.label) |l| try a.dupe(u8, l) else null;
         ds.ds_type = if (src.ds_type) |t| try a.dupe(u8, t) else null;
+        ds.encoding = src.encoding;
         ds.write_blocked = src.write_blocked;
         ds.sortseq_linguistic = src.sortseq_linguistic;
         ds.sorted_nodupkey = src.sorted_nodupkey;
@@ -131,6 +135,17 @@ pub const Dataset = struct {
         // Copy handles to stack before deinit because `self` may reside in `oa`.
         oa.deinit();
         bk.destroy(oa);
+    }
+
+    pub const session_encoding: u8 = 20;
+    // SAS 9.4 M9 reports only the first 127 sort ranks, even when the
+    // operation compares more keys. Apply this limit only to metadata.
+    pub const max_sort_rank = 127;
+
+    pub fn recordSort(self: *Dataset, keys: []const SortedKey, nodupkey: bool, noduprec: bool) void {
+        self.sorted_by = if (keys.len == 0) null else keys[0..@min(keys.len, max_sort_rank)];
+        self.sorted_nodupkey = keys.len != 0 and nodupkey;
+        self.sorted_noduprec = keys.len != 0 and noduprec;
     }
 
     pub fn stamp(self: *Dataset) void {

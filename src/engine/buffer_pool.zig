@@ -68,7 +68,7 @@ pub const BufferPool = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io,
     spill_parent: ?std.Io.Dir = null,
-    spill_file: ?std.Io.File = null,
+    spill_file: ?@import("resources.zig").File = null,
     spill_file_name: ?[]u8 = null,
     spill_unlinked: bool = false,
 
@@ -113,7 +113,7 @@ pub const BufferPool = struct {
     /// Create and immediately unlink the pool's unique spill file inside an
     /// already-open candidate directory. On success the pool owns `dir`; on
     /// error the caller still owns and closes it.
-    fn openSpillFile(self: *BufferPool, allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) Error!void {
+    fn openSpillFile(self: *BufferPool, allocator: ?std.mem.Allocator, io: std.Io, dir: std.Io.Dir) Error!void {
         const file_perms: std.Io.File.Permissions = if (builtin.os.tag == .windows)
             .default_file
         else
@@ -133,11 +133,14 @@ pub const BufferPool = struct {
                 error.PathAlreadyExists => continue,
                 else => return error.SpillIoError,
             };
-            const name_copy = allocator.dupe(u8, file_name) catch |err| {
+            // A detached anonymous handle never uses the name again.
+            // Do not let its random length consume the final bytes of
+            // a WORK budget when the first full buffer spills.
+            const name_copy = if (allocator) |a| a.dupe(u8, file_name) catch |err| {
                 file.close(io);
                 dir.deleteFile(io, file_name) catch {};
                 return err;
-            };
+            } else null;
             // The open descriptor keeps the blocks addressable; unlink now so
             // neither cleanup-on-exit nor a crash can leave the data behind.
             // Zig opens Windows files with FILE_SHARE_DELETE; NTFS supports
@@ -147,13 +150,13 @@ pub const BufferPool = struct {
             // instead of silently operating without crash cleanup.
             if (dir.deleteFile(io, file_name)) |_| {
                 self.spill_parent = dir;
-                self.spill_file = file;
+                self.spill_file = .{ .raw = file };
                 self.spill_file_name = name_copy;
                 self.spill_unlinked = true;
                 return;
             } else |_| {
                 file.close(io);
-                allocator.free(name_copy);
+                if (name_copy) |name| allocator.?.free(name);
                 dir.deleteFile(io, file_name) catch {};
                 return error.SpillIoError;
             }
@@ -183,8 +186,8 @@ pub const BufferPool = struct {
 
     /// Use the identical directory policy and unlink-before-write guarantee
     /// for session WORK. No pool blocks are allocated. Only the handle moves.
-    pub fn anonymousFile(a: std.mem.Allocator, io: std.Io) Error!std.Io.File {
-        var pool = try initAuto(a, io, 0, 4096);
+    pub fn anonymousFile(a: std.mem.Allocator, io: std.Io) Error!@import("resources.zig").File {
+        var pool = try initAutoImpl(a, io, 0, 4096, false);
         defer pool.deinit();
         const file = pool.spill_file orelse return error.SpillIoError;
         std.debug.assert(pool.spill_unlinked);
@@ -202,6 +205,10 @@ pub const BufferPool = struct {
         memory_limit: usize,
         block_size: usize,
     ) Error!BufferPool {
+        return initAutoImpl(allocator, io_opt, memory_limit, block_size, true);
+    }
+
+    fn initAutoImpl(allocator: std.mem.Allocator, io_opt: ?std.Io, memory_limit: usize, block_size: usize, retain_name: bool) Error!BufferPool {
         var bp = basePool(allocator, io_opt, memory_limit, block_size);
         if (io_opt) |io| {
             const candidates = spill.candidates();
@@ -212,7 +219,7 @@ pub const BufferPool = struct {
                     if (must_use) return error.SpillIoError;
                     continue;
                 };
-                if (bp.openSpillFile(allocator, io, dir)) |_| {
+                if (bp.openSpillFile(if (retain_name) allocator else null, io, dir)) |_| {
                     return bp;
                 } else |err| switch (err) {
                     error.OutOfMemory => {
@@ -430,7 +437,7 @@ pub const BufferPool = struct {
         const b = &self.blocks.items[vid];
         const buf = b.data.?;
 
-        if (self.spill_file) |file| {
+        if (self.spill_file) |*file| {
             if (b.dirty or !b.on_disk) {
                 const io = self.io orelse return error.SpillIoError;
                 const offset: u64 = @as(u64, b.disk_slot) * @as(u64, self.block_size);

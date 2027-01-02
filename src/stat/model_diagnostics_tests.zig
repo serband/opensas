@@ -448,3 +448,39 @@ test "fitted model does not treat unseen interaction levels as references at zer
     try t.expect((try scorer.next()).?.prediction == null);
     try t.expectApproxEqAbs(@as(f64, 3), (try scorer.next()).?.prediction.?.mean, 1e-10);
 }
+
+test "cancellation releases partial models and preserves the previous store" {
+    const cancel = @import("../engine/cancel.zig");
+    var budget = Budget{ .parent = t.allocator, .limit = 96 * 1024 };
+    defer std.debug.assert(budget.used == 0);
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model", .data = "previous contents" });
+    {
+        var original = try trainClass(&budget);
+        defer original.deinit();
+        for ([_]cancel.Point{ .model_write, .model_publish }) |point| {
+            var token = cancel.Token{ .at = point, .skip = if (point == .model_write) 30 else 0 };
+            const saved = cancel.bind(&token);
+            defer _ = cancel.bind(saved);
+            try t.expectError(error.QueryCanceled, original.save(t.io, tmp.dir, "model", .{ .replace = true }));
+            const bytes = try tmp.dir.readFileAlloc(t.io, "model", t.allocator, .limited(100));
+            defer t.allocator.free(bytes);
+            try t.expectEqualStrings("previous contents", bytes);
+            var it = tmp.dir.iterate();
+            try t.expectEqualStrings("model", (try it.next(t.io)).?.name);
+            try t.expect((try it.next(t.io)) == null);
+        }
+        try original.save(t.io, tmp.dir, "model", .{ .replace = true });
+    }
+    for ([_]usize{ 10, 30 }) |skip| {
+        var token = cancel.Token{ .at = .model_read, .skip = skip };
+        const saved = cancel.bind(&token);
+        defer _ = cancel.bind(saved);
+        try t.expectError(error.QueryCanceled, stream.FittedModel.restore(&budget, t.io, tmp.dir, "model"));
+        try t.expectEqual(0, budget.used);
+    }
+    var restored = try stream.FittedModel.restore(&budget, t.io, tmp.dir, "model");
+    defer restored.deinit();
+    try checkClass(&budget, &restored);
+}

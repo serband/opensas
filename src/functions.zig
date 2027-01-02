@@ -656,7 +656,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     }
     if (eqi(name, "attrc")) {
         if (args.len != 2) return badArity(ev, name, "2", args.len);
-        return .{ .str = try ev.arena.dupe(u8, dsfns.attrc(toNum(args[0]), try toStr(ev, args[1]))) };
+        return .{ .str = try dsfns.attrcOwned(ev.arena, toNum(args[0]), try toStr(ev, args[1])) };
     }
     if (eqi(name, "varnum")) {
         if (args.len != 2) return badArity(ev, name, "2", args.len);
@@ -714,7 +714,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     }
     if (eqi(name, "varinfmt")) { // n-th variable's read informat (EXEC-varattr: Column.informat)
         if (args.len != 2) return badArity(ev, name, "2", args.len);
-        return .{ .str = try ev.arena.dupe(u8, dsfns.varinfmt(toNum(args[0]), toNum(args[1]))) };
+        return .{ .str = try std.ascii.allocUpperString(ev.arena, dsfns.varinfmt(toNum(args[0]), toNum(args[1]))) };
     }
     if (eqi(name, "vartype")) {
         if (args.len != 2) return badArity(ev, name, "2", args.len);
@@ -726,7 +726,7 @@ pub fn dispatch(ev: *eval.Evaluator, name: []const u8, args: []const Value) eval
     }
     if (eqi(name, "varfmt")) {
         if (args.len != 2) return badArity(ev, name, "2", args.len);
-        return .{ .str = try ev.arena.dupe(u8, dsfns.varfmt(toNum(args[0]), toNum(args[1]))) };
+        return .{ .str = try std.ascii.allocUpperString(ev.arena, dsfns.varfmt(toNum(args[0]), toNum(args[1]))) };
     }
     if (eqi(name, "cexist")) {
         if (args.len < 1) return badArity(ev, name, "1 or 2", args.len);

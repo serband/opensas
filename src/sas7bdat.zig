@@ -49,6 +49,8 @@
 
 const std = @import("std");
 const Dataset = @import("dataset.zig").Dataset;
+const SortedKey = @import("dataset.zig").SortedKey;
+const NameRef = struct { text: usize, off: usize, len: usize, sort: u8 };
 const Value = @import("value.zig").Value;
 const Crypto = @import("sas7bdat_crypto.zig");
 
@@ -146,7 +148,7 @@ fn parseMetadata(a: std.mem.Allocator, bytes: []const u8, name: []const u8, lay:
     defer texts.deinit(a);
     var attrs = std.ArrayList(struct { off: usize, width: usize, is_char: bool }).empty;
     defer attrs.deinit(a);
-    var names = std.ArrayList(struct { text: usize, off: usize, len: usize }).empty;
+    var names = std.ArrayList(NameRef).empty;
     defer names.deinit(a);
     // COLUMN_FORMAT, one per column: INFORMAT + FORMAT + LABEL text-pool
     // triples, plus their width/decimal fields. Preserve width/digits: an
@@ -218,12 +220,12 @@ fn parseMetadata(a: std.mem.Allocator, bytes: []const u8, name: []const u8, lay:
                     }
                 },
                 sig_col_name => {
-                    // (w+8)-byte header, then 8-byte (text_idx, off, len, pad) entries.
+                    // (w+8)-byte header, then 8-byte (text_idx, off, len, sort, reserved) entries.
                     var e = soff + w + 8;
                     while (e + 8 <= soff + slen) : (e += 8) {
                         const ln = rd16(bytes, e + 4);
                         if (ln == 0) continue;
-                        try names.append(a, .{ .text = rd16(bytes, e), .off = rd16(bytes, e + 2), .len = ln });
+                        try names.append(a, .{ .text = rd16(bytes, e), .off = rd16(bytes, e + 2), .len = ln, .sort = bytes[e + 6] });
                     }
                 },
                 sig_col_format => {
@@ -328,9 +330,36 @@ fn parseMetadata(a: std.mem.Allocator, bytes: []const u8, name: []const u8, lay:
     // schema pages themselves were truncated mid-sweep — damaged, NOT a valid
     // empty dataset (a real 0-obs dataset still declares row_length > 0).
     if (row_len == 0) return error.Damaged;
+    ds.encoding = bytes[70];
+    if (u64f) try readSort(ds, bytes[rs_soff..][0..rs_slen], names.items);
     ds.ds_type = try readType(a, bytes, rs_soff, rs_slen, type_ref, texts.items, u64f);
     ds.label = try readDatasetLabel(a, bytes, rs_soff, rs_slen, label_ref, texts.items, u64f);
     return .{ .ds = ds, .cols = cols, .row_len = row_len, .row_count = row_count };
+}
+
+/// SAS 9.4 M9 x64 stores one-based ranks in COLUMN_NAME, with the high
+/// bit for DESCENDING. Only publish a complete permutation. The independent
+/// ROW_SIZE key count prevents stale flags from implying a new sort.
+fn readSort(ds: *Dataset, row: []const u8, names: []const NameRef) !void {
+    if (row.len < 762 or names.len != ds.columns.items.len) return;
+    const count = rd16(row, 760);
+    if (count == 0 or count > Dataset.max_sort_rank or count > names.len) return;
+    var indices: [Dataset.max_sort_rank]?usize = @splat(null);
+    var found: usize = 0;
+    for (names, 0..) |ref, i| {
+        if (ref.sort == 0) continue;
+        const rank = ref.sort & 0x7f;
+        if (rank == 0 or rank > count or indices[rank - 1] != null) return;
+        indices[rank - 1] = i;
+        found += 1;
+    }
+    if (found != count) return;
+    const keys = try ds.arena.alloc(SortedKey, count);
+    for (keys, 0..) |*key, j| {
+        const i = indices[j].?;
+        key.* = .{ .name = ds.columns.items[i].name, .desc = names[i].sort & 0x80 != 0 };
+    }
+    ds.recordSort(keys, row[758] & 0x80 != 0, row[758] & 0x40 != 0);
 }
 
 /// Parse an already-decrypted `.sas7bdat` image into a Dataset named `name`.
@@ -598,6 +627,8 @@ pub fn readWithOptions(a: std.mem.Allocator, bytes: []const u8, name: []const u8
 const sig_col_list = 0xFFFFFFFE;
 const w_min_page_size: usize = 8192;
 const w_max_page_size: usize = 1 << 24;
+// This writer emits a single column-attributes subheader with a 16-bit size.
+pub const max_writer_columns = (std.math.maxInt(u16) - 28) / 16;
 const w_phs: usize = 40;
 const w_sps: usize = 24;
 const w_pool_max: usize = 60000;
@@ -632,6 +663,8 @@ const CountsInfo = struct {
 };
 
 const RowSizeInfo = struct {
+    sort_count: usize,
+    sort_flags: u8,
     row_len: usize,
     row_count: usize,
     page_size: usize,
@@ -752,14 +785,15 @@ fn formatNameInto(buf: []u8, spec: FormatSpec) []const u8 {
 /// keeps metadata alive on an encrypted write→read round trip, where there is
 /// no `.labels` sidecar to restore it.
 fn fullFormatName(a: std.mem.Allocator, name: []const u8, width: usize, digits: usize) Error![]const u8 {
-    if (name.len == 0) return "";
+    // A numeric 4. or 8.2 has no text-pool name, only width/digits.
+    if (name.len == 0 and width == 0) return "";
     const spec = parseFormatSpec(name);
     if (spec.width > 0 or spec.digits > 0 or std.mem.indexOfScalar(u8, name, '.') != null) {
         return try a.dupe(u8, name);
     }
     if (width == 0 and digits == 0) return try a.dupe(u8, name);
     var buf: [96]u8 = undefined;
-    if (name.len >= buf.len) return try a.dupe(u8, name);
+    if (name.len > buf.len - 12) return try a.dupe(u8, name);
     @memcpy(buf[0..name.len], name);
     var n = name.len;
     if (width > 0) {
@@ -832,11 +866,12 @@ fn fillColSize(dst: []u8, ncol: usize) void {
     wr64(dst, 8, @intCast(ncol));
 }
 
-fn fillColName(dst: []u8, ncol: usize, pos: []const TextPos) void {
+fn fillColName(dst: []u8, ncol: usize, pos: []const TextPos, ranks: []const u8) void {
     writeSig(dst, sig_col_name);
     wr16(dst, 8, dst.len - 20);
     for (0..ncol) |i| {
         writeTextRef(dst[16 + i * 8 ..], makeRef(pos[i]));
+        if (ranks.len != 0) dst[16 + i * 8 + 6] = ranks[i];
     }
 }
 
@@ -914,6 +949,13 @@ fn fillRowSize(dst: []u8, info: RowSizeInfo) void {
     wr16(dst, 748, 1);
     wr16(dst, 750, info.max_name_len);
     wr16(dst, 752, info.max_label_len);
+    if (info.sort_count != 0) {
+        // Sorted files repeat the metadata count at ROW_SIZE +112.
+        wr64(dst, 112, @intCast(info.nsub_total + 2));
+        wr16(dst, 756, 2);
+        wr16(dst, 758, 2 | info.sort_flags);
+        wr16(dst, 760, info.sort_count);
+    }
     wr16(dst, 766, info.rows_per_data_page);
     wr64(dst, 776, @intCast(info.row_count));
     dst[795] = @intCast(info.mix_padding);
@@ -976,6 +1018,7 @@ const RowLayout = struct {
 /// Dataset keeps the declared widths.
 fn computeRowLayout(a: std.mem.Allocator, ds: *const Dataset) Error!RowLayout {
     const ncol = ds.columns.items.len;
+    if (ncol > max_writer_columns) return error.Unsupported;
     const widths = try a.alloc(usize, ncol);
     errdefer a.free(widths);
     const offs = try a.alloc(usize, ncol);
@@ -990,7 +1033,7 @@ fn computeRowLayout(a: std.mem.Allocator, ds: *const Dataset) Error!RowLayout {
             if (align_to != alignment) continue;
             widths[i] = width;
             offs[i] = row_len;
-            row_len += width;
+            row_len = std.math.add(usize, row_len, width) catch return error.Unsupported;
         }
     }
     const has_numeric = row_len > 0;
@@ -1003,9 +1046,10 @@ fn computeRowLayout(a: std.mem.Allocator, ds: *const Dataset) Error!RowLayout {
             };
             widths[i] = w;
             offs[i] = row_len;
-            row_len += w;
+            row_len = std.math.add(usize, row_len, w) catch return error.Unsupported;
         }
     }
+    if (row_len > w_max_page_size - w_phs) return error.Unsupported;
     if (has_numeric) row_len = align8(row_len);
     if (row_len == 0) return error.Unsupported;
     return .{ .offs = offs, .widths = widths, .row_len = row_len };
@@ -1031,6 +1075,26 @@ pub fn writeWithOptions(a: std.mem.Allocator, ds: *const Dataset, opts: WriteOpt
     defer a.free(layout.offs);
     const widths = layout.widths;
     const offs = layout.offs;
+
+    const keys = ds.sorted_by orelse &.{};
+    const ranks = try a.alloc(u8, if (keys.len == 0) 0 else ncol);
+    defer a.free(ranks);
+    @memset(ranks, 0);
+    var sort_count: usize = 0;
+    for (keys) |key| {
+        const ci = ds.indexOf(key.name) orelse break;
+        if (ranks[ci] != 0) continue;
+        if (sort_count == Dataset.max_sort_rank) break;
+        sort_count += 1;
+        ranks[ci] = @intCast(sort_count);
+        if (key.desc) ranks[ci] |= 0x80;
+    }
+    var sort_flags: u8 = 0;
+    if (sort_count == keys.len) {
+        if (ds.sorted_nodupkey) sort_flags |= 0x80;
+        if (ds.sorted_noduprec) sort_flags |= 0x40;
+    }
+
     const row_len = layout.row_len;
 
     // Text pool: first-entry + blank + type + creator + file label, then for
@@ -1271,6 +1335,7 @@ pub fn writeWithOptions(a: std.mem.Allocator, ds: *const Dataset, opts: WriteOpt
     // Header.
     @memcpy(buf[0..32], &magic);
     @memcpy(buf[0x20..0x54], &header_mid);
+    buf[70] = ds.encoding orelse Dataset.session_encoding;
     @memcpy(buf[0x54..0x5c], "SAS FILE");
     @memset(buf[0x5c..0x7c], ' ');
     var tname = ds.name;
@@ -1327,6 +1392,8 @@ pub fn writeWithOptions(a: std.mem.Allocator, ds: *const Dataset, opts: WriteOpt
         const dst = meta[data_off..][0..p.len];
         switch (p.kind) {
             .row_size => fillRowSize(dst, .{
+                .sort_count = sort_count,
+                .sort_flags = sort_flags,
                 .row_len = row_len,
                 .row_count = nrows,
                 .page_size = page_size,
@@ -1365,7 +1432,7 @@ pub fn writeWithOptions(a: std.mem.Allocator, ds: *const Dataset, opts: WriteOpt
                 },
             }),
             .col_text => fillColText(dst, pool.data.items),
-            .col_name => fillColName(dst, ncol, name_pos),
+            .col_name => fillColName(dst, ncol, name_pos, ranks),
             .col_attr => fillColAttr(dst, ds, ncol, offs, widths),
             .col_list => fillColList(dst, hash_table, bucket_count, ncol),
             .col_format => fillColFormat(
@@ -1461,7 +1528,35 @@ pub const StreamReader = struct {
         raw_width: usize,
     };
 
+    const PageRows = struct { start: usize, count: usize };
+
+    fn pageRows(page: []const u8, lay: Layout) !?PageRows {
+        const block = rd16(page, lay.phl + 2);
+        switch (rd16(page, lay.phl)) {
+            page_data => return .{ .start = lay.phl + 8, .count = block },
+            page_mix => {
+                const nsub = rd16(page, lay.phl + 4);
+                if (block < nsub) return error.Damaged;
+                const start = std.mem.alignForward(usize, lay.phl + 8 + nsub * lay.spl, 8);
+                if (start > page.len) return error.Damaged;
+                return .{ .start = start, .count = block - nsub };
+            },
+            else => return null,
+        }
+    }
+
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) !StreamReader {
+        return openInternal(allocator, io, path, name, false);
+    }
+
+    /// Check the old file without consuming rows. Normal input readers
+    /// still report late page damage when they reach the damaged page.
+    pub fn checkReplacement(allocator: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8) !void {
+        var reader = try openInternal(allocator, io, path, name, true);
+        reader.deinit();
+    }
+
+    fn openInternal(allocator: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8, check_rows: bool) !StreamReader {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         errdefer file.close(io);
 
@@ -1491,9 +1586,18 @@ pub const StreamReader = struct {
         defer meta_image.deinit(allocator);
         try meta_image.appendSlice(allocator, header);
         var meta_pages: usize = 0;
+        var available: usize = 0;
+        var width_limit: usize = lay.page_size;
         for (0..lay.page_count) |pg| {
+            try @import("engine/cancel.zig").check(.scan);
             const off = lay.header_len + pg * lay.page_size;
             if (try file.readPositionalAll(io, page_buf, off) != lay.page_size) return error.Damaged;
+            if (check_rows) {
+                if (try pageRows(page_buf, lay)) |rows| {
+                    available = std.math.add(usize, available, rows.count) catch return error.Damaged;
+                    if (rows.count != 0) width_limit = @min(width_limit, (page_buf.len - rows.start) / rows.count);
+                }
+            }
             if (rd16(page_buf, lay.phl) == page_data) continue;
             try meta_image.appendSlice(allocator, page_buf);
             meta_pages += 1;
@@ -1510,6 +1614,7 @@ pub const StreamReader = struct {
         var meta_arena = std.heap.ArenaAllocator.init(allocator);
         errdefer meta_arena.deinit();
         const md = try parseMetadata(meta_arena.allocator(), meta_image.items, name, meta_lay, true);
+        if (check_rows and (available < md.row_count or (available != 0 and md.row_len > width_limit))) return error.Damaged;
         const proj_cols = try allocator.alloc(usize, md.cols.len);
         errdefer allocator.free(proj_cols);
         for (proj_cols, 0..) |*p, i| p.* = i;
@@ -1616,30 +1721,18 @@ pub const StreamReader = struct {
     fn nextRowsPage(self: *StreamReader) !bool {
         while (self.cur_page < self.layout.page_count) {
             const pg = self.cur_page;
-            self.cur_page += 1;
             const off = self.layout.header_len + pg * self.layout.page_size;
             if (try self.file.readPositionalAll(self.io, self.page_buf, off) != self.page_size) return error.Damaged;
-            const ptype = rd16(self.page_buf, self.layout.phl);
-            const block = rd16(self.page_buf, self.layout.phl + 2);
-            var start: usize = undefined;
-            var nrows: usize = undefined;
-            if (ptype == page_mix) {
-                const nsub = rd16(self.page_buf, self.layout.phl + 4);
-                if (block < nsub) return error.Damaged;
-                start = std.mem.alignForward(usize, self.layout.phl + 8 + nsub * self.layout.spl, 8);
-                nrows = block - nsub;
-            } else if (ptype == page_data) {
-                start = self.layout.phl + 8;
-                nrows = block;
-            } else continue;
-            const bytes_needed = std.math.mul(usize, nrows, self.metadata.row_len) catch return error.Damaged;
-            if (start > self.page_size or bytes_needed > self.page_size - start) return error.Damaged;
+            // Do not skip the interrupted page on a subsequent read.
+            self.cur_page += 1;
+            const rows = try pageRows(self.page_buf, self.layout) orelse continue;
+            const bytes_needed = std.math.mul(usize, rows.count, self.metadata.row_len) catch return error.Damaged;
+            if (bytes_needed > self.page_size - rows.start) return error.Damaged;
             const remaining = self.metadata.row_count -| self.rows_emitted;
             if (remaining == 0) return false;
-            nrows = @min(nrows, remaining);
-            if (nrows == 0) continue;
-            self.page_start = start;
-            self.page_rows = nrows;
+            if (rows.count == 0) continue;
+            self.page_start = rows.start;
+            self.page_rows = @min(rows.count, remaining);
             self.page_row = 0;
             return true;
         }
@@ -1750,7 +1843,7 @@ pub const StreamWriter = struct {
             raw_offs[i] = raw_len;
             raw_widths[i] = if (c.type == .char) file_layout.widths[i] else @sizeOf(f64);
             is_num[i] = c.type == .num;
-            raw_len += raw_widths[i];
+            raw_len = std.math.add(usize, raw_len, raw_widths[i]) catch return error.Unsupported;
         }
 
         const min_page = std.math.add(usize, file_layout.row_len, 4096) catch return error.Unsupported;
@@ -1810,8 +1903,13 @@ pub const StreamWriter = struct {
     }
 
     pub fn openAtomic(self: *StreamWriter, io: std.Io, path: []const u8) !void {
-        if (self.opened) return error.Damaged;
-        var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        return self.openAtomicPermissions(io, path, .default_file);
+    }
+
+    pub fn openAtomicPermissions(self: *StreamWriter, io: std.Io, path: []const u8, permissions: std.Io.File.Permissions) !void {
+        if (self.opened or self.finished) return error.Damaged;
+        errdefer self.finished = true;
+        var atomic = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = permissions });
         errdefer atomic.deinit(io);
         try atomic.file.writeStreamingAll(io, self.prefix);
         self.atomic = atomic;
@@ -1853,6 +1951,9 @@ pub const StreamWriter = struct {
     /// width (including truncated numerics and special missing values).
     pub fn writeRawRow(self: *StreamWriter, raw: []const u8) !void {
         if (!self.opened or self.finished) return error.Damaged;
+        // A failed flush may have advanced the private file partway.
+        // Only cleanup is safe after an incomplete write.
+        errdefer self.finished = true;
         if (raw.len != self.raw_row_bytes) return error.SchemaMismatch;
         if (!self.page_started) try self.startPage();
         const data_start = self.layout.phl + 8;
@@ -1896,7 +1997,16 @@ pub const StreamWriter = struct {
     }
 
     fn commit(self: *StreamWriter, replace: bool) !void {
+        var file = try self.seal();
+        defer file.deinit(self.io);
+        if (replace) try file.replace(self.io) else try file.link(self.io);
+    }
+
+    /// Return ownership of the complete, unpublished file. The directory
+    /// writer can now prepare its companion files before any replacement.
+    pub fn seal(self: *StreamWriter) !std.Io.File.Atomic {
         if (!self.opened or self.finished) return error.Damaged;
+        self.finished = true;
         if (self.row_in_page > 0) try self.flushPage();
         const page_count = 1 + self.pages_written;
         // Header page count (64-bit writer).
@@ -1917,8 +2027,8 @@ pub const StreamWriter = struct {
             try self.atomic.file.writePositionalAll(self.io, &loc, self.row_size_off + 560);
         }
         try self.atomic.file.sync(self.io);
-        if (replace) try self.atomic.replace(self.io) else try self.atomic.link(self.io);
-        self.finished = true;
+        self.opened = false;
+        return self.atomic;
     }
 
     pub fn deinit(self: *StreamWriter, io: std.Io) void {
@@ -3194,4 +3304,66 @@ test "StreamWriter and StreamReader preserve all 28 SAS missing values" {
     const back = try read(a, bytes, "work.miss2");
     try expectSameDataset(&src, back);
     try expectStreamMatchesRead(bytes);
+}
+
+test "native layout rejects overflowing offsets, an impossible page and the first unsupported column" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ds = Dataset.init(arena.allocator(), "wide");
+    _ = try ds.addColumn("id", .num);
+    _ = try ds.addColumn("s", .char);
+    for ([_]usize{ std.math.maxInt(usize), w_max_page_size }) |width| {
+        ds.setLen("s", width);
+        try t.expectError(error.Unsupported, StreamWriter.prepare(t.allocator, &ds));
+    }
+    ds.setLen("s", 32767);
+    while (ds.columns.items.len < max_writer_columns) _ = try ds.addColumn("n", .num);
+    const layout = try computeRowLayout(arena.allocator(), &ds);
+    try t.expectEqual(max_writer_columns, layout.widths.len);
+    _ = try ds.addColumn("extra", .num);
+    try t.expectError(error.Unsupported, StreamWriter.prepare(t.allocator, &ds));
+}
+
+test "native descriptor stores SAS 9.4 x64 sort ranks and encoding without a sidecar" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "sorted");
+    _ = try ds.addColumn("id", .num);
+    _ = try ds.addColumn("grp", .char);
+    ds.setLen("grp", 12);
+    ds.setLen("id", 4);
+    ds.setInformat("id", "4.");
+    ds.encoding = 62;
+    ds.sorted_by = &.{ .{ .name = "grp", .desc = false }, .{ .name = "id", .desc = true } };
+    ds.sorted_nodupkey = true;
+
+    const bytes = try write(a, &ds);
+    const page = bytes[rd32(bytes, 200)..];
+    const rs = rdw(page, 40, true);
+    const names = rdw(page, 40 + 4 * 24, true);
+    try t.expectEqual(@as(u8, 62), bytes[70]);
+    try t.expectEqual(@as(usize, 12), rdw(page, rs + 112, true));
+    try t.expectEqualSlices(u8, &.{ 2, 0, 130, 0, 2, 0 }, page[rs + 756 ..][0..6]);
+    try t.expectEqual(@as(u8, 130), page[names + 22]);
+    try t.expectEqual(@as(u8, 1), page[names + 30]);
+    const back = try read(a, bytes, "read");
+    try t.expectEqual(ds.encoding, back.encoding);
+    try t.expectEqualStrings("4.", back.columns.items[0].informat.?);
+    try t.expect(back.sorted_nodupkey);
+    try t.expectEqualStrings("grp", back.sorted_by.?[0].name);
+    try t.expect(back.sorted_by.?[1].desc);
+
+    ds.sorted_nodupkey = false;
+    ds.sorted_noduprec = true;
+    const rec = try read(a, try write(a, &ds), "rec");
+    try t.expect(rec.sorted_noduprec and !rec.sorted_nodupkey);
+
+    // Duplicate or incomplete ranks cannot justify a sort record.
+    page[names + 22] = 1;
+    try t.expect((try read(a, bytes, "duplicate")).sorted_by == null);
+    page[names + 22] = 0;
+    try t.expect((try read(a, bytes, "missing")).sorted_by == null);
 }

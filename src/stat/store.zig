@@ -3,6 +3,7 @@
 //! Format 1: magic, LE version/u64 payload length, SHA-256, UTF-8 JSON payload.
 //! The checksum detects damaged content; it is not an authenticity signature.
 const std = @import("std");
+const cancel = @import("../engine/cancel.zig");
 const proc = @import("../proc.zig");
 const diag = @import("../diag.zig");
 const lex = @import("../lexer.zig");
@@ -175,6 +176,7 @@ fn writeAtomic(file_path: []const u8, bytes: []const u8) !void {
     var file = try std.Io.Dir.cwd().createFileAtomic(io, file_path, .{ .replace = true });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, bytes);
+    try cancel.check(.model_publish);
     try file.replace(io);
 }
 pub fn save(cx: proc.ProcCtx, original_request: Request, model: Model) diag.Error!void {
@@ -189,12 +191,16 @@ pub fn save(cx: proc.ProcCtx, original_request: Request, model: Model) diag.Erro
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return cx.diags.fail(error.ExecError, request.line, "STORE: invalid model state ({s})", .{@errorName(err)});
         };
-        writeAtomic(file_path, bytes) catch return cx.diags.fail(error.ExecError, request.line, "STORE: cannot write {s}", .{file_path});
+        writeAtomic(file_path, bytes) catch |err| {
+            if (err == error.QueryCanceled) return cancel.report(cx.diags);
+            return cx.diags.fail(error.ExecError, request.line, "STORE: cannot write {s}", .{file_path});
+        };
     } else {
         const bytes = encode(cx.lib.arena, model) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return cx.diags.fail(error.ExecError, request.line, "STORE: invalid model state ({s})", .{@errorName(err)});
         };
+        try cancel.checkpoint(.model_publish, cx.diags);
         try cx.lib.item_stores.put(cx.lib.arena, try cx.lib.arena.dupe(u8, request.name), bytes);
     }
     try cx.diags.report(.note, request.line, "PROC {s} generated OpenSAS native model item store {s} (format 1; not SAS binary ITEMSTOR).", .{ model.procedure, request.name });

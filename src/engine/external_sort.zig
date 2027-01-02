@@ -15,13 +15,14 @@
 //!   spill slots. Optional `NODUPKEY` removes duplicate keys on the final pass.
 
 const std = @import("std");
+const cancel = @import("cancel.zig");
 const bp_mod = @import("buffer_pool.zig");
 const ct_mod = @import("column_table.zig");
 const BufferPool = bp_mod.BufferPool;
 const ColumnTable = ct_mod.ColumnTable;
 const ColSpec = ct_mod.ColSpec;
 
-pub const Error = ct_mod.Error;
+pub const Error = ct_mod.Error || error{QueryCanceled};
 
 pub const SortKey = struct {
     col: usize,
@@ -101,6 +102,8 @@ fn keysEqual(
 /// Otherwise a budget exactly divisible by the preferred block size can
 /// reject a sort which would fit with smaller blocks.
 pub fn chooseBlockSize(limit: usize, preferred: usize, ncols: usize, widest: usize, row_bytes: usize) !usize {
+    if (ncols > (std.math.maxInt(usize) - 3) / 3 or widest > std.math.maxInt(usize) - 7 or
+        preferred > std.math.maxInt(usize) - 7) return error.MemoryBudgetTooSmall;
     const min_blocks = @max(ncols * 3, ncols * 2 + 3);
     const reserve = std.math.mul(usize, row_bytes +| @sizeOf(u32), 3) catch return error.MemoryBudgetTooSmall;
     const available = (limit -| reserve) / min_blocks;
@@ -154,7 +157,7 @@ pub fn sortRows(
     const orig_pool_limit = pool.memory_limit;
     defer pool.setMemoryLimit(orig_pool_limit) catch {};
 
-    const row_bytes = ct_mod.rowByteWidth(schema);
+    const row_bytes = try ct_mod.rowByteWidth(schema);
     const packed_schema = [_]ColSpec{ColSpec.char("", row_bytes)};
     const run_schema: []const ColSpec = if (opts.packed_runs and row_bytes <= pool.block_size) &packed_schema else schema;
     const ncols = run_schema.len;
@@ -167,7 +170,7 @@ pub fn sortRows(
     // Reserve enough pool budget for input scanner + output writer (2 blocks per col).
     const min_pool_bytes = @max(@as(usize, 4) * pool.block_size, (ncols * 2 + 2) * pool.block_size);
     const desired_run = @min(opts.run_memory_budget, if (opts.total_memory_budget > min_pool_bytes) opts.total_memory_budget - min_pool_bytes else 0);
-    const bytes_per_entry = row_bytes + @sizeOf(u32);
+    const bytes_per_entry = std.math.add(usize, row_bytes, @sizeOf(u32)) catch return error.OutOfBufferMemory;
     const max_rows_per_run = desired_run / @max(@as(usize, 1), bytes_per_entry);
     if (max_rows_per_run == 0) return error.OutOfBufferMemory;
     const run_buf_bytes = @min(desired_run, max_rows_per_run * row_bytes);
@@ -221,6 +224,7 @@ pub fn sortRows(
         while (true) {
             var n: usize = 0;
             while (n < max_rows_per_run) {
+                if (n % 1024 == 0) try cancel.check(.sort_run);
                 const dst = run_buf[n * row_bytes .. (n + 1) * row_bytes];
                 if (!try scan.nextRawInto(dst)) break;
                 indices[n] = @intCast(n);
@@ -239,12 +243,14 @@ pub fn sortRows(
                 .ling = opts.linguistic,
             }, SortCtx.less);
 
+            try cancel.check(.sort_run);
             // Even an exactly full first run can be the only one.
             const exhausted = try scan.finishIfExhausted();
             stats.runs_created += 1;
             if (exhausted and stats.runs_created == 1) {
                 var prev: ?[]const u8 = null;
-                for (indices[0..n]) |idx| {
+                for (indices[0..n], 0..) |idx, i| {
+                    if (i % 1024 == 0) try cancel.check(.sort_run);
                     const row = run_buf[@as(usize, idx) * row_bytes ..][0..row_bytes];
                     if (opts.nodupkey and prev != null and keysEqual(schema, col_offsets, opts.keys, prev.?, row)) {
                         stats.duplicates_dropped += 1;
@@ -407,7 +413,7 @@ const RunReader = struct {
 };
 
 fn mergeRanges(a: std.mem.Allocator, pool: *BufferPool, schema: []const ColSpec, offsets: []const usize, opts: SortOptions, stats: *SortStats, run_len: usize, fan_in: usize, destination: anytype) !void {
-    const width = ct_mod.rowByteWidth(schema);
+    const width = try ct_mod.rowByteWidth(schema);
     const extent = std.math.mul(u64, width, stats.rows_in) catch return error.SpillIoError;
     if (extent > std.math.maxInt(u64) / 2) return error.SpillIoError;
     const k = @min(fan_in, stats.runs_created);
@@ -473,7 +479,7 @@ fn mergeBatch(
 
 fn mergeScanners(allocator: std.mem.Allocator, scanners: anytype, schema: []const ColSpec, col_offsets: []const usize, opts: SortOptions, dedup: bool, stats: *SortStats, destination: anytype) !void {
     const k = scanners.len;
-    const row_bytes = ct_mod.rowByteWidth(schema);
+    const row_bytes = try ct_mod.rowByteWidth(schema);
     const keys = opts.keys;
     const linguistic = opts.linguistic;
     // One head-row buffer per run in the merge batch.
@@ -534,7 +540,10 @@ fn mergeScanners(allocator: std.mem.Allocator, scanners: anytype, schema: []cons
     defer allocator.free(prev_buf);
     var has_prev = false;
 
+    var since_check: usize = 0;
     while (heap.pop()) |top| {
+        if (since_check % 256 == 0) try cancel.check(.merge);
+        since_check += 1;
         const r = heads_buf[top.run_idx * row_bytes .. (top.run_idx + 1) * row_bytes];
         var emit = true;
         if (dedup and has_prev) {

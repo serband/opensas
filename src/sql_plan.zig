@@ -493,7 +493,7 @@ pub const Plan = struct {
                     } else break;
                     try kept.append(a, .{ .name = mapped, .desc = key.desc });
                 }
-                if (kept.items.len > 0) out.sorted_by = kept.items;
+                out.recordSort(kept.items, false, false);
             }
         }
         return;
@@ -584,7 +584,7 @@ pub const Plan = struct {
             }
         }
         self.keys = keys.items;
-        if (!self.distinct and sorted.items.len != 0) self.out.sorted_by = sorted.items;
+        if (!self.distinct) self.out.recordSort(sorted.items, false, false);
     }
 
     fn fieldColumn(self: *Plan, i: usize) Column {
@@ -614,6 +614,26 @@ pub const Plan = struct {
         self.lookup = lookup;
     }
 
+    /// A simple SELECT of source columns has no row-dependent work,
+    /// diagnostics, or ordering to repeat. Compare positions, including
+    /// duplicates. Aliases and labels belong to the individual descriptors.
+    pub fn sameProjection(self: *Plan, other: *Plan) bool {
+        for ([_]*Plan{ self, other }) |p| {
+            if (p.compound != null or p.sides.len != 1 or p.params.items.len != 0 or
+                p.probes.len != 0 or p.predicate != null or p.row_having != null or
+                p.group != null or p.distinct or p.keys.len != 0 or p.calculated.items.len != 0)
+                return false;
+        }
+        if (self.fields.items.len != other.fields.items.len) return false;
+        for (self.fields.items, other.fields.items, self.out.columns.items, other.out.columns.items) |x, y, a, b| {
+            if (x.* != .variable or y.* != .variable or a.type != b.type or a.len != b.len) return false;
+            const left = self.resolve(x.variable) catch return false;
+            const right = other.resolve(y.variable) catch return false;
+            if (left.col != right.col) return false;
+        }
+        return true;
+    }
+
     pub fn execute(self: *Plan, budget: *Budget, io: std.Io, d: *sas.diag.Diagnostics, sources: []const batch.Source, target: sas.engine.output.Target) anyerror!Metrics {
         var prepared = try Prepared.open(self, budget, io, sources);
         defer prepared.deinit();
@@ -625,6 +645,27 @@ pub const Plan = struct {
         return stats;
     }
 };
+
+// Only compare live sources within one bound statement. A libref cannot
+// change there. Check both open files as well as their two-level names so
+// replacement during binding cannot join two versions of the same member.
+pub fn sameInput(left: batch.Source, right: batch.Source) bool {
+    if (std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
+    return switch (left) {
+        .work => |ds| ds == right.work,
+        .memory => |ds| ds == right.memory,
+        .staged => |s| s.ds == right.staged.ds and s.raw.ptr == right.staged.raw.ptr and s.raw.len == right.staged.raw.len,
+        .native => |x| blk: {
+            const y = right.native;
+            if (!eq(x.dataset().name, y.dataset().name) or x.declaredRowCount() != y.declaredRowCount()) return false;
+            const a = x.file.stat(x.io) catch return false;
+            const b = y.file.stat(y.io) catch return false;
+            break :blk a.kind == .file and b.kind == .file and a.inode != 0 and a.inode == b.inode and
+                a.size == b.size and a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+        },
+        .xpt => false,
+    };
+}
 
 pub const Prepared = struct {
     plan: *Plan,
@@ -646,8 +687,16 @@ pub const Prepared = struct {
         self.state.deinit();
         self.summary.deinit(self.budget.allocator());
         const a = self.budget.allocator();
-        for (self.stages) |*stage| stage.deinit(a);
+        deinitStages(self.stages, a);
         a.free(self.stages);
+    }
+
+    fn deinitStages(stages: []Stage, a: Allocator) void {
+        var i = stages.len;
+        while (i > 0) {
+            i -= 1;
+            stages[i].deinit(a);
+        }
     }
 
     pub fn open(self: *Plan, budget: *Budget, io: std.Io, sources: []const batch.Source) !Prepared {
@@ -662,7 +711,7 @@ pub const Prepared = struct {
         const stages = try a.alloc(Stage, self.sides.len);
         errdefer a.free(stages);
         @memset(stages, .{});
-        errdefer for (stages) |*stage| stage.deinit(a);
+        errdefer deinitStages(stages, a);
         // Build one index at a time. All builds finish before the result
         // sort requests workspace from the same budget.
         for (stages, self.sides, sources, 0..) |*stage, side, source, i| {
@@ -672,7 +721,19 @@ pub const Prepared = struct {
             if (!side.scan_join) {
                 const n = if (i == 0) self.lookup.?.width() else side.slots.len;
                 stage.keys = try a.alloc(Value, n);
-                stage.index = try sas.engine.join.Index.build(budget, io, source, stage.p.?, n);
+                // Only right sides share a raw, sorted projection. A base
+                // lookup may be discarded if an exact range sum is unsafe.
+                var j: usize = 1;
+                while (j < i) : (j += 1) {
+                    const prev = &stages[j];
+                    if (prev.index) |*idx| {
+                        if (idx.keys != n or idx.spool.width > budget.limit -| budget.used or
+                            !std.mem.eql(usize, prev.p.?.columns, stage.p.?.columns) or
+                            !sameInput(sources[j], source)) continue;
+                        stage.index = try idx.reader(budget, stage.p.?.schema);
+                        break;
+                    }
+                } else stage.index = try sas.engine.join.Index.build(budget, io, source, stage.p.?, n);
             }
             if (side.keep_right) stage.matches = try sas.engine.join.Matches.init(budget, io, source.count().?);
         }
@@ -814,7 +875,9 @@ pub const Prepared = struct {
             if (group.selected != rows.emitted or stats.output + stats.duplicates != stats.having_rows) return error.IncompleteRead;
         } else if (stats.output + stats.duplicates != rows.emitted) return error.IncompleteRead;
         for (stages) |*stage| {
-            const m = if (stage.index) |idx| idx.stats else continue;
+            const idx = if (stage.index) |*index| index else continue;
+            if (idx.shared) stats.join.reused_indexes += 1;
+            const m = idx.stats;
             stats.join.rows += m.rows;
             stats.join.runs += m.runs;
             stats.join.sort_write += m.sort_write;

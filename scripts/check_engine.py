@@ -14,8 +14,15 @@ from statistics import median, stdev, variance
 import sys
 import tempfile
 
+import check_cancel
+import check_delivery
 import check_group_query
 import check_infile
+import check_replacement
+import check_resources
+import check_metadata
+import check_reuse
+import check_wide
 from engine_queries import (Case, Remerge, COMPLEX, COMPLEX_PERF, ENGINE_ONLY, FIXED, NESTED,
                             NESTED_PERF, RANGE_CASES, RANGE_PERF, SCALE, generated, generated_range, setup)
 from engine_verify import dataset, reference, verify
@@ -334,6 +341,9 @@ def regressions(base, current):
 
 def summarize(samples):
     out = {key: median(s[key] for s in samples) for key in LIMITS}
+    if samples[0].get("resources"):
+        out["resources"] = {k: median(s["resources"][k] for s in samples)
+                            for k in samples[0]["resources"]}
     out.update(rows=samples[0]["rows"], group=samples[0]["group"],
                times=[s["ms"] for s in samples])
     return out
@@ -506,6 +516,13 @@ def main():
         check_calculated(args.exe, args.seed)
         check_call_order(args.exe)
         check_infile.check(args.exe, args.seed)
+        check_resources.check(args.exe)
+        check_replacement.check(args.exe)
+        check_cancel.check(args.exe)
+        check_wide.check(args.exe)
+        check_reuse.check(args.exe)
+        check_metadata.check(args.exe, args.seed)
+        check_delivery.check(args.exe)
         check_failed_replacement(args.exe)
         check_listing(args.exe)
         check_nested(args.exe)

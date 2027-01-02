@@ -18,6 +18,7 @@ pub const Metrics = struct {
     index_write: u64 = 0,
     index_read: u64 = 0,
     reused_work: bool = false,
+    reused_indexes: usize = 0,
 };
 
 fn ceiling(n: usize, divisor: usize) usize {
@@ -26,22 +27,60 @@ fn ceiling(n: usize, divisor: usize) usize {
 
 pub const Index = struct {
     spool: Spool = .{},
-    borrowed: ?std.Io.File = null,
+    borrowed: ?@import("resources.zig").File = null,
+    resident: ?[]const u8 = null,
+    shared: bool = false,
     schema: []const ct.ColSpec,
     keys: usize,
     key_bytes: usize,
     samples: []u8 = &.{},
     minimum: []u8 = &.{},
     stride: usize = 1,
-    page_first: usize = 0,
-    page_rows: usize = 0,
+    // Divide the existing write buffer into up to four read pages.
+    // Range bounds and the two partial reductions revisit opposite ends.
+    pages: [4]usize = @splat(std.math.maxInt(usize)),
+    next_page: usize = 0,
+    active_page: usize = 0,
+    rows_per_page: usize = 0,
     cursor: usize = 0,
     stats: Metrics = .{},
 
     pub fn deinit(self: *Index) void {
-        self.spool.a.free(self.minimum);
-        self.spool.a.free(self.samples);
+        if (!self.shared) {
+            self.spool.a.free(self.minimum);
+            self.spool.a.free(self.samples);
+        }
         self.spool.deinit();
+    }
+
+    /// Fork a sealed index. The builder outlives every reader. Borrow the
+    /// sparse directory and immutable records, never a mutable disk page.
+    pub fn reader(self: *const Index, budget: *Budget, schema: []const ct.ColSpec) !Index {
+        if (self.spool.failed or self.spool.rows != self.stats.rows or
+            self.schema.len != schema.len) return error.SchemaMismatch;
+        for (self.schema, schema) |x, y| {
+            if (x.kind != y.kind or x.width != y.width) return error.SchemaMismatch;
+        }
+        var index = Index{
+            .schema = schema,
+            .keys = self.keys,
+            .key_bytes = self.key_bytes,
+            .samples = self.samples,
+            .minimum = self.minimum,
+            .stride = self.stride,
+            .stats = .{ .rows = self.stats.rows, .reused_work = self.stats.reused_work },
+            .shared = true,
+            .borrowed = self.spool.file orelse self.borrowed,
+        };
+        if (index.borrowed != null) {
+            if (self.spool.used != 0) return error.UnfinishedWrite;
+            try index.spool.init(budget, self.spool.io, self.spool.width);
+        } else {
+            index.resident = self.resident orelse self.spool.buf[0..self.spool.used];
+            index.spool.width = self.spool.width;
+        }
+        index.spool.rows = self.spool.rows;
+        return index;
     }
 
     /// Sink for a known number of ordered rows from another operator.
@@ -51,9 +90,9 @@ pub const Index = struct {
         var index = Index{
             .schema = schema,
             .keys = keys,
-            .key_bytes = ct.rowByteWidth(schema[0..keys]),
+            .key_bytes = try ct.rowByteWidth(schema[0..keys]),
         };
-        try index.spool.init(budget, io, ct.rowByteWidth(schema));
+        try index.spool.init(budget, io, try ct.rowByteWidth(schema));
         errdefer index.deinit();
         index.stats.rows = count;
         try index.allocateSamples(budget);
@@ -104,6 +143,7 @@ pub const Index = struct {
         const sorted = try order.execute(budget, io, &scan, &index, .{ .keys = by });
         if (scan.rows != count or index.spool.rows != count) return error.IncompleteRead;
         try index.spool.finishWrites();
+        try @import("cancel.zig").check(.index_build);
         index.stats = .{
             .rows = count,
             .runs = sorted.stats.runs_created,
@@ -158,26 +198,54 @@ pub const Index = struct {
         @memcpy(try self.spool.reserve(), raw);
     }
 
+    /// A reorder can replace the backing spool while retaining the index.
+    pub fn invalidatePages(self: *Index) void {
+        self.pages = @splat(std.math.maxInt(usize));
+        self.next_page = 0;
+        self.active_page = 0;
+        self.rows_per_page = 0;
+    }
+
     /// Once sealed, reuse the write buffer for reads. No second copy of
     /// the table is needed, including when it fits entirely in this buffer.
     pub fn row(self: *Index, n: usize) ![]const u8 {
+        try @import("cancel.zig").check(.index_probe);
         if (n >= self.spool.rows) return error.IncompleteRead;
         const width = self.spool.width;
-        if (self.spool.file orelse self.borrowed) |file| {
-            if (n < self.page_first or n >= self.page_first + self.page_rows) {
-                const per_page = @min(self.spool.buf.len / width, self.stride);
-                const first = n / per_page * per_page;
-                const rows = @min(per_page, self.spool.rows - first);
-                const buf = self.spool.buf[0 .. rows * width];
-                const offset = try std.math.mul(u64, first, width);
-                self.page_rows = 0;
-                if (try file.readPositionalAll(self.spool.io, buf, offset) != buf.len) return error.IncompleteRead;
-                self.page_first = first;
-                self.page_rows = rows;
-                self.stats.index_read += buf.len;
-            }
+        // Most probes walk consecutive cells of the same page. Compute
+        // the division and search page tags only on a change of page.
+        const start = self.pages[self.active_page];
+        if (n >= start and n - start < self.rows_per_page) {
+            const offset = self.active_page * self.rows_per_page + (n - start);
+            return self.spool.buf[offset * width ..][0..width];
         }
-        return self.spool.buf[(n - self.page_first) * width ..][0..width];
+        if (self.resident) |bytes| return bytes[n * width ..][0..width];
+        const file = self.spool.file orelse self.borrowed orelse return self.spool.buf[n * width ..][0..width];
+        return self.pageRow(file, n, width);
+    }
+
+    fn pageRow(self: *Index, file: @import("resources.zig").File, n: usize, width: usize) ![]const u8 {
+        const capacity = self.spool.buf.len / width;
+        const per_page = @min(capacity, self.stride);
+        const first = n / per_page * per_page;
+        const slots = @min(self.pages.len, capacity / per_page);
+        const slot = for (self.pages[0..slots], 0..) |page, i| {
+            if (page == first) break i;
+        } else blk: {
+            const i = self.next_page;
+            const rows = @min(per_page, self.spool.rows - first);
+            const buf = self.spool.buf[i * per_page * width ..][0 .. rows * width];
+            const offset = try std.math.mul(u64, first, width);
+            self.pages[i] = std.math.maxInt(usize);
+            if (try file.readPositionalAll(self.spool.io, buf, offset) != buf.len) return error.IncompleteRead;
+            self.pages[i] = first;
+            self.next_page = if (i + 1 == slots) 0 else i + 1;
+            self.stats.index_read += buf.len;
+            break :blk i;
+        };
+        self.active_page = slot;
+        self.rows_per_page = per_page;
+        return self.spool.buf[(slot * per_page + (n - first)) * width ..][0..width];
     }
 
     /// Borrow an endpoint of a sorted single-column relation. ANY and
@@ -312,7 +380,7 @@ pub const RangeSummary = struct {
         const self = RangeSummary{
             .nodes = try a.alloc(Acc, 2 * leaves),
             .stride = @max(1, ceiling(n, leaves)),
-            .offset = ct.rowByteWidth(index.schema[0..col]),
+            .offset = try ct.rowByteWidth(index.schema[0..col]),
         };
         errdefer self.deinit(a);
         @memset(self.nodes, .{});
@@ -374,7 +442,7 @@ pub const Matches = struct {
     a: std.mem.Allocator,
     io: std.Io,
     buf: []u8,
-    file: ?std.Io.File = null,
+    file: ?@import("resources.zig").File = null,
     first: usize = 0,
     dirty: bool = false,
 
@@ -405,7 +473,7 @@ pub const Matches = struct {
     fn byte(self: *Matches, pos: usize) !*u8 {
         const i = pos / 8;
         if (i < self.first or i >= self.first + self.buf.len) {
-            const f = self.file orelse return error.IndexOutOfRange;
+            const f = &(self.file orelse return error.IndexOutOfRange);
             if (self.dirty) try f.writePositionalAll(self.io, self.buf, self.first);
             self.first = i / self.buf.len * self.buf.len;
             if (try f.readPositionalAll(self.io, self.buf, self.first) != self.buf.len) return error.IncompleteRead;
@@ -418,7 +486,7 @@ pub const Matches = struct {
         @memset(self.buf, 0);
         self.first = 0;
         self.dirty = false;
-        if (self.file) |file| {
+        if (self.file) |*file| {
             var offset: usize = 0;
             while (offset < ceiling(rows, 8)) : (offset += self.buf.len)
                 try file.writePositionalAll(self.io, self.buf, offset);
@@ -438,3 +506,72 @@ pub const Matches = struct {
         return (try self.byte(pos)).* & (@as(u8, 1) << @as(u3, @truncate(pos))) != 0;
     }
 };
+
+test "sealed index readers isolate positions and page borrows without rewriting records" {
+    const t = std.testing;
+    const schema = [_]ct.ColSpec{ ct.ColSpec.num("id"), ct.ColSpec.char("tag", 8) };
+    var budget = Budget{ .parent = t.allocator, .limit = 128 * 1024 };
+    const resources = @import("resources.zig");
+    var counts = resources.Counters{};
+    const saved = resources.active;
+    resources.active = &counts;
+    defer resources.active = saved;
+    for ([_]usize{ 0, 4, 1101 }) |n| {
+        {
+            var owner = try Index.init(&budget, t.io, &schema, 1, n);
+            defer owner.deinit();
+            for (0..n) |i| {
+                var raw: [16]u8 = undefined;
+                ct.writeF64(&raw, @floatFromInt(i / 2));
+                ct.writeCharPadded(raw[8..], if (i % 2 == 0) "even" else "odd");
+                try owner.appendRawRow(&raw);
+            }
+            if (owner.spool.file != null)
+                try t.expectError(error.UnfinishedWrite, owner.reader(&budget, &schema));
+            try owner.spool.finishWrites();
+            const before = counts.temp_written;
+            const expected = if (n > 1024) n * 16 else 0;
+            try t.expectEqual(expected, counts.work_live);
+            try t.expectError(error.SchemaMismatch, owner.reader(&budget, &.{ schema[0], ct.ColSpec.num("bad") }));
+            {
+                var other = try owner.reader(&budget, &schema);
+                defer other.deinit();
+                try t.expectEqual(0, other.stats.index_write);
+                var cells: [2]Value = undefined;
+                const key = [_]Value{.{ .num = 0 }};
+                if (n == 0) {
+                    try t.expect(!try other.next(&key, &cells));
+                } else {
+                    try t.expect(try owner.next(&key, &cells));
+                    const held = cells[1].str;
+                    try t.expectEqual(0, other.cursor);
+                    const last: f64 = @floatFromInt((n - 1) / 2);
+                    try other.seek(&.{.{ .num = last }});
+                    try t.expect(try other.next(&.{.{ .num = last }}, &cells));
+                    try t.expectEqual(last, cells[0].num);
+                    try t.expectEqualStrings("even", held);
+                    try t.expect(try owner.next(&key, &cells));
+                    try t.expectEqualStrings("odd", cells[1].str);
+                    if (n > 1024) {
+                        _ = try other.row(0);
+                        const read = other.stats.index_read;
+                        for (0..8) |_| {
+                            _ = try other.row(n - 1);
+                            _ = try other.row(0);
+                        }
+                        try t.expectEqual(read, other.stats.index_read);
+                        other.invalidatePages();
+                        try t.expectEqual(0, ct.readF64(try other.row(0)));
+                        try t.expect(other.stats.index_read > read);
+                        try t.expectError(error.IncompleteRead, other.row(n));
+                    }
+                }
+            }
+            try t.expectEqual(before, counts.temp_written);
+            try t.expectEqual(expected, counts.work_live);
+            if (n > 0) try t.expectEqual(0, ct.readF64(try owner.row(0)));
+        }
+        try t.expectEqual(0, counts.work_live);
+        try t.expectEqual(0, budget.used);
+    }
+}

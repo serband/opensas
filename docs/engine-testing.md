@@ -25,7 +25,7 @@ DIF over 1,023, 1,024 and 1,025 input rows. At 256 KiB and 8 MiB it
 requires the ordered plan, checks batch counts and compares every
 result against independent queues. The corpus includes two identical
 LAG calls at separate sites, a short character assignment and two
-cursors reading an old WORK member after replacement. A 5,000-row
+cursors reading the same disk-backed WORK member through EOF and rewind. A 5,000-row
 job breaks BY order after staging rows on disk. It must issue its
 first PUT exactly once and leave the prior member unchanged.
 
@@ -42,6 +42,493 @@ Separate CSV and PAD checksums over 4,096 and 65,536 rows each
 check that a 16-fold increase in input size adds at most 4 KiB to the
 engine peak and 8 MiB to peak process memory. The checks use local files
 and do not require a server.
+
+## Input admission and cursor lifetime
+
+Run `python3 -B scripts/check_resources.py` after installation. This check
+also runs with the generated query suite. The [route table](shared-execution.md#input-admission-and-replay)
+covers every current batch source and the separate text reader.
+
+- [Batch tests](../src/engine/batch.zig) reject missing WORK backing,
+  invalid offsets, partial records, bad indexes and capacity overflow.
+  For SAS7BDAT and XPORT the test consumes row 11, forces both budget
+  refusal and allocation failure, then reads row 22 without a rewind.
+  An admitted projection starts again on the first row.
+- A preloaded FIFO contains 77 and 88. After an unsupported plan, malformed
+  expression, 8 KiB budget failure, unsupported ZIP device or locked DATA
+  target, the verifier reads both records from the pipe. It reopens the
+  prior three-row WORK member and checks its first value is still 11.
+  An ordinary PAD and DSD fallback reads the complete regular file once.
+- [Disk WORK handles](../tests/corpus/engine_work_handles.sas) and
+  [descriptor tests](../src/dsfns.zig) exercise independent positions,
+  EOF, rewind, ID reuse and the last close after internal eviction.
+  The CLI tests also cover a second output name and an open reader
+  through a streamed SORT replacing a cached permanent member.
+
+SAS OnDemand 9.04.01M9P06052025 gave these results on invented values
+11, 22 and 33. The [CLI check](../scripts/check_resources.py) repeats them.
+
+| Operation | Observed result |
+| --- | --- |
+| FETCH on A and FETCHOBS(B,2) | Positions 1 and 2 with values 11 and 22 |
+| FETCH after the last row | Return code −1, missing CUROBS and GETVARN |
+| REWIND, then FETCH | Missing CUROBS until FETCH returns row 1 |
+| CLOSE(A) twice, then FETCH(B) | 0, 70021 and an independent read of 33 |
+| FETCH, FETCHOBS and REWIND on the closed ID | 70021 for each. The next OPEN reuses the free slot. |
+| Open inside DATA, save ID with CALL SYMPUTX, then replace at the next step | The handle expires at RUN. The replacement succeeds. |
+| Open with %SYSFUNC before a DATA replacement | SAS refuses output access. The original rows and reader survive. |
+| CALL EXECUTE evaluates a macro FETCH while DATA and the macro both have ID 1 | The DATA reader advances from 22 to 33. The outer macro reader remains before row 1. |
+
+These tests cover the observed DATA and macro cases. Internal eviction
+is an engine test. PROC locking rules and exact SAS diagnostic wording
+remain separate compatibility work.
+
+## Session resource measurements
+
+Set `OPENSAS_RESOURCES=1` for one stderr line at session exit. All fields
+are bytes. The [WORK benchmark](../scripts/bench_work.py) adds the child
+process high-water RSS from `wait4` and validates each saved result.
+The paired SQL checker keeps the session counters alongside its existing
+per-plan statistics whenever the executable provides them.
+
+| Field | What is counted |
+| --- | --- |
+| `operator_peak` | Largest live allocation charge in an engine budget. Child allocations are already charged to their parent. |
+| `peak_rss_bytes` | OS peak for the whole child process, including runtime, ordinary rows and output. SQL reports this in KiB as `rss_kib`. |
+| `metadata_peak` | Largest logical size of retained table descriptors sampled at step boundaries. Includes active and retired tables, columns, descriptor strings, sort keys and WORK offsets. Excludes row payloads, allocator slack, indexes, open cursor buffers and other session state. |
+| `temp_read`, `temp_written` | Bytes transferred through anonymous WORK, spill, sorting and join files, including repeated reads and overwrites. Excludes permanent inputs and outputs, filesystem caching and physical device wear. |
+| `work_peak`, `work_live` | Maximum simultaneous file extents and remaining extents after cleanup. A spool moving to the library retains a single extent. Reusing an offset adds write traffic without growing the file. |
+
+The counters overlap. Do not add them to estimate RSS. A 3,000-row
+INPUT, in-place SET and SQL total read and wrote 48,000 temporary bytes
+each at 128 KiB. At 8 MiB the same result stayed in memory. Both yielded
+a count of 3,000 and a sum of 69,000. The three-row control gave 3 and
+69, matching SAS. The larger checks use generated data.
+
+```sh
+python3 -B scripts/bench_work.py --rows 100 --mib 2
+python3 -B scripts/bench_work.py --rows 100000 --mib 2
+python3 -B scripts/bench_work.py --rows 262144 --mib 2
+```
+
+One Debug run of DATA, SORT and SUMMARY measured the following byte
+counts. The small resident sort uses the ordinary dispatcher to reach the
+budgeted sort. Both larger jobs require strict execution.
+
+| Input rows | Operator peak | Process RSS | Metadata | Temp read | Temp written | WORK peak |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 281,270 | 16,269,312 | 1,414 | 0 | 0 | 0 |
+| 100,000 | 1,133,750 | 16,367,616 | 1,441 | 17,600,000 | 13,200,000 | 12,993,024 |
+| 262,144 | 1,567,758 | 16,482,304 | 1,441 | 57,671,680 | 46,137,344 | 46,133,824 |
+
+All three runs ended with zero live WORK bytes. The largest verified
+131,072 sorted rows and 997 groups. This demonstrates spilling under an
+operator budget. It does not establish a hard process memory limit or
+prove behavior beyond physical RAM.
+
+For C09, keep the 30,000-row `partition_sum` case in
+[the range workload](../scripts/engine_queries.py). At 256 KiB the
+correlated running sum by key matched the independent window query but
+read 539,755,440 temporary bytes, wrote 3,120,000 and peaked at 2,159,712
+live bytes. These are logical transfers. Repeated reads may hit the OS
+cache. Use the same seed 94, row count and budget to compare changes.
+
+## CLI output checks
+
+Run the [output checker](../scripts/check_delivery.py) from the repository
+root after `zig build install`. Keep a copy of the previous C03 CLI before
+rebuilding to enable the optional paired run.
+
+```sh
+python3 -B scripts/check_delivery.py
+python3 -B scripts/check_delivery.py --reference path/to/c03
+```
+
+The regular engine check uses 65,536 rows. The standalone run uses a
+million. Both read the large stream through a pipe and compare every byte
+with fixed-width expected lines in blocks of at most 4,096 rows. Tests
+include zero rows, one row and 2,047–2,049 eight-byte lines around the
+16 KiB boundary. An increase of over 8 MiB from 8,192 rows fails the
+check. The measured RSS includes the interpreter and output buffers.
+
+| Output | Bytes at 1 million | C03 peak KiB | C04 at 8,192 rows, KiB | C04 at 1 million, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| FILE PRINT | 8,000,000 | 345,936 | 13,600 | 13,600 |
+| PUT to the log | 8,000,000 | 191,568 | 13,568 | 13,568 |
+| SQL SELECT with heading | 8,000,016 | 34,256 | 14,736 | 14,736 |
+| PUT inside one DO loop | 8,000,000 | 191,168 | 13,056 | 13,056 |
+
+These are paired Debug runs on macOS. The first three cases require
+the engine with MEMSIZE=128K on C04. C03 used the ordinary interpreter
+for FILE PRINT. The DO loop checks statement scratch space without
+starting another DATA iteration. The memory comparison tests output
+growth and makes no claim about the size of physical RAM.
+
+The checker also compares merged and separate destinations, including
+%PUT, PUTLOG, held lines, column rewinds, titles and footnotes. Nine-byte
+rows check that a plan trace cannot split a PUT line when a buffer fills
+mid-record. The test closes each receiving pipe before the first write,
+checks a small tail and a multi-window output, and rejects a published
+DATA file or a second error. Closing the listing pipe after 16,384 correct
+bytes must also leave no new table. An unavailable WORK directory must
+leave a merged listing empty apart from the error.
+
+The [delivery tests](../src/engine/delivery.zig) check
+single playback and refusal to retry a failed prefix. These tests use
+the previous CLI for compatibility. The corpus also checks existing SAS
+9.4 examples for [column rewinds](../tests/corpus/put_col_rewind.sas),
+[FILE PRINT](../tests/corpus/put_column_output.sas) and
+[named array elements](../tests/corpus/put_array_named.sas). Resource
+use and pipe failures are specific to the OpenSAS CLI.
+
+For an embedded smoke test, compile WebAssembly into an isolated prefix
+and load it with the WASI shim in [the web demo](../web/index.html).
+In one instance, run the following program with upper bounds 5,000, 1 and
+2,049 in that order. Both buffers returned exactly eight bytes per row,
+including the newline, starting with `0000001` on every run.
+
+```sas
+data _null_;
+  do i=1 to 5000;
+    file print;
+    put i z7.;
+    putlog i z7.;
+  end;
+run;
+```
+
+## Storage fault tests
+
+Run `zig build install gate` with Zig 0.16.0. The [fault tests](../src/storage_fault_test.zig)
+copy the test runner's I/O dispatch table and intercept one selected operation.
+A short transfer writes or reads three real bytes, followed by the simulated
+error or end of file. No production switches, volume limits or full disks
+are needed. The directory fixtures use two observations. The page test
+fills one native page and the WORK test uses three eight-byte records.
+
+| Check | Evidence required |
+| --- | --- |
+| Streamed SORT with a separate destination or an in-place sort | Metadata, page, count patch, sync, label and final rename faults preserve the original rows in order, the CSV and the labels. |
+| Ordinary replacement | CSV and label installation faults and a failed native rename restore prior bytes, including labels scheduled for deletion. |
+| New streaming DATA output | A failed final link removes newly installed labels and leaves no destination file. |
+| Native reader and writer | A partial page cannot be retried or published. After a short read, a healthy read returns the same observation. |
+| Disk WORK | A failed last flush accounts for 19 actual bytes before cleanup. No retry, read or install is accepted. A short read leaves the cursor unchanged and a failed materialization leaves the file usable. Final live bytes and budget charges are zero. |
+
+The directory test injects 15 failures. Each must produce one error,
+preserve the old member and both companions byte for byte, retain the
+same rows in an open reader and a fresh reader, and leave no scratch
+files. The control sorts the new rows, replaces the labels and retires
+the stale CSV. These are OpenSAS storage invariants. They do not test
+power loss or simultaneous writers. See [publication limits](shared-execution.md#storage-failure-handling).
+
+A three-row control used keys 1, 2, 1 and IDs 3, 2, 1. The DATA step,
+in-place SORT, ordered SQL SELECT and SUMMARY all used native output at
+MEMSIZE=1M with the engine required. A fresh process read totals 4 and 2
+and the sorted IDs 1, 2, 3 with label `Value`. Output and directory entries
+matched C04. The largest file in that check was 24,576 bytes.
+
+## Permanent table replacement
+
+Run `zig build install gate` and then
+`python3 -B scripts/check_engine.py --seed 94 --verify-only`.
+The [permanent table check](../scripts/check_replacement.py) also runs
+separately with `python3 -B scripts/check_replacement.py`. Its comparison
+cases use at most two observations per input. It compares the ordinary interpreter
+and strict native plans at MEMSIZE=128K for DATA, SORT, MEANS, SUMMARY,
+SQL SELECT and SQL GROUP BY. It also checks a zero-row replacement.
+Each comparison reopens the output in a new process, compares printed
+rows and label bytes, and checks SYSLAST, SYSNOBS and, for SQL, SQLRC and
+SQLOBS. Mixed-case filenames and a restricted file mode must survive.
+Only streamed writes retire the old CSV.
+
+The [two-reader fault test](../src/storage_fault_test.zig) starts with
+IDs 77 and 42. One reader has consumed 77. A failed final DATA rename
+restores all three files byte for byte and a fresh reader still sees
+both rows. After a successful retry, the first reader continues at 42
+and the second can reread both old rows. A new reader sees one row
+with a four-byte character column, its new label and a formatted numeric
+column. These are internal file readers. A separate CLI check uses two
+librefs, closes the SAS handles and verifies that new and implicit
+readers see the replacement.
+
+An input pipe lets a competing writer change the label file, exchange
+the native file for a byte-identical copy or create a previously absent
+member. Each run must fail without retry or leftover files. With no pipe
+writer, attempts against an indexed, encrypted, read-only or truncated
+destination must fail before the input opens. An intact header with
+too few physical rows must also stop publication.
+
+In a separate in-place DATA test, files of 24,576 and 253,952 bytes
+held 16 and 4,096 rows respectively. The peak operator allocation was
+53,504 bytes in both runs at MEMSIZE=128K. A new process verified the
+first and last transformed values and the row count. This exercises a
+member larger than the configured budget on a small fixture.
+
+### Live SAS comparison for open permanent members
+
+The [SAS fixture](../tests/fixtures/stream_replacement.sas) combines
+two programs run on SAS OnDemand 9.04.01M9P06052025. Both used a
+directory under the SAS session's temporary area, assigned to two
+librefs. The first program tested two readers, then one and then none.
+The second used the alias alone for grouped SQL and retried unlocked.
+The lock errors are intentional. The CLI comparison created the files
+in a prior process so the engine read a real directory member.
+
+| Operation | SAS and OpenSAS results |
+| --- | --- |
+| DATA with both handles open, or with only the alias still open | Output refused, SYSERR 1012 |
+| SORT, SUMMARY and MEANS with open handles | Output refused, SYSERR 3000 |
+| SQL CREATE TABLE, including grouped SELECT | Output refused, SQLRC 24 and SQLOBS 0. Grouped SQL set SYSERR 1012. |
+| Fetch again after failed writes | First handle advanced from 77 to 42. Second read 77 with label Original. |
+| DATA after both CLOSE calls | SYSERR 0 and two rows. Column tag had length 4 and label New label. |
+| Grouped SQL after CLOSE | SQLRC 0, SQLOBS 2 and SYSERR 0 |
+| Unlocked SORT, SUMMARY and MEANS | SYSERR 0, two rows and final totals ab=7 and xy=3 |
+
+C10 reconciled VARFMT and VARINFMT with SAS. Both execution paths now
+report uppercase names, including `BEST8.`. External writers and process crashes have
+different [recovery limits](shared-execution.md#replacing-a-permanent-table).
+
+## Cancellation and recovery
+
+Run `zig build install gate` and `python3 -B scripts/check_cancel.py`.
+The [CLI check](../scripts/check_cancel.py) also runs in
+`scripts/check_engine.py --seed 94 --verify-only`. It uses an input
+pipe to interrupt just the test process after it consumes one observation
+but before EOF. Each run keeps the result of a preceding strict sort
+alive in WORK. The CLI must report one error, exit 1, skip the trailing
+%PUT and DATA step, release all tracked files and leave the directory
+contents unchanged. A fresh invocation must then replace the target.
+
+The macOS Debug run at MEMSIZE=128K used these small inputs. Operator
+bytes are upper bounds across six repeats. WORK includes temporary runs.
+
+| Rows | Native input bytes | Peak operator bytes | Temporary bytes written | Peak WORK bytes | Final WORK bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 16,384 | 57,384 | 0 | 0 | 0 |
+| 4,096 | 245,760 | 92,182 | 458,752 | 453,656 | 0 |
+
+A separate one-row check read from a pipe into WORK, closed the writer
+and switched to MEMSIZE=MAX for an indexed DO calculation. SIGINT
+during that calculation produced one cancellation error, preserved the
+previous permanent output and skipped a following %PUT. Indexed DO
+remains outside the streaming DATA subset.
+
+The [storage tests](../src/storage_fault_test.zig) inject a request at
+specific execution points using 2,048 rows and the same operator limit.
+They cover native page reads, a DATA step inside a macro loop, run
+generation, a merge after at least 256 heap removals, a disk WORK flush,
+WORK installation, SQL index build and probe, SQL listing publication,
+output sealing and permanent replacement. They compare the original
+native, CSV and label bytes, check an unrelated file and reread IDs 77
+and 42 through an existing reader. A subsequent sort must succeed.
+The [model tests](../src/stat/model_diagnostics_tests.zig) interrupt a
+save during serialization and immediately before replacement, then
+interrupt two restores. They check directory entries, old contents,
+budget recovery and scoring after a successful retry.
+
+### Live SAS cancellation comparison
+
+Run [the three submissions](../tests/fixtures/stream_cancel.sas) in order
+in one SAS Studio session. On SAS OnDemand `9.04.01M9P06052025`, pressing
+Cancel during SLEEP after OUTPUT staged ID 99 stopped the submission
+before its END marker. The next submission found WORK.OS07OLD with
+IDs 77 and 42 in their original order. SQL then returned 3 and 7 with
+SQLRC=0 and SQLOBS=2. The CLI has separate processes, so its live
+interrupt test checks a permanent destination and a fresh invocation.
+
+The source-level `RUN CANCEL;` tests did not require a signal. OpenSAS
+matched these markers both with default settings and at MEMSIZE=128K.
+
+| Step | Observed result |
+| --- | --- |
+| DATA | SYSERR=1, SYSLAST=WORK.OS07SRC, SYSNOBS=2. The existing target survived and a new target did not exist. |
+| SORT | SYSERR=1, SYSLAST=WORK.OS07SRC, SYSNOBS=-1. The old rows survived. A new WORK OUT= existed with no rows or columns. |
+| SUMMARY and MEANS | SYSERR=1, SYSCC=1, SYSNOBS=-1. SUMMARY created an empty WORK descriptor. MEANS preserved the old rows. |
+| SQL CREATE TABLE followed by RUN CANCEL | SYSERR=0, SQLRC=0, SQLOBS=2. The new table existed. |
+
+Only these WORK examples were compared with live SAS. The file ownership,
+diagnostic, memory and model tests exercise OpenSAS internals. Interrupt
+latency and behavior after a second interrupt are outside these checks.
+
+## Wide row and schema checks
+
+Run `python3 -B scripts/check_wide.py` after building the CLI. The
+[checker](../scripts/check_wide.py) also runs during engine verification.
+It uses at most six observations per input. The largest native input in
+this run was 448 KiB. The tests vary the operator budget and record shape
+independently of the observation count.
+
+On the 64-bit build the [scan tests](../src/engine/batch.zig) fit one
+32,767-byte value in 32,799 bytes including the selection index and
+column arrays. One byte less failed before allocation. At 38,920 bytes,
+256 fields of 128 bytes fit. Field 257 needed another 152 bytes. A short
+output buffer left the next row available. The [WORK tests](../src/engine/work.zig)
+also exercise a first row that cannot fit and a packed table whose expanded
+cells require disk storage.
+
+The following measurements use the native CLI. The INFILE cases have a
+numeric ID, default record length and WORK output. The checker measures
+the fixed overhead on each build before testing the adjacent boundaries.
+
+| Case | Result |
+| --- | --- |
+| 64 KiB, one character field | 15,837 bytes filled the allowance. 15,838 failed. |
+| 64 KiB, fields of 128 bytes | 110 fields fit. Field 111 failed. |
+| Same 12,808 packed bytes per record | Two columns peaked at 62,499 bytes and 101 at 64,083. Each additional output name reference cost 16 bytes. |
+| 96 KiB, UPCASE on the second record | The short first value fit. The long second value failed on iteration 2. The old WORK table retained three rows and first ID 11. At 192 KiB the last byte became Z. |
+| 192 KiB, copy the three reference rows to WORK | C07 refused the batch. C08 took one row per batch, peaked at 115,042 bytes and wrote 98,325 temporary bytes. |
+| 512 KiB, native to disk WORK and back | The operator peaked at 426,240 bytes and read and wrote 98,325 temporary bytes each. The reopened table retained the Boundary label, declared width, final byte and IDs. |
+| 1 MiB, 257 columns | SORT and a two-column SQL projection peaked at 770,748 bytes. Sorting six rows in reverse order required a merge and peaked at 820,194 bytes. The runs and WORK each wrote 196,656 bytes. The next DATA step read the disk member in order. |
+
+Both 64 KiB boundary refusals left the sentinel bytes in a pipe and
+preserved the prior WORK member. Both succeeded at 128 KiB. A separate
+refusal with a permanent output left the original files byte-for-byte
+unchanged. The bounded operations require the shared engine. Fixture
+creation and some queries that inspect the results use ordinary execution.
+The resource checks require zero live temporary bytes at exit.
+
+### Live SAS width comparison
+
+Run [stream_wide.sas](../tests/fixtures/stream_wide.sas) in scratch WORK.
+The last declaration is an intentional error. SAS OnDemand
+9.04.01M9P06052025 accepted a character length of 32,767. After a DATA
+step copy, LENGTHN returned 32,767, 1 and 0 for a full value ending in Z,
+a padded B and a blank. VLENGTH stayed 32,767 and the following IDs printed
+as 77, 42 and A (special missing .A). A second member contained 256
+character variables of length 128 and a numeric ID. The first and last
+fields held A and Z, the middle field was missing and NVARS returned 257.
+
+OpenSAS matched those markers after normalizing spaces around blank PUT
+values. SAS rejected 32,768 with error 353-185 and warned of an incomplete
+empty member. OpenSAS rejects the declaration during parsing. The check
+requires the offending width and limit in its diagnostic. It does not
+compare error numbers or creation of an incomplete table. The memory
+thresholds and native writer limits above are specific to OpenSAS.
+
+## Projected input reuse
+
+Run `python3 -B scripts/check_reuse.py` with the current CLI installed.
+For a comparison add `--reference PATH` pointing to the C08 executable.
+The [checker](../scripts/check_reuse.py) also runs as part of engine
+verification. It requires the bounded route for the SQL tests and checks
+that live temporary file bytes return to zero. Largest new native input
+in the reference run was 472 KiB.
+
+### Live SAS reuse comparison
+
+[The five-row WORK program](../tests/fixtures/stream_reuse.sas) ran in
+SAS OnDemand 9.04.01M9P06052025. OpenSAS matched all 31 output lines at
+128 KiB and 8 MiB, ignoring trailing blanks in the log. The chained left
+joins produced eight rows, including a match on a missing key and blank
+values for unmatched right rows. The views with different aliases and
+the two membership tests each produced five rows. UNION ALL kept all
+ten occurrences, including both missing keys. The filtered arms returned
+IDs 1, 3 and 5 and ran separately. SAS supplies the expected results.
+The reuse decisions and I/O measurements come from OpenSAS.
+
+### Temporary I/O and replay counts
+
+Three jobs at 128 KiB each read a pipe once into 600 sorted WORK records
+of 72 bytes. All temporary reads were whole passes of 43,200 bytes.
+The joins used an empty left input to isolate index preparation from
+lookup reads. The set operation still had to read both logical arms.
+The totals include creating the source and writing the WORK result.
+
+| Job | C08 passes | C09 passes | C08 bytes written | C09 bytes written |
+| --- | ---: | ---: | ---: | ---: |
+| Repeated right input | 2 | 1 | 43,200 | 43,200 |
+| Repeated view and right index | 4 | 2 | 129,600 | 86,400 |
+| UNION ALL | 4 | 3 | 216,000 | 172,800 |
+| Total | 10 | 6 | 388,800 | 302,400 |
+
+Separate queries used 1,025 generated rows, seed 94, with every output
+cell compared to SQLite at 256 KiB and 8 MiB. The table reports temporary
+traffic at 256 KiB. It excludes permanent input and output and measures
+bytes requested through the engine, independent of OS disk caching.
+
+| Query | C08 writes | C09 writes | C08 reads | C09 reads |
+| --- | ---: | ---: | ---: | ---: |
+| Two aliases of a right table | 434,600 | 287,000 | 473,696 | 327,320 |
+| Two inline views | 287,000 | 213,200 | 360,800 | 360,800 |
+| IN and NOT IN | 393,600 | 196,800 | 1,938,304 | 154,048 |
+| UNION ALL | 295,200 | 221,400 | 295,200 | 295,200 |
+| Total | 1,410,400 | 918,400 | 3,068,000 | 1,137,368 |
+
+At 2,050 rows the partitioned running sum took 2,050 indexed shortcuts
+in both builds. Temporary reads fell from 7,355,040 to 3,291,360 bytes.
+Both wrote 49,200 bytes. The operator peak rose from 162,114 to 162,162
+bytes. This case benefits from keeping several boundary pages in the
+existing buffer. It has no duplicate projection to eliminate.
+
+The first implementation searched page tags on every access. Keeping the
+active page position lets consecutive rows bypass that search. In a
+separate 4,097-row comparison at 256 KiB, seed 94, the median of five
+alternating Debug runs for the running sum was 47.54 ms on C08, 49.25 ms
+with the initial page search and 46.44 ms with the shortcut. Both C09
+versions read 13,215,392 temporary bytes against 27,803,432 on C08. The
+bounded maximum query read 262,208 bytes against 12,308,560. Times
+describe these runs only. On the existing 30,000-row running sum at
+256 KiB, temporary reads went from 539,755,440 to 307,953,600 bytes and
+writes stayed at 3,120,000. The engine still revisits index pages for
+different partitions.
+
+Controls vary filters, duplicate column positions, correlated bounds,
+source members and join keys. Add `--permutations 3309` to generate
+30 pairs of projections at 7, 513 and 1,031 rows. Across both budgets,
+all 60 outputs matched SQLite. The 30 matching cases reused their inputs
+and all 30 swapped column orders ran separately.
+Replacing the WORK table between statements
+changes the output from two copies of ID 77 to two copies of ID 42.
+[Reader tests](../src/engine/join.zig) cover empty, resident and spilled
+inputs, borrowed strings, page eviction, incomplete writes and final
+ownership. [Cancellation tests](../src/storage_fault_test.zig) interrupt
+a spilled chained join and check the old output and all companion files.
+
+## Metadata round trips
+
+Run `python3 -B scripts/check_metadata.py` after the build. The standard
+engine checker also runs these checks with its chosen seed.
+
+The [four-row fixture](../tests/fixtures/stream_metadata.sas) uses an
+ascending group, a descending four-byte number, a duplicate key, a
+missing value and a label containing `é`. SAS OnDemand
+`9.04.01M9P06052025` supplied 31 OPEN and CONTENTS lines for the sorted
+table, a DATA step copy, removal of the second key and two SQL projections.
+[The checker](../scripts/check_metadata.py) normalizes spaces around
+empty fields, then compares those lines and the four ordered rows in
+ordinary and strict 128 KiB runs. The strict run starts with a native file
+and restores ordinary execution for the inspection steps.
+
+A second live check used the 24,576-byte native file written by bounded
+OpenSAS SORT. A temporary SAS program reconstructed the file from nonzero
+byte ranges in WORK and read it with OPEN, CONTENTS and SET. SAS returned
+all four values of `amt` in order (6, 5, 7, 23), the member label
+`Portfolio`, the label `Café name`, UTF-8, the original formats and
+informats, and signed ranks 1 and −2. There were no warnings or errors.
+The regression checks reopen native files in fresh processes after
+removing the test directory's CSV and label companions.
+
+| Case | Expected result |
+| --- | --- |
+| Disk WORK at 128 KiB | 640 rows occupy 17,920 bytes. A macro OPEN reads the descriptor before SQL scans WORK. A fresh process checks the renamed columns and every row in the native result. No live WORK handles remain. |
+| Generated output options | 36 combinations per seed vary direction, key order, optional DROP and RENAME. Ordinary and streamed SORT must agree with an independent prefix calculation. |
+| 130 keys | Only rank 1 through 127 appear in CONTENTS. The final key still distinguishes and orders two rows during NODUPKEY. |
+| Duplicate flags | A native reopen distinguishes NODUPKEY from NODUPREC. Dropping a sort key removes the uniqueness claim. |
+| Native encoding byte | SAS reported 20 for UTF-8, 29 for Latin-1 and 62 for Windows Latin-1. Legacy tests use ASCII-only data and check the tags. They do not exercise transcoding. |
+
+A separate SAS PROC COPY test opened V5 using sequential mode `IS`.
+SAS warned that it could not copy SORTEDBY and reported encoding
+`Default`. For numeric lengths 3 through 8 the reader exposed 4, 5, 6,
+7, 8 and 8. The short fields on disk retained their original lengths.
+SAS also read all four rows directly from a 1,360-byte OpenSAS export.
+The first export exposed lowercase format names in SAS. After correcting
+the NAMESTR fields, SAS reported `$CHAR12.`, `Z4.`, `DOLLAR10.2` and
+`COMMA8.` with no warnings or errors.
+OpenSAS checks the V5 result both with a same-named WORK table present
+and in a fresh process. A strict V5 scan then sorts those rows to WORK.
+SAS uppercased the V5 variable names. The existing OpenSAS writer
+preserves spelling. These checks compare metadata and values within
+the [supported formats](shared-execution.md#metadata-round-trips).
 
 ## Query coverage
 

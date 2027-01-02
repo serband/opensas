@@ -27,16 +27,22 @@ pub fn execute(budget: *Budget, io: ?std.Io, scan: *batch.Scan, sink: anytype, o
 /// A known upper bound avoids allocating a large run for a small query.
 pub fn executeRows(budget: *Budget, io: ?std.Io, schema: []const ct.ColSpec, count: ?usize, input: anytype, sink: anytype, opts: Options) !Result {
     for (opts.keys) |k| if (k.col >= schema.len) return error.SchemaMismatch;
-    const width = ct.rowByteWidth(schema);
+    const width = try ct.rowByteWidth(schema);
     // A packed run avoids a partly empty block per column per run. Keep
     // very wide records columnar so a single block need only fit one cell.
-    const pack = width <= 4096;
+    var pack = width <= 4096;
     var widest: usize = 1;
     for (schema) |c| widest = @max(widest, c.width);
     const a = budget.allocator();
     const workspace = (budget.limit - budget.used) / 4 * 3;
     const preferred = @min(opts.block_size, @max(4096, workspace / 12));
-    const block = try sort.chooseBlockSize(workspace, preferred, if (pack) 1 else schema.len, if (pack) width else widest, width);
+    const block = sort.chooseBlockSize(workspace, preferred, if (pack) 1 else schema.len, if (pack) width else widest, width) catch |err| blk: {
+        // Many narrow columns can need more pinned blocks than the
+        // entire budget. Try one packed record per block before reading.
+        if (pack or io == null or schema.len < 2) return err;
+        pack = true;
+        break :blk try sort.chooseBlockSize(workspace, preferred, 1, width, width);
+    };
     // IO-free interpreter tests and WASM emulate disk slots in memory.
     // This backing is outside the resident block cap, as in the old bridge.
     var pool = try bp.BufferPool.initAuto(if (io == null) budget.parent else a, io, workspace, block);

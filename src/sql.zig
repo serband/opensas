@@ -4773,8 +4773,7 @@ fn recordSort(ds: *Dataset, sort: ?SortInfo, out_opts: ?[]const Token, diags: *d
     if (keys.items.len == 0) return;
     const owned_keys = try ds.arena.alloc(SortedKey, keys.items.len);
     for (keys.items, 0..) |k, ki| owned_keys[ki] = .{ .name = try ds.arena.dupe(u8, k.name), .desc = k.desc };
-    ds.sorted_by = owned_keys;
-    ds.sorted_nodupkey = info.nodupkey and keys.items.len == info.keys.len;
+    ds.recordSort(owned_keys, info.nodupkey and keys.items.len == info.keys.len, false);
 }
 
 /// Hash + eql context for a row tuple → membership set (PERF-sqldistinct). eql
@@ -8221,9 +8220,9 @@ fn reportRow(arena: std.mem.Allocator, output: std.mem.Allocator, out: *std.Arra
 }
 
 /// The first pass measures the display widths. The second emits the
-/// same aligned text as report(). Only the final text lives in the
-/// caller's listing buffer. No array of result rows is materialized.
-pub fn reportSpool(a: std.mem.Allocator, output: std.mem.Allocator, out: *std.ArrayList(u8), ds: *const Dataset, spool: *@import("engine/work.zig").Spool) !void {
+/// same aligned text as report(). The native CLI can stage complete
+/// prefixes privately, retaining the final line for listing separators.
+pub fn reportSpool(a: std.mem.Allocator, output: std.mem.Allocator, out: *std.ArrayList(u8), ds: *const Dataset, spool: *@import("engine/work.zig").Spool, staged: ?*@import("engine/delivery.zig").Channel, start: usize) !void {
     const work = @import("engine/work.zig");
     const cols = try a.alloc(OutCol, ds.columns.items.len);
     defer a.free(cols);
@@ -8249,6 +8248,13 @@ pub fn reportSpool(a: std.mem.Allocator, output: std.mem.Allocator, out: *std.Ar
     try reportHeading(output, out, cols, w, spool.rows, false);
     reader.cursor = 0;
     while (try reader.nextRawInto(raw)) {
+        if (staged) |channel| {
+            if (out.items.len - start >= @import("engine/delivery.zig").chunk) {
+                channel.write(out.items[start..]);
+                if (channel.failure) |err| return err;
+                out.shrinkRetainingCapacity(start);
+            }
+        }
         _ = scratch.reset(.retain_capacity);
         work.unpack(ds, raw, values);
         var line: std.ArrayList(u8) = .empty;

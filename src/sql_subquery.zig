@@ -112,7 +112,7 @@ pub const Probe = struct {
         return d.fail(error.ExecError, 0, "PROC SQL: subquery evaluated to more than one row (or more than one value)", .{});
     }
 
-    pub fn open(self: *Probe, budget: *sas.engine.Budget, io: std.Io, src: batch.Source, pdv: *sas.pdv.Pdv, d: *sas.diag.Diagnostics) !void {
+    pub fn open(self: *Probe, budget: *sas.engine.Budget, io: std.Io, src: batch.Source, pdv: *sas.pdv.Pdv, d: *sas.diag.Diagnostics, previous: ?*const Probe) !void {
         const count = src.count().?;
         const slot = &pdv.vars.items[self.slot].value;
         if (self.outer.len == 0 and self.kind == .exists) {
@@ -140,6 +140,14 @@ pub const Probe = struct {
         }
         self.keys = try a.alloc(Value, self.outer.len + @as(usize, @intFromBool(self.operand != null)));
         self.cells = try a.alloc(Value, n);
+        if (previous) |probe| {
+            if (probe.index) |*idx| {
+                if (idx.keys == self.keys.len) {
+                    self.index = try idx.reader(budget, self.schema);
+                    return;
+                }
+            }
+        }
         self.index = try sas.engine.join.Index.build(budget, io, src, p, self.keys.len);
     }
 

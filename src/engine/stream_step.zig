@@ -41,7 +41,7 @@ pub fn sourceOf(body: []const Token) ?Source {
             source = .{ .dataset = body[i + 1].text };
             continue;
         }
-        for ([_][]const u8{ "if", "else", "do", "end", "by", "put", "putlog", "output", "delete", "keep", "drop", "rename", "retain", "length", "label", "format", "informat", "where", "run" }) |keyword| {
+        for ([_][]const u8{ "if", "else", "do", "end", "by", "put", "putlog", "file", "output", "delete", "keep", "drop", "rename", "retain", "length", "label", "format", "informat", "where", "run" }) |keyword| {
             if (eqi(t.text, keyword)) break;
         } else return null;
     }
@@ -110,6 +110,7 @@ pub fn supported(program: sas.ast.Program, source: Source) bool {
             for (items) |it| if (it.name.len == 0 or it.arr_index != null or it.col_expr != null) return false;
             seen = true;
         },
+        .file => |f| if (!f.print_log) return false,
         .where_ => |e| if (source != .dataset or !local(e, .data_where)) return false,
         .by => if (source != .dataset) return false,
         .retain => |items| for (items) |item| {
@@ -183,6 +184,7 @@ const Transfer = struct {
 
     fn problem(self: *Transfer, e: anyerror) Error {
         if (e == error.OutOfMemory) return error.OutOfMemory;
+        if (e == error.QueryCanceled) return sas.engine.cancel.report(self.d);
         return self.d.fail(error.ExecError, 0, "Streaming DATA step failed ({t})", .{e});
     }
 
@@ -227,8 +229,10 @@ const Transfer = struct {
             self.input = .{ .scan = &self.scan.? };
         }
         if (self.target) |target| {
+            if (target == .native and ds.columns.items.len > sas.sas7bdat.max_writer_columns)
+                return self.d.fail(error.ExecError, 0, "Native output supports at most {d} columns in one attributes subheader", .{sas.sas7bdat.max_writer_columns});
             self.writer = sas.engine.output.Writer.open(self.budget, self.io, target, ds) catch |e| return self.problem(e);
-            self.raw = try self.allocator.alloc(u8, self.writer.?.width);
+            if (target == .native) self.raw = try self.allocator.alloc(u8, self.writer.?.width);
         }
         return true;
     }
@@ -236,12 +240,21 @@ const Transfer = struct {
     fn append(ctx: *anyopaque, ds: *const Dataset, pdv: *const Pdv, names: []const []const u8) Error!void {
         const self: *Transfer = @ptrCast(@alignCast(ctx));
         if (self.target == null) return;
-        sas.engine.work.pack(ds, pdv, names, self.raw) catch |e| return self.problem(e);
-        self.writer.?.writeRawRow(self.raw) catch |e| return self.problem(e);
+        const writer = &self.writer.?;
+        if (writer.target == .work) {
+            // The spool already owns a row slot. Pack directly into it
+            // instead of reserving a second copy of a potentially wide row.
+            const raw = writer.target.work.reserve() catch |e| return self.problem(e);
+            sas.engine.work.pack(ds, pdv, names, raw) catch |e| return self.problem(e);
+            writer.rows_written += 1;
+        } else {
+            sas.engine.work.pack(ds, pdv, names, self.raw) catch |e| return self.problem(e);
+            writer.writeRawRow(self.raw) catch |e| return self.problem(e);
+        }
     }
 };
 
-pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, table: ?Table, out: *Dataset, target: ?sas.engine.output.Target, program: sas.ast.Program, declared: []const sas.exec.DeclVar, budget: *sas.engine.Budget) (Error || error{Fallback})!?Result {
+pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, table: ?Table, out: *Dataset, target: ?sas.engine.output.Target, titles: *const sas.sql.Titles, program: sas.ast.Program, declared: []const sas.exec.DeclVar, budget: *sas.engine.Budget) (Error || error{Fallback})!?Result {
     var lib = sas.exec.Library.init(a);
     lib.diags = d;
     if (table) |t| try lib.putInput(t.descriptor.name, t.descriptor);
@@ -249,6 +262,13 @@ pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, table: ?T
     var ev = sas.eval.Evaluator{ .arena = a, .pdv = &pdv, .diags = d, .call_fn = &sas.functions.dispatch };
     var ex = sas.exec.Executor.init(a, &pdv, d, &ev, &lib);
     ex.declared = declared;
+    for (program) |stmt| if (stmt == .file) {
+        if (d.delivery == null) return error.Fallback;
+        var text: std.ArrayList(u8) = .empty;
+        try titles.emitTitles(a, &text);
+        ex.print_titles = text.items;
+        break;
+    };
     const alloc = budget.allocator();
     const count = if (table) |t| t.descriptor.columns.items.len else 0;
     const columns = try alloc.alloc(usize, count);
@@ -293,11 +313,17 @@ pub fn run(a: std.mem.Allocator, io: std.Io, d: *sas.diag.Diagnostics, table: ?T
     if (table) |t| ex.nobs_total = t.source.count() else ex.io = io;
     ex.stream = .{ .scratch = alloc, .context = &tx, .admit = Transfer.admit, .next = Transfer.next, .append = Transfer.append };
     d.beginPut(&ex.log);
-    ex.run(program, out) catch |e| {
-        try d.endPut();
-        return e;
-    };
+    const result = ex.run(program, out);
     try d.endPut();
+    if (d.delivery) |delivery| {
+        try delivery.out.appendSlice(d.arena, ex.print_out.items);
+        try delivery.checkpoint(target != null);
+    }
+    result catch |err| {
+        if (err == error.OutOfMemory and budget.exceeded and ex.n_iter != 0)
+            return d.fail(error.ExecError, 0, "MEMSIZE={d} is too small for DATA step iteration {d}", .{ budget.limit, ex.n_iter });
+        return err;
+    };
     if (ex.stream.?.declined) {
         std.debug.assert(tx.scan == null and tx.writer == null);
         return error.Fallback;

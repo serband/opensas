@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const diag = @import("diag.zig");
+const cancel = @import("engine/cancel.zig");
 const lex = @import("lexer.zig"); // bindVars re-resolves &vars inside string tokens
 const functions = @import("functions.zig"); // %sysfunc routes to the DATA-step table
 const eval = @import("eval.zig");
@@ -1391,6 +1392,7 @@ fn process(st: *State, src: []const u8, out: *std.ArrayList(u8)) Error!void {
     // (BUG-barepct). `/* */` and `%*` are also inert inside "...".
     var in_dq = false;
     while (i < src.len) {
+        if (st.exec_fn != null and cancel.pending()) return;
         // %return in effect: stop scanning this body at once — nothing after the
         // %return is emitted. handleCall clears the flag at the macro boundary, so
         // this only unwinds up to the enclosing invocation (ISS-macroreturn).
@@ -2995,7 +2997,15 @@ fn wrapPutText(a: std.mem.Allocator, text: []const u8) Error![]const u8 {
 /// of events; elsewhere it joins the captured diagnostics (TEST-quietnoise).
 fn writeLog(st: *State, line: []const u8, captured: enum { plain, note }) Error!void {
     if (!@import("builtin").is_test and st.plain_put) {
-        std.debug.print("{s}{s}\n", .{ try st.diags.takePending(), try unmaskTriggers(st.a, line) });
+        const pending = try st.diags.takePending();
+        const text = try unmaskTriggers(st.a, line);
+        if (st.diags.delivery) |output| {
+            output.log.write(pending);
+            output.log.write(text);
+            output.log.write("\n");
+            output.log.publish(null);
+            // The CLI checks the sticky write failure before the next step.
+        } else std.debug.print("{s}{s}\n", .{ pending, text });
     } else switch (captured) {
         .plain => try st.diags.plainLine(try unmaskTriggers(st.a, line)),
         .note => try st.diags.note(0, "{s}", .{try unmaskTriggers(st.a, line)}),
@@ -4824,14 +4834,14 @@ fn handleDo(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)) E
         if (is_until) {
             while (guard < max_loop_iters) : (guard += 1) {
                 try processSeg(st, body, out);
-                if (st.returning) break; // %return: stop the loop AND the macro
+                if (st.returning or cancel.pending()) break; // end the loop and macro
                 if (st.goto_target != null) break; // %goto out of the loop
                 if (try evalCond(st, pa.text)) break;
             }
         } else {
             while (guard < max_loop_iters and try evalCond(st, pa.text)) : (guard += 1) {
                 try processSeg(st, body, out);
-                if (st.returning) break;
+                if (st.returning or cancel.pending()) break;
                 if (st.goto_target != null) break;
             }
         }
@@ -4937,7 +4947,7 @@ fn handleDo(st: *State, src: []const u8, from: usize, out: *std.ArrayList(u8)) E
             var buf: [24]u8 = undefined;
             try st.setVar(var_name, std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable);
             try processSeg(st, body, out);
-            if (st.returning) break; // %return: stop iterating and unwind the macro
+            if (st.returning or cancel.pending()) break; // end the loop and macro
             // %goto whose label is NOT in this body leaves the loop NOW — the
             // search-then-report idiom reads &i at the jump, not the terminal
             // value (BUG-dogotoindex). A label inside the body clears the flag

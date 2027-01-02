@@ -18,7 +18,7 @@
 //! name, 40-char label, and format/informat (8-char name + width + decimals):
 //!   ntype 0 | nlng 4 | nname 8 | nlabel 16 | nform 56, nfl 64, nfd 66 |
 //!   niform 72, nifl 80, nifd 82 | npos 84   (TS-140 v5 layout)
-//! Char values are ASCII, blank-padded; numeric values are 8-byte IBM
+//! Char values are blank-padded bytes. Numeric values use up to 8 bytes of IBM
 //! System/360 hex floating point. Only the v5 single-member layout is handled
 //! (the SDTM `.xpt` files here are one member each).
 
@@ -79,17 +79,26 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
             .nifl = be16(ns[80..82]),
             .nifd = be16(ns[82..84]),
         };
-        obs_len += vars[i].len;
+        const v = vars[i];
+        if (v.len == 0 or (!v.is_char and (v.len < 2 or v.len > 8))) return error.NotXport;
+        obs_len += v.len;
     }
     p = roundUp(p + nvars * namestr_size, 80); // NAMESTR section padded to 80
     p += 80; // OBS header
 
     const ds = try a.create(Dataset);
     ds.* = Dataset.init(a, name);
+    ds.encoding = null;
+    const label = trimTrail(bytes[512..552]);
+    if (label.len != 0) ds.label = try a.dupe(u8, label);
+    const member_type = trimTrail(bytes[552..560]);
+    if (member_type.len != 0) ds.ds_type = try a.dupe(u8, member_type);
     for (vars) |v| {
         _ = try ds.addColumn(v.name, if (v.is_char) .char else .num);
         // restore the metadata the NAMESTR carries (BUG-xportmeta)
-        if (v.is_char) ds.setLen(v.name, v.len); // declared char width
+        // SAS 9.4 M9 on an IEEE host needs one additional byte for
+        // short IBM numerics. NAMESTR still gives the physical byte count.
+        if (v.is_char) ds.setLen(v.name, v.len) else if (v.len < 7) ds.setLen(v.name, v.len + 1);
         if (v.label.len > 0) ds.setLabel(v.name, try a.dupe(u8, v.label));
         if (try fmtSpec(a, v.form, v.nfl, v.nfd)) |f| ds.setFormat(v.name, f);
         if (try fmtSpec(a, v.iform, v.nifl, v.nifd)) |f| ds.setInformat(v.name, f);
@@ -150,7 +159,7 @@ pub fn read(a: std.mem.Allocator, bytes: []const u8, name: []const u8) Error!*Da
 /// with it (and with SAS PROC CIMPORT / the FDA submission format). A char var's
 /// NAMESTR length is its DECLARED length (Column.len from a LENGTH statement);
 /// with no declaration the widest value stands in (min 1, BUG-xportmeta). Label,
-/// format and informat ride the NAMESTR too. Numerics are 8-byte IBM floats.
+/// format and informat ride the NAMESTR too. Numeric lengths specify the leading bytes of IBM floats.
 /// ponytail: fixed timestamp in the header records (the reader ignores it; no
 /// clock on this path).
 pub fn write(a: std.mem.Allocator, ds: *const Dataset) Error![]const u8 {
@@ -164,12 +173,14 @@ pub fn write(a: std.mem.Allocator, ds: *const Dataset) Error![]const u8 {
 /// length > 32767) reports the ERROR and returns NotXport — no partial file.
 pub fn writeReport(a: std.mem.Allocator, ds: *const Dataset, diags: ?*diag.Diagnostics) Error![]const u8 {
     const nvars = ds.columns.items.len;
-    // per-var length + position; numerics 8, chars = declared length (≥ data max)
+    // V5 has no sort descriptor or per-member encoding tag.
+    if (ds.sorted_by != null) loud(diags, .warning, "Engine XPORT does not support SORTEDBY operations. SORTEDBY information cannot be copied.", .{});
     const lens = try a.alloc(usize, nvars);
     var obs_len: usize = 0;
     for (ds.columns.items, 0..) |c, i| {
         if (c.type == .num) {
-            lens[i] = 8;
+            lens[i] = c.len orelse 8;
+            if (lens[i] < 2 or lens[i] > 8) return error.NotXport;
         } else {
             var mx: usize = 1;
             for (ds.rows.items) |row| if (row[i] == .str) {
@@ -217,6 +228,14 @@ pub fn writeReport(a: std.mem.Allocator, ds: *const Dataset, diags: ?*diag.Diagn
         loud(diags, .warning, "XPORT: member name '{s}' truncated to 8 characters ('{s}')", .{ ds.name, mem[0..] });
     try rec80(a, &buf, try std.fmt.allocPrint(a, "SAS     {s}SASDATA 9.4     openSAS                          {s}", .{ mem, dt }));
     try rec80(a, &buf, dt ++ (" " ** 64));
+    if (ds.label) |label| {
+        const n = putLabel(buf.items[512..552], label);
+        if (n < label.len) loud(diags, .warning, "XPORT: member label truncated to 40 bytes", .{});
+    }
+    if (ds.ds_type) |ty| {
+        const n = @min(8, ty.len);
+        @memcpy(buf.items[552..][0..n], ty[0..n]);
+    }
 
     // NAMESTR header — 4-digit variable count at offset 54
     try rec80(a, &buf, try std.fmt.allocPrint(a, "HEADER RECORD*******NAMESTR HEADER RECORD!!!!!!!000000{d:0>4}00000000000000000000  ", .{nvars}));
@@ -244,7 +263,7 @@ pub fn writeReport(a: std.mem.Allocator, ds: *const Dataset, diags: ?*diag.Diagn
         @memcpy(nm[0..@min(8, c.name.len)], c.name[0..@min(8, c.name.len)]);
         @memcpy(ns[8..16], &nm);
         if (c.label) |l| { // nlabel: ≤40, blank-padded (v5 truncates longer)
-            @memcpy(ns[16 .. 16 + @min(40, l.len)], l[0..@min(40, l.len)]);
+            _ = putLabel(ns[16..56], l);
             // GAP-xportio-low F11: a >40 label truncates — format-forced (the
             // v5 nlabel field IS 40; SAS labels run to 256) — but never
             // silently: same loud WARNING pattern as F3 names. House rule:
@@ -277,7 +296,7 @@ pub fn writeReport(a: std.mem.Allocator, ds: *const Dataset, diags: ?*diag.Diagn
             if (c.type == .num) {
                 var f: [8]u8 = undefined;
                 if (valueToIbm(&f, row[i])) out_of_range += 1;
-                try buf.appendSlice(a, &f);
+                try buf.appendSlice(a, f[0..lens[i]]);
             } else {
                 const s = if (row[i] == .str) trimTrail(row[i].str) else "";
                 const n = @min(s.len, lens[i]);
@@ -293,6 +312,17 @@ pub fn writeReport(a: std.mem.Allocator, ds: *const Dataset, diags: ?*diag.Diagn
     // pad the observation section to an 80-byte boundary with blanks
     if (obs_len > 0) for (0..roundUp(buf.items.len, 80) - buf.items.len) |_| try buf.append(a, ' ');
     return buf.items;
+}
+
+/// V5 labels occupy 40 bytes. Keep the prefix valid for UTF-8 inputs
+/// while leaving untagged single-byte strings untouched.
+fn putLabel(dst: []u8, label: []const u8) usize {
+    var n = @min(dst.len, label.len);
+    if (n < label.len and std.unicode.utf8ValidateSlice(label)) {
+        while (n != 0 and label[n] & 0xc0 == 0x80) n -= 1;
+    }
+    @memcpy(dst[0..n], label[0..n]);
+    return n;
 }
 
 /// Append `s` as an exactly-80-byte record (truncated or blank-padded).
@@ -320,7 +350,9 @@ fn putFmt(name_f: []u8, w_f: []u8, d_f: []u8, spec_text: []const u8) bool {
         off = 1;
     }
     const n = @min(s.name.len, name_f.len - off);
-    @memcpy(name_f[off .. off + n], s.name[0..n]);
+    // The SAS V5 reader exposes NAMESTR spelling verbatim through
+    // VARFMT and VARINFMT. Canonicalize on disk as the native writer does.
+    _ = std.ascii.upperString(name_f[off .. off + n], s.name[0..n]);
     putBe16(w_f, @intCast(@min(s.w, 65535)));
     putBe16(d_f, @intCast(@min(s.d, 65535)));
     return s.name.len > n;
@@ -425,7 +457,9 @@ fn allBlank(rec: []const u8) bool {
 /// IBM System/360 hex float (8 bytes, big-endian) → f64: sign · mantissa/2^56 ·
 /// 16^(exp−64). A missing indicator (`.`/`_`/`A`-`Z`) in byte 0 with a zero
 /// mantissa is a SAS missing; all-zero bytes are 0.
-fn ibmToValue(f: []const u8) Value {
+fn ibmToValue(field: []const u8) Value {
+    var f = [_]u8{0} ** 8;
+    @memcpy(f[0..field.len], field);
     var rest_zero = true;
     for (f[1..8]) |b| {
         if (b != 0) rest_zero = false;
@@ -500,9 +534,10 @@ pub const StreamReader = struct {
         const src_offsets = try allocator.alloc(usize, meta_ds.columns.items.len);
         errdefer allocator.free(src_offsets);
         var obs_len: usize = 0;
-        for (meta_ds.columns.items, 0..) |c, i| {
-            src_offsets[i] = obs_len;
-            obs_len = std.math.add(usize, obs_len, if (c.type == .char) @max(c.len orelse 0, 1) else 8) catch return error.NotXport;
+        for (src_offsets, 0..) |*off, i| {
+            off.* = obs_len;
+            const width = be16(meta_buf[640 + i * namestr_size + 4 ..][0..2]);
+            obs_len = std.math.add(usize, obs_len, width) catch return error.NotXport;
         }
         if (obs_len == 0) return error.NotXport;
 
@@ -568,7 +603,7 @@ pub const StreamReader = struct {
             .name = c.name,
             .is_char = c.type == .char,
             .file_off = self.src_offsets[i],
-            .file_width = if (c.type == .char) @max(c.len orelse 0, 1) else 8,
+            .file_width = (if (i + 1 < self.src_offsets.len) self.src_offsets[i + 1] else self.obs_len) - self.src_offsets[i],
             .raw_width = if (c.type == .char) @max(c.len orelse 0, 1) else 8,
         };
     }
@@ -632,7 +667,8 @@ pub const StreamReader = struct {
         var out_off: usize = 0;
         for (self.proj_cols) |ci| {
             const c = self.dataset.columns.items[ci];
-            const field = self.buf[self.src_offsets[ci]..][0 .. if (c.type == .char) @max(c.len orelse 0, 1) else 8];
+            const col = self.sourceColumn(ci);
+            const field = self.buf[col.file_off..][0..col.file_width];
             if (c.type == .char) {
                 const w = field.len;
                 @memset(dst[out_off..][0..w], ' ');
@@ -678,7 +714,7 @@ pub const StreamWriter = struct {
     page_buf: []u8,
     page_used: usize = 0,
     raw_offs: []usize,
-    raw_widths: []usize,
+    file_widths: []usize,
     is_num: []bool,
     raw_row_bytes: usize,
     rows_bytes: usize = 0,
@@ -701,16 +737,16 @@ pub const StreamWriter = struct {
         const n = ds.columns.items.len;
         const raw_offs = try allocator.alloc(usize, n);
         errdefer allocator.free(raw_offs);
-        const raw_widths = try allocator.alloc(usize, n);
-        errdefer allocator.free(raw_widths);
+        const file_widths = try allocator.alloc(usize, n);
+        errdefer allocator.free(file_widths);
         const is_num = try allocator.alloc(bool, n);
         errdefer allocator.free(is_num);
         var raw_len: usize = 0;
         for (ds.columns.items, 0..) |c, i| {
             raw_offs[i] = raw_len;
-            raw_widths[i] = if (c.type == .char) @max(c.len orelse 0, 1) else 8;
+            file_widths[i] = if (c.type == .char) @max(c.len orelse 0, 1) else (c.len orelse 8);
             is_num[i] = c.type == .num;
-            raw_len = std.math.add(usize, raw_len, raw_widths[i]) catch return error.NotXport;
+            raw_len = std.math.add(usize, raw_len, if (is_num[i]) 8 else file_widths[i]) catch return error.NotXport;
         }
         const page_size = @max(@as(usize, 64 * 1024), raw_len);
         const page_buf = try allocator.alloc(u8, page_size);
@@ -720,7 +756,7 @@ pub const StreamWriter = struct {
             .prefix = prefix,
             .page_buf = page_buf,
             .raw_offs = raw_offs,
-            .raw_widths = raw_widths,
+            .file_widths = file_widths,
             .is_num = is_num,
             .raw_row_bytes = raw_len,
         };
@@ -759,20 +795,22 @@ pub const StreamWriter = struct {
         if (raw.len != self.raw_row_bytes) return error.NotXport;
         if (self.page_used + self.raw_row_bytes > self.page_buf.len) try self.flush();
         var dst = self.page_buf[self.page_used..][0..self.raw_row_bytes];
+        var written: usize = 0;
         for (0..self.raw_offs.len) |i| {
             const ro = self.raw_offs[i];
-            const w = self.raw_widths[i];
+            const w = self.file_widths[i];
             if (self.is_num[i]) {
                 const bits = std.mem.readInt(u64, raw[ro..][0..8], .little);
                 var f: [8]u8 = undefined;
                 _ = valueToIbm(&f, .{ .num = @as(f64, @bitCast(bits)) });
-                @memcpy(dst[ro..][0..8], &f);
+                @memcpy(dst[written..][0..w], f[0..w]);
             } else {
-                @memcpy(dst[ro..][0..w], raw[ro..][0..w]);
+                @memcpy(dst[written..][0..w], raw[ro..][0..w]);
             }
+            written += w;
         }
-        self.page_used += self.raw_row_bytes;
-        self.rows_bytes += self.raw_row_bytes;
+        self.page_used += written;
+        self.rows_bytes += written;
     }
 
     pub fn finish(self: *StreamWriter) !void {
@@ -795,7 +833,7 @@ pub const StreamWriter = struct {
         if (self.prefix.len > 0) self.allocator.free(self.prefix);
         self.allocator.free(self.page_buf);
         self.allocator.free(self.raw_offs);
-        self.allocator.free(self.raw_widths);
+        self.allocator.free(self.file_widths);
         self.allocator.free(self.is_num);
     }
 };
@@ -1149,7 +1187,10 @@ test "XPORT StreamReader matches read, including projection and special missings
     _ = try src.addColumn("id", .num);
     _ = try src.addColumn("name", .char);
     src.setLen("name", 5);
+    src.setLen("id", 4);
+    src.label = "Portfolio";
     _ = try src.addColumn("val", .num);
+    src.setLen("val", 3);
     src.setLabel("id", "Identifier");
     src.setLabel("name", "Name");
     src.setFormat("val", "BEST8.2");
@@ -1171,6 +1212,11 @@ test "XPORT StreamReader matches read, including projection and special missings
     var sr = try StreamReader.open(alloc, io, path, "work.src");
     defer sr.deinit();
     try t.expectEqual(ref.columns.items.len, sr.sourceColumnCount());
+    try t.expectEqualStrings("Portfolio", sr.dataset.label.?);
+    try t.expectEqual(@as(usize, 4), sr.sourceColumn(0).file_width);
+    try t.expectEqual(@as(usize, 8), sr.sourceColumn(0).raw_width);
+    try t.expectEqual(@as(usize, 9), sr.sourceColumn(2).file_off);
+    try t.expectEqual(@as(usize, 5), sr.dataset.columns.items[0].len.?);
     try t.expectEqual(ref.rowCount(), @as(usize, 4));
     const vals = try alloc.alloc(Value, 3);
     defer alloc.free(vals);
@@ -1201,7 +1247,10 @@ test "XPORT StreamWriter streams known and unknown counts with metadata" {
     _ = try src.addColumn("id", .num);
     _ = try src.addColumn("name", .char);
     src.setLen("name", 5);
+    src.setLen("id", 4);
+    src.label = "Portfolio";
     _ = try src.addColumn("val", .num);
+    src.setLen("val", 3);
     src.setLabel("name", "Name");
     src.setFormat("val", "BEST8.2");
     const rows = [_][3]Value{
@@ -1211,6 +1260,7 @@ test "XPORT StreamWriter streams known and unknown counts with metadata" {
     };
     for (rows) |r| try src.appendRow(&r);
     var meta = Dataset.init(a, "stream");
+    meta.label = src.label;
     for (src.columns.items) |c| {
         const idx = try meta.addColumn(c.name, c.type);
         meta.columns.items[idx].format = if (c.format) |f| try a.dupe(u8, f) else null;
@@ -1242,9 +1292,51 @@ test "XPORT StreamWriter streams known and unknown counts with metadata" {
     const bytes = try tmp.dir.readFileAlloc(io, "stream.xpt", a, .limited(1 << 20));
     const back = try read(a, bytes, "work.out");
     try t.expectEqual(@as(usize, 3), back.rowCount());
+    try t.expectEqualStrings("Portfolio", back.label.?);
+    try t.expectEqual(@as(usize, 5), back.columns.items[0].len.?);
+    try t.expectEqual(@as(usize, 4), back.columns.items[2].len.?);
     try t.expectEqualStrings("Name", back.columns.items[1].label.?);
     try t.expectEqualStrings("BEST8.2", back.columns.items[2].format.?);
     for (src.rows.items, back.rows.items) |x, y| {
         for (x, y) |xv, yv| try expectXptValue(xv, yv);
+    }
+}
+
+test "V5 NAMESTR widths, labels and rejected numeric fields" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ds = Dataset.init(a, "widths");
+    ds.label = "Portfolio";
+    ds.ds_type = "CORR";
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }, 3..) |name, width| {
+        _ = try ds.addColumn(name, .num);
+        ds.setLen(name, width);
+    }
+    ds.setFormat("a", "dollar10.2");
+    ds.setInformat("a", "comma8.");
+    const bytes = try a.dupe(u8, try write(a, &ds));
+    try t.expectEqualStrings("DOLLAR  ", bytes[640 + 56 ..][0..8]);
+    try t.expectEqualStrings("COMMA   ", bytes[640 + 72 ..][0..8]);
+    const back = try read(a, bytes, "again");
+    try t.expectEqualStrings("Portfolio", trimTrail(bytes[512..552]));
+    try t.expectEqualStrings("CORR", back.ds_type.?);
+    try t.expect(back.encoding == null and back.sorted_by == null);
+    for (back.columns.items, 0..) |c, i| {
+        try t.expectEqual(i + 3, be16(bytes[644 + i * 140 ..][0..2]));
+        try t.expectEqual(@min(i + 4, 8), c.len orelse 8);
+    }
+    const prefix = "a" ** 39;
+    ds.label = prefix ++ "é";
+    ds.setLabel("a", ds.label.?);
+    var diags = diag.Diagnostics.init(a);
+    const shortened = try read(a, try writeReport(a, &ds, &diags), "trunc");
+    try t.expectEqual(@as(usize, 2), diags.count());
+    try t.expectEqualStrings(prefix, shortened.label.?);
+    try t.expectEqualStrings(prefix, shortened.columns.items[0].label.?);
+    for ([_]u16{ 0, 1, 9 }) |bad| {
+        putBe16(bytes[644..646], bad);
+        try t.expectError(error.NotXport, read(a, bytes, "invalid"));
     }
 }
